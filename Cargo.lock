@@ -3802,7 +3802,6 @@ name = "rustortion-core"
 version = "0.3.0"
 dependencies = [
  "anyhow",
- "arc-swap",
  "assert_no_alloc",
  "chrono",
  "clap",
