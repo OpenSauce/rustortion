@@ -50,8 +50,8 @@ The engine drives the chain per-block. Stages may override `Stage::process_block
 via nam-rs's batched `process_buffer`); the default impl loops per sample.
 
 RT thread = JACK process callback (standalone) or nih-plug `process()` (plugin). GUI → engine is
-crossbeam channels; engine → GUI is `ArcSwap` (tuner, peak meter). Nothing allocates, locks, or
-does I/O on the RT path — `rustortion-core/tests/no_alloc.rs` enforces this in CI.
+crossbeam channels; engine → GUI is atomics (peak meter) and a lock-free sample queue (tuner —
+pitch detection runs on the GUI thread). Nothing allocates, locks, or does I/O on the RT path — `rustortion-core/tests/no_alloc.rs` enforces this in CI.
 
 ## Adding a stage
 

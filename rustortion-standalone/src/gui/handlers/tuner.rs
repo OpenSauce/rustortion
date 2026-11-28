@@ -30,6 +30,7 @@ impl TunerHandler {
 
                 if self.enabled {
                     self.dialog.show();
+                    audio_manager.tuner().reset();
                     audio_manager.engine().set_tuner_enabled(true);
                 } else {
                     self.dialog.hide();

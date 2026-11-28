@@ -967,26 +967,23 @@ mod message_arms {
     }
 
     #[test]
-    fn set_tuner_enabled_drain_does_not_allocate() {
-        // SetTunerEnabled(true) flips a bool; the subsequent tuner.process
-        // appends into a pre-allocated 4096-sample buffer. Stay well under the
-        // detection threshold so no AMDF run (which allocates a readout) fires.
-        // This one drives process() (not just the drain) to also cover the
-        // tuner buffer-growth path.
+    fn tuner_does_not_allocate() {
+        // Drives the tuner well past its 4096-sample analysis window with a
+        // detectable signal — pitch detection must never run on the RT thread.
         let (mut engine, handle) = full_engine(1.0, None);
-        let (input, mut output) = buffers();
+        let input: Vec<f32> = (0..BUFFER_SIZE)
+            .map(|i| (i as f32 * 0.05).sin() * 0.5)
+            .collect();
+        let mut output = vec![0.0_f32; BUFFER_SIZE];
         engine.process(&input, &mut output).unwrap();
 
         let violations = check_no_alloc(|| {
             handle.set_tuner_enabled(true);
-            for _ in 0..8 {
+            for _ in 0..128 {
                 engine.process(&input, &mut output).unwrap();
             }
         });
-        assert_eq!(
-            violations, 0,
-            "SetTunerEnabled drain allocated {violations} time(s)"
-        );
+        assert_eq!(violations, 0, "tuner allocated {violations} time(s)");
     }
 }
 
