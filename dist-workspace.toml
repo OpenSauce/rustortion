@@ -25,8 +25,8 @@ allow-dirty = ["ci"]
 # Without this, dist runs `cargo build --workspace` and compiles every member —
 # including rustortion-plugin, whose iced_baseview -> baseview dep needs x11-xcb
 # headers at build time. That plugin build is pure waste here: its output is
-# discarded, and plugin-release.yml builds the real bundles on `release:
-# published`. It also broke the v0.3.0 tag, because the apt list below covers
+# discarded, and plugin-release.yml builds the real bundles once this workflow
+# completes. It also broke the v0.3.0 tag, because the apt list below covers
 # what the standalone needs (x11-dl, dlopened at runtime) and not what baseview
 # needs, and nothing on the PR path exercises the dist build.
 precise-builds = true
