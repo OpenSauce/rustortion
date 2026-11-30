@@ -1,3 +1,20 @@
+## [0.3.1] - 2026-11-30
+
+### 🚀 Features
+
+- *(nam)* Cab detection, model metadata, and folder UX (#286)
+- *(nam)* Group models by folder in a nested picker menu (#294)
+- *(nam)* Make NAM a top-level tab with a model browser (#301)
+- *(ui)* Reopen on the last active tab (#302)
+- *(nam)* Make the sample-rate bypass warning prominent (#305)
+
+### 🐛 Bug Fixes
+
+- *(ci)* Trigger the plugin release on workflow_run, fix the Windows upload, link bundles in the notes (#282)
+- *(ci)* Give the release-notes job a repo to talk to (#283)
+- *(plugin)* Stop the editor aborting the host on Windows (#284)
+- *(plugin)* Show saved IR, pitch and filters when the editor opens (#298)
+- *(tuner)* Move pitch detection off the audio thread (#306)
 ## [0.3.0] - 2026-07-26
 
 ### 🚀 Features
@@ -28,6 +45,7 @@
 - *(standalone)* Report a missing JACK server instead of panicking (#277)
 - *(plugin)* Flush all DSP state on host transport reset (PLUG-2) (#276)
 - *(plugin)* Restore host state across a deactivate/reactivate cycle (#279)
+- *(release)* Stop dist building the plugin during the standalone release build (#281)
 
 ### 📚 Documentation
 
@@ -53,6 +71,7 @@
 - *(plugin)* Build the plugin in CI and attach bundles to releases (#271)
 - *(plugin)* Build the plugin on aarch64 Linux and Windows (#274)
 - Delete the Korg D888 reverb IRs (#278)
+- *(release)* Prepare v0.3.0 (#280)
 ## [0.2.0] - 2026-03-08
 
 ### 🚀 Features

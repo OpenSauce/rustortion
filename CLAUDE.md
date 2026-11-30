@@ -28,10 +28,12 @@ turn a release build red *after* the tag is pushed — bump it in its own PR.
 ## Releasing
 
 Tag push → `release.yml` (cargo-dist; builds the standalone for x86_64 + aarch64 Linux and calls
-`gh release create`) → `release: published` fires `plugin-release.yml`, which bundles the plugin
-natively on Linux x86_64, Linux aarch64 and Windows x86_64 and uploads the zips. The `published`
-trigger is load-bearing: a same-tag-push trigger races dist into a 404 on every upload.
-`release.yml` is dist-generated — never hand-edit it. Version lives in the four crate
+`gh release create`) → its completion fires `plugin-release.yml` via `workflow_run`, which bundles
+the plugin natively on Linux x86_64, Linux aarch64 and Windows x86_64 and uploads the zips. The
+`workflow_run` trigger is load-bearing: `release: published` never fires (dist creates the release
+with the default `GITHUB_TOKEN`), and a tag-push trigger races dist into a 404 on every upload.
+`release.yml` is dist-generated — never hand-edit it; dependabot's action-version bumps are the
+one exception, allowed by `allow-dirty = ["ci"]`. Version lives in the four crate
 `Cargo.toml`s (kept in lockstep; `xtask` stays 0.1.0 and is `dist = false`). Changelog is
 `make changelog TAG=v0.3.0` — the `TAG` is required, since without it git-cliff files the
 commits you are releasing under `[unreleased]` instead of the version being cut.
