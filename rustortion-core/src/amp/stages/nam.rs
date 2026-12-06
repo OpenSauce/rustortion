@@ -473,6 +473,45 @@ mod tests {
         assert_eq!(block_bare, block_raw);
     }
 
+    /// Chunking inside `process_block` is invisible: any host block size gives the same
+    /// output as one long block. Bitwise, because every output sample runs the same ops.
+    #[test]
+    fn block_size_does_not_change_output() {
+        let model = fixture_with_metadata(&serde_json::json!({ "loudness": -20.0 }));
+        let config = NamConfig {
+            input_gain_db: 6.0,
+            output_gain_db: -3.0,
+            mix: 0.5,
+            ..NamConfig::default()
+        };
+        let input: Vec<f32> = (0..4096)
+            .map(|i| {
+                let t = i as f32;
+                0.3f32.mul_add((t * 0.05).sin(), 0.1 * (t * 0.31).cos())
+            })
+            .collect();
+
+        let mut reference = input.clone();
+        let mut whole = config.build("fixture", &model, 48_000.0);
+        assert!(whole.is_active());
+        whole.process_block(&mut reference);
+        assert!(reference.iter().any(|&y| y.abs() > 1e-3), "model is silent");
+
+        for block in [1, 64, 511, 512, 513] {
+            let mut stage = config.build("fixture", &model, 48_000.0);
+            let mut got = input.clone();
+            for chunk in got.chunks_mut(block) {
+                stage.process_block(chunk);
+            }
+            for (i, (r, g)) in reference.iter().zip(&got).enumerate() {
+                assert!(
+                    r.to_bits() == g.to_bits(),
+                    "block {block}, sample {i}: one block {r} != chunked {g}"
+                );
+            }
+        }
+    }
+
     /// `process_block` (batched `process_buffer` + gain/mix wrapper) must match the
     /// per-sample `process` path bit-for-bit (within float tolerance). Uses the vendored
     /// MIT reference model in `tests/fixtures/`, so this runs in CI.
