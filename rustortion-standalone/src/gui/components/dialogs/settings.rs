@@ -226,7 +226,7 @@ impl SettingsDialog {
             space::horizontal(),
             button(tr!(apply))
                 .on_press(SettingsMessage::Apply)
-                .style(theme::text_button),
+                .style(theme::confirm_button),
         ]
         .spacing(SPACING_NORMAL)
         .width(Length::Fill);

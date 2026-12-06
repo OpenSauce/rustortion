@@ -16,7 +16,7 @@ use crate::components::peak_meter::PeakMeterDisplay;
 use crate::components::pitch_shift_control::PitchShiftControl;
 use crate::components::widgets::common::{
     HEADER_LEAD, SPACING_NORMAL, SPACING_TIGHT, StageViewState, TAB_BUTTON_PADDING, TEXT_SIZE_TAB,
-    section_container, section_title, styled_pick_list, text_button,
+    section, styled_pick_list, text_button,
 };
 use crate::font::HEAD_FONT;
 use crate::handlers::hotkey::HotkeyHandler;
@@ -721,7 +721,9 @@ impl<B: ParamBackend> SharedApp<B> {
                 .on_toggle(Message::InputFilterHighpassToggle)
                 .style(theme::checkbox),
             row![
-                text(tr!(cutoff)).width(LABEL_COLUMN),
+                text(tr!(cutoff))
+                    .width(LABEL_COLUMN)
+                    .style(theme::text_label),
                 slider(
                     0.0..=1000.0,
                     self.input_filter_config.hp_cutoff,
@@ -737,7 +739,8 @@ impl<B: ParamBackend> SharedApp<B> {
                     tr!(hz)
                 ))
                 .width(VALUE_COLUMN)
-                .align_x(Alignment::End),
+                .align_x(Alignment::End)
+                .style(theme::text_title),
             ]
             .height(ROW_HEIGHT)
             .align_y(Alignment::Center),
@@ -750,7 +753,9 @@ impl<B: ParamBackend> SharedApp<B> {
                 .on_toggle(Message::InputFilterLowpassToggle)
                 .style(theme::checkbox),
             row![
-                text(tr!(cutoff)).width(LABEL_COLUMN),
+                text(tr!(cutoff))
+                    .width(LABEL_COLUMN)
+                    .style(theme::text_label),
                 slider(
                     1000.0..=20000.0,
                     self.input_filter_config.lp_cutoff,
@@ -766,44 +771,36 @@ impl<B: ParamBackend> SharedApp<B> {
                     tr!(hz)
                 ))
                 .width(VALUE_COLUMN)
-                .align_x(Alignment::End),
+                .align_x(Alignment::End)
+                .style(theme::text_title),
             ]
             .height(ROW_HEIGHT)
             .align_y(Alignment::Center),
         ]
         .spacing(SPACING_TIGHT);
 
-        let input_filters_section = section_container(
-            column![section_title(tr!(input_filters)), hp_section, lp_section,]
+        let input_filters_section = section(
+            tr!(input_filters),
+            column![hp_section, lp_section]
                 .spacing(SPACING_NORMAL)
                 .into(),
         );
 
-        let pitch_section = section_container(
-            column![
-                section_title(tr!(pitch_shift)),
-                self.pitch_shift_control.view(),
-            ]
-            .spacing(SPACING_NORMAL)
-            .into(),
-        );
+        let pitch_section = section(tr!(pitch_shift), self.pitch_shift_control.view());
 
         let oversampling_factors = vec![1u32, 2, 4, 8, 16];
-        let oversampling_section = section_container(
-            column![
-                section_title(tr!(oversampling_factor)),
-                row![
-                    styled_pick_list(
-                        oversampling_factors,
-                        Some(self.oversampling_factor),
-                        Message::OversamplingChanged,
-                    ),
-                    text(format!("({}x)", self.oversampling_factor)),
-                ]
-                .spacing(SPACING_NORMAL)
-                .align_y(Alignment::Center),
+        let oversampling_section = section(
+            tr!(oversampling_factor),
+            row![
+                styled_pick_list(
+                    oversampling_factors,
+                    Some(self.oversampling_factor),
+                    Message::OversamplingChanged,
+                ),
+                text(format!("({}x)", self.oversampling_factor)),
             ]
             .spacing(SPACING_NORMAL)
+            .align_y(Alignment::Center)
             .into(),
         );
 

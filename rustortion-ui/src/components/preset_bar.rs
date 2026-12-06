@@ -105,6 +105,7 @@ impl PresetBar {
             styled_pick_list(available_presets, selected_preset.clone(), |p| {
                 PresetMessage::Select(p).into()
             })
+            .font(crate::font::HEAD_FONT)
             .width(Length::Fixed(200.0)),
         ]
         .spacing(SPACING_NORMAL)
