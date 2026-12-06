@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use nice_plug::context::gui::GuiContext;
 use nice_plug::editor::ResizeHint;
 use nice_plug::editor::dpi::LogicalSize;
 use nice_plug_iced::iced::{self, PollSubNotifier, Subscription, Task, Theme};
@@ -177,6 +178,25 @@ fn boot(
     }
     let restore = Some(RestorePhase::new(boot_size, requested));
 
+    let (shared, init_task) = startup(&params, &shared_state, ctx.nice_context.clone());
+
+    (
+        PluginApp {
+            shared,
+            params,
+            ctx,
+            restore,
+        },
+        init_task.map(EditorMessage::Ui),
+    )
+}
+
+/// The editor's app state and the start-up task that loads the chain the engine runs.
+pub fn startup(
+    params: &Arc<RustortionParams>,
+    shared_state: &Arc<SharedState>,
+    gui_context: GuiContext,
+) -> (SharedApp<PluginBackend>, Task<Message>) {
     // NOTE: no engine state is captured here — not the engine handle, not
     // the IR loader, not the sample rate. All three are owned by the engine,
     // all three are replaced by a `deactivate()`/`activate()` cycle, and
@@ -192,11 +212,7 @@ fn boot(
     let ir_bypassed = params.ir_bypass.value();
     let ir_gain = params.ir_gain.value();
 
-    let backend = PluginBackend::new(
-        params.clone(),
-        ctx.nice_context.clone(),
-        shared_state.clone(),
-    );
+    let backend = PluginBackend::new(params.clone(), gui_context, shared_state.clone());
 
     let available_irs = backend.get_available_irs();
 
@@ -281,15 +297,7 @@ fn boot(
         |stages| Task::done(Message::SetStages(stages)),
     );
 
-    (
-        PluginApp {
-            shared,
-            params,
-            ctx,
-            restore,
-        },
-        init_task.map(EditorMessage::Ui),
-    )
+    (shared, init_task)
 }
 
 fn update(app: &mut PluginApp, message: EditorMessage) -> Task<EditorMessage> {

@@ -1259,7 +1259,11 @@ nice_export_vst3!(RustortionPlugin);
 mod tests {
     use super::*;
     use nice_plug::context::process::SendEventError;
+    use nice_plug::prelude::{ParamPtr, PluginState};
+    use nice_plug_iced::iced::Task;
     use rustortion_core::amp::stages::level::LevelConfig;
+    use rustortion_ui::app::{SharedApp, UpdateResult};
+    use rustortion_ui::messages::Message;
     use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
 
@@ -1665,6 +1669,84 @@ mod tests {
         assert_eq!(activate_at(&mut plugin, 512), engaged);
         assert!(engine_fifo_engaged(&plugin));
         assert_eq!(process_blocks(&mut plugin, 100, 2), Vec::<u32>::new());
+        plugin.deactivate();
+    }
+
+    // --- QF-3 item 1: the editor opens on the chain the engine plays ---
+
+    /// A host that accepts every GUI parameter gesture and does nothing with it.
+    struct SilentHost;
+
+    impl nice_plug::context::gui::GuiContextInner for SilentHost {
+        fn plugin_api(&self) -> PluginApi {
+            PluginApi::Clap
+        }
+        unsafe fn raw_begin_set_parameter(&self, _param: ParamPtr) {}
+        unsafe fn raw_set_parameter_normalized(&self, _param: ParamPtr, _normalized: f32) {}
+        unsafe fn raw_end_set_parameter(&self, _param: ParamPtr) {}
+        fn get_state(&self) -> PluginState {
+            unreachable!("the editor start-up never reads the state")
+        }
+        fn set_state(&self, _state: PluginState) {}
+        fn request_restart(&self) {}
+    }
+
+    /// Every message `task` yields. `Task::done`/`batch` streams only yield once
+    /// (iced's `yield_now`) before their values, so a bounded re-poll drains them.
+    fn drain(task: Task<Message>) -> Vec<Message> {
+        use nice_plug_iced::iced::futures::StreamExt;
+        use nice_plug_iced::iced::runtime::{Action, task::into_stream};
+        use std::task::{Context, Poll, Waker};
+
+        let Some(mut stream) = into_stream(task) else {
+            return Vec::new();
+        };
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut messages = Vec::new();
+        for _ in 0..1024 {
+            match stream.poll_next_unpin(&mut cx) {
+                Poll::Ready(Some(Action::Output(message))) => messages.push(message),
+                Poll::Ready(Some(_)) | Poll::Pending => {}
+                Poll::Ready(None) => return messages,
+            }
+        }
+        panic!("task did not finish");
+    }
+
+    /// Feed the start-up task and every task it spawns back through `update`, as iced would.
+    fn run_startup(app: &mut SharedApp<backend::PluginBackend>, task: Task<Message>) {
+        let mut queue: std::collections::VecDeque<Message> = drain(task).into();
+        for _ in 0..256 {
+            let Some(message) = queue.pop_front() else {
+                return;
+            };
+            if let UpdateResult::Handled(task) = app.update(message) {
+                queue.extend(drain(task));
+            }
+        }
+        panic!("start-up messages did not settle");
+    }
+
+    fn stages_json(stages: &[StageConfig]) -> serde_json::Value {
+        serde_json::to_value(stages).unwrap()
+    }
+
+    #[test]
+    fn fresh_insert_editor_shows_the_chain_the_engine_plays() {
+        let mut plugin = plugin_with_params(0, 0);
+        activate_at(&mut plugin, 512);
+        let preset = factory::load_factory_presets().remove(0);
+        assert!(!preset.stages.is_empty(), "preset 0 has stages to show");
+
+        let gui = nice_plug::context::gui::GuiContext::new(Arc::new(SilentHost));
+        let (mut app, task) = editor::startup(&plugin.params, &plugin.shared, gui);
+        run_startup(&mut app, task);
+
+        assert_eq!(stages_json(&app.stages), stages_json(&preset.stages));
+        assert_eq!(
+            app.preset_handler.selected_preset_name(),
+            Some(preset.name.as_str())
+        );
         plugin.deactivate();
     }
 }
