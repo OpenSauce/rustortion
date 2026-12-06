@@ -1,3 +1,4 @@
+use crate::math::MulAdd;
 use std::f32::consts::PI;
 
 /// Convert decibels to linear amplitude.
@@ -67,7 +68,7 @@ impl DcBlocker {
 
     #[inline]
     pub fn process(&mut self, input: f32) -> f32 {
-        let output = self.coeff.mul_add(self.y_prev, input - self.x_prev);
+        let output = self.coeff.madd(self.y_prev, input - self.x_prev);
         self.x_prev = input;
         self.y_prev = output;
         output
@@ -97,7 +98,7 @@ impl OnePoleLP {
 
     #[inline]
     pub fn process(&mut self, input: f32) -> f32 {
-        self.y_prev = self.coeff.mul_add(input - self.y_prev, self.y_prev);
+        self.y_prev = self.coeff.madd(input - self.y_prev, self.y_prev);
         self.y_prev
     }
 }
@@ -151,11 +152,11 @@ impl EnvelopeFollower {
         if abs_input > self.envelope {
             self.envelope = self
                 .attack_coeff
-                .mul_add(self.envelope, (1.0 - self.attack_coeff) * abs_input);
+                .madd(self.envelope, (1.0 - self.attack_coeff) * abs_input);
         } else {
             self.envelope = self
                 .release_coeff
-                .mul_add(self.envelope, (1.0 - self.release_coeff) * abs_input);
+                .madd(self.envelope, (1.0 - self.release_coeff) * abs_input);
         }
         self.envelope
     }

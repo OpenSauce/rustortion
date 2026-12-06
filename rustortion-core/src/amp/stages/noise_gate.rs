@@ -1,3 +1,4 @@
+use crate::math::MulAdd;
 use serde::{Deserialize, Serialize};
 
 use crate::amp::stages::Stage;
@@ -102,18 +103,18 @@ impl Stage for NoiseGateStage {
             // Opening (attack)
             self.gate_state = self
                 .attack_coeff
-                .mul_add(self.gate_state, (1.0 - self.attack_coeff) * target_state);
+                .madd(self.gate_state, (1.0 - self.attack_coeff) * target_state);
         } else {
             // Closing (release)
             self.gate_state = self
                 .release_coeff
-                .mul_add(self.gate_state, (1.0 - self.release_coeff) * target_state);
+                .madd(self.gate_state, (1.0 - self.release_coeff) * target_state);
         }
 
         // Step 5: Apply gating with ratio
         let reduction = if self.gate_state < 0.999 {
             let closed_gain = 1.0 / self.ratio;
-            (1.0 - closed_gain).mul_add(self.gate_state, closed_gain)
+            (1.0 - closed_gain).madd(self.gate_state, closed_gain)
         } else {
             1.0
         };

@@ -1,5 +1,6 @@
 use crate::amp::stages::Stage;
 use crate::amp::stages::common::{finite, finite_or};
+use crate::math::MulAdd;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
@@ -76,7 +77,7 @@ impl ToneStackStage {
 
     #[inline]
     fn one_pole_lp(alpha: f32, state: &mut f32, x: f32) -> f32 {
-        *state = alpha.mul_add(x - *state, *state);
+        *state = alpha.madd(x - *state, *state);
         *state
     }
 
@@ -130,16 +131,16 @@ impl Stage for ToneStackStage {
         let mid_gain = self.mid.max(0.001);
         let treble_gain = self.treble.max(0.001);
 
-        let mut y = treble_hp.mul_add(treble_gain, bass_lp.mul_add(bass_gain, mid * mid_gain));
+        let mut y = treble_hp.madd(treble_gain, bass_lp.madd(bass_gain, mid * mid_gain));
 
         // ---------------------------------------------------------
         // 5. Presence -- high-shelf (+-6 dB, dB-mapped)
         // ---------------------------------------------------------
         let pres_alpha = self.alpha(presence_f);
-        self.presence_lp = pres_alpha.mul_add(y - self.presence_lp, self.presence_lp);
+        self.presence_lp = pres_alpha.madd(y - self.presence_lp, self.presence_lp);
         let pres_db = (self.presence - 1.0) * 6.0;
         let pres_lin = 10.0_f32.powf(pres_db / 20.0);
-        let shelf = (y - self.presence_lp).mul_add(pres_lin, self.presence_lp);
+        let shelf = (y - self.presence_lp).madd(pres_lin, self.presence_lp);
 
         // ---------------------------------------------------------
         // 6. Model flavour adjustments

@@ -1,3 +1,4 @@
+use crate::math::MulAdd;
 use serde::{Deserialize, Serialize};
 
 use crate::amp::stages::Stage;
@@ -40,9 +41,9 @@ impl CombFilter {
         let output = self.buffer[self.write_pos];
 
         // One-pole lowpass in feedback path
-        self.filterstore = self.damp2.mul_add(output, self.damp1 * self.filterstore);
+        self.filterstore = self.damp2.madd(output, self.damp1 * self.filterstore);
 
-        self.buffer[self.write_pos] = self.feedback.mul_add(self.filterstore, input);
+        self.buffer[self.write_pos] = self.feedback.madd(self.filterstore, input);
 
         self.write_pos += 1;
         if self.write_pos >= self.buffer.len() {
@@ -93,7 +94,7 @@ impl AllpassFilter {
         let bufout = self.buffer[self.write_pos];
         let output = bufout - input;
 
-        self.buffer[self.write_pos] = ALLPASS_FEEDBACK.mul_add(bufout, input);
+        self.buffer[self.write_pos] = ALLPASS_FEEDBACK.madd(bufout, input);
 
         self.write_pos += 1;
         if self.write_pos >= self.buffer.len() {
@@ -172,7 +173,7 @@ impl Stage for ReverbStage {
         }
 
         // Dry/wet mix
-        (1.0 - self.mix).mul_add(input, self.mix * out)
+        (1.0 - self.mix).madd(input, self.mix * out)
     }
 
     /// Drains the whole tank: all 8 comb delay lines (and their damping

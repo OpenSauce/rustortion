@@ -1,3 +1,4 @@
+use crate::math::MulAdd;
 use serde::{Deserialize, Serialize};
 
 use crate::amp::stages::Stage;
@@ -34,12 +35,12 @@ impl Stage for PreampStage {
         const DRIVE_SCALE: f32 = 1.8;
         const CLIPPER_SCALE: f32 = 0.3;
 
-        let drive = self.gain.mul_add(DRIVE_SCALE, DRIVE_MIN);
+        let drive = self.gain.madd(DRIVE_SCALE, DRIVE_MIN);
 
         // --- Initial asymmetric soft clip with DC compensation ---
         // Instead of adding DC to the input, shift the tanh curve, recenter, and apply
         // bias-dependent level normalization via `bias_comp`:
-        let pre = (drive.mul_add(input, self.bias).tanh() - self.bias.tanh()) * self.bias_comp;
+        let pre = (drive.madd(input, self.bias).tanh() - self.bias.tanh()) * self.bias_comp;
 
         // Inter-stage lowpass: models plate load capacitance rolling off upper
         // harmonics before they reach the next nonlinearity. Without this,
@@ -49,7 +50,7 @@ impl Stage for PreampStage {
         // Main clipper expects roughly zero-centered signal; keep threshold tied to gain
         let clipped = self
             .clipper_type
-            .process(filtered, self.gain.mul_add(CLIPPER_SCALE, 1.0));
+            .process(filtered, self.gain.madd(CLIPPER_SCALE, 1.0));
 
         // Remove any residual DC so next stage gets a clean, centered signal
         self.dc_blocker.process(clipped)

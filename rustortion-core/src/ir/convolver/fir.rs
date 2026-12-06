@@ -1,3 +1,4 @@
+use crate::math::MulAdd;
 use anyhow::Result;
 
 /// Simple time-domain FIR convolver using a ring buffer.
@@ -53,7 +54,7 @@ impl FirConvolver {
         let mut idx = self.write_pos;
 
         for &coeff in &self.coefficients {
-            output = self.input_buffer[idx].mul_add(coeff, output);
+            output = self.input_buffer[idx].madd(coeff, output);
             if idx == 0 {
                 idx = len - 1;
             } else {

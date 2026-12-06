@@ -1,3 +1,4 @@
+use crate::math::MulAdd;
 use serde::{Deserialize, Serialize};
 
 use crate::amp::stages::Stage;
@@ -56,7 +57,7 @@ impl DelayStage {
 impl Stage for DelayStage {
     fn process(&mut self, input: f32) -> f32 {
         // Smooth delay time to prevent clicks
-        self.delay_samples_smoothed = self.smooth_coeff.mul_add(
+        self.delay_samples_smoothed = self.smooth_coeff.madd(
             self.delay_samples_smoothed,
             (1.0 - self.smooth_coeff) * self.delay_samples_target,
         );
@@ -74,16 +75,16 @@ impl Stage for DelayStage {
         let prev_idx = (self.write_pos + buf_len - delay_whole - 1) % buf_len;
 
         // Linear interpolation between the two nearest samples
-        let delayed = (1.0 - frac).mul_add(self.buffer[read_idx], frac * self.buffer[prev_idx]);
+        let delayed = (1.0 - frac).madd(self.buffer[read_idx], frac * self.buffer[prev_idx]);
 
         // Write input + feedback into buffer
-        self.buffer[self.write_pos] = self.feedback.mul_add(delayed, input);
+        self.buffer[self.write_pos] = self.feedback.madd(delayed, input);
 
         // Advance write position
         self.write_pos = (self.write_pos + 1) % buf_len;
 
         // Dry/wet mix
-        (1.0 - self.mix).mul_add(input, self.mix * delayed)
+        (1.0 - self.mix).madd(input, self.mix * delayed)
     }
 
     /// Empties the echo line so no repeat survives a seek, and snaps the delay

@@ -1,3 +1,4 @@
+use crate::math::MulAdd;
 use serde::{Deserialize, Serialize};
 
 use crate::amp::stages::Stage;
@@ -87,12 +88,12 @@ impl LR4Filter {
     #[inline]
     fn process(&mut self, input: f32) -> f32 {
         // First biquad
-        let y1 = self.a2.mul_add(
+        let y1 = self.a2.madd(
             -self.y2_1,
-            self.a1.mul_add(
+            self.a1.madd(
                 -self.y1_1,
                 self.b2
-                    .mul_add(self.x2_1, self.b0.mul_add(input, self.b1 * self.x1_1)),
+                    .madd(self.x2_1, self.b0.madd(input, self.b1 * self.x1_1)),
             ),
         );
         self.x2_1 = self.x1_1;
@@ -101,12 +102,12 @@ impl LR4Filter {
         self.y1_1 = y1;
 
         // Second biquad (cascade)
-        let y2 = self.a2.mul_add(
+        let y2 = self.a2.madd(
             -self.y2_2,
-            self.a1.mul_add(
+            self.a1.madd(
                 -self.y1_2,
                 self.b2
-                    .mul_add(self.x2_2, self.b0.mul_add(y1, self.b1 * self.x1_2)),
+                    .madd(self.x2_2, self.b0.madd(y1, self.b1 * self.x1_2)),
             ),
         );
         self.x2_2 = self.x1_2;
@@ -122,7 +123,7 @@ impl LR4Filter {
 #[inline]
 fn saturate(input: f32, drive: f32) -> f32 {
     // Drive scales from 1.0 (clean) to ~10 (heavy saturation)
-    let drive_scaled = drive.mul_add(9.0, 1.0);
+    let drive_scaled = drive.madd(9.0, 1.0);
     let x = input * drive_scaled;
     // Soft clipping bounded to (-1, 1)
     x / (1.0 + x.abs())
@@ -246,19 +247,19 @@ impl Stage for MultibandSaturatorStage {
         // Apply saturation with envelope-based gain compensation
         // This helps maintain consistent apparent loudness
         let low_sat = if low_env > 0.0001 {
-            saturate(low / (1.0 + low_env), self.low_drive) * low_env.mul_add(0.5, 1.0)
+            saturate(low / (1.0 + low_env), self.low_drive) * low_env.madd(0.5, 1.0)
         } else {
             saturate(low, self.low_drive)
         };
 
         let mid_sat = if mid_env > 0.0001 {
-            saturate(mid / (1.0 + mid_env), self.mid_drive) * mid_env.mul_add(0.5, 1.0)
+            saturate(mid / (1.0 + mid_env), self.mid_drive) * mid_env.madd(0.5, 1.0)
         } else {
             saturate(mid, self.mid_drive)
         };
 
         let high_sat = if high_env > 0.0001 {
-            saturate(high / (1.0 + high_env), self.high_drive) * high_env.mul_add(0.5, 1.0)
+            saturate(high / (1.0 + high_env), self.high_drive) * high_env.madd(0.5, 1.0)
         } else {
             saturate(high, self.high_drive)
         };
