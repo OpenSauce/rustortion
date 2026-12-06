@@ -91,8 +91,10 @@ pub fn icon_button(
     message: Option<Message>,
     style: fn(&Theme, button::Status) -> button::Style,
 ) -> Element<'_, Message> {
-    let btn = button(text(icon))
+    // Centred across the whole 30 px: a 10 px content box pushed wide glyphs (▼) off centre.
+    let btn = button(text(icon).width(Length::Fill).align_x(Alignment::Center))
         .width(Length::Fixed(ICON_BUTTON_WIDTH))
+        .padding([PADDING_SMALL, 0.0])
         .style(style);
 
     if let Some(msg) = message {
@@ -236,19 +238,26 @@ enum HeaderSlot {
     Remove,
 }
 
-/// K-2: [▼/▶] [⏻] title · [↑] [↓] [×]. K-3 (NAM pane) drops the collapse button.
-const fn header_slots(collapsible: bool) -> &'static [HeaderSlot] {
+/// Which stage header to build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderKind {
+    /// K-2: [▼/▶] [⏻] title · [↑] [↓] [×].
+    Card,
+    /// K-3: the card header without the collapse button.
+    NamPane,
+}
+
+const fn header_slots(kind: HeaderKind) -> &'static [HeaderSlot] {
     use HeaderSlot::{Bypass, Collapse, MoveDown, MoveUp, Remove, Title};
-    if collapsible {
-        &[Collapse, Bypass, Title, MoveUp, MoveDown, Remove]
-    } else {
-        &[Bypass, Title, MoveUp, MoveDown, Remove]
+    match kind {
+        HeaderKind::Card => &[Collapse, Bypass, Title, MoveUp, MoveDown, Remove],
+        HeaderKind::NamPane => &[Bypass, Title, MoveUp, MoveDown, Remove],
     }
 }
 
 /// iced's default relative line height.
 const DEFAULT_LINE_HEIGHT: f32 = 1.3;
-const POWER_GLYPH_SIZE: f32 = 24.0;
+const POWER_GLYPH_SIZE: f32 = 28.0;
 
 fn bypass_button<'a>(idx: usize, bypassed: bool) -> Element<'a, Message> {
     let style = if bypassed {
@@ -316,20 +325,36 @@ fn header_slot<'a>(
     }
 }
 
-/// The shared stage header: K-2 with `collapsible`, the K-3 NAM pane header without.
+/// The shared stage header (K-2 for cards, K-3 for the NAM pane).
 /// Only the title dims when bypassed; the controls keep full contrast (K-5).
 pub fn stage_header<'a>(
     title: &str,
     idx: usize,
     state: &StageViewState,
-    collapsible: bool,
+    kind: HeaderKind,
 ) -> Element<'a, Message> {
-    row(header_slots(collapsible)
+    row(header_slots(kind)
         .iter()
         .map(|&slot| header_slot(slot, title, idx, state)))
     .spacing(SPACING_TIGHT)
     .align_y(Alignment::Center)
     .into()
+}
+
+/// 5 px top and bottom for collapsed cards and link rows (K-4), 10 px for open cards; the
+/// sides are always 10 px, so ⏻, titles and × line up across all three.
+const fn card_padding(collapsed: bool) -> iced::Padding {
+    let y = if collapsed {
+        PADDING_SMALL
+    } else {
+        PADDING_NORMAL
+    };
+    iced::Padding {
+        top: y,
+        bottom: y,
+        left: PADDING_NORMAL,
+        right: PADDING_NORMAL,
+    }
 }
 
 /// A stage drawn as one row with no body: [⏻] label [Open] [↑] [↓] [×], indented by
@@ -359,7 +384,7 @@ pub fn stage_link_row<'a>(
     ]
     .spacing(SPACING_TIGHT)
     .align_y(Alignment::Center)
-    .padding(PADDING_SMALL);
+    .padding(card_padding(true));
 
     container(content)
         .width(Length::Fill)
@@ -376,19 +401,14 @@ pub fn stage_card<'a>(
     body: impl FnOnce() -> Element<'a, Message>,
 ) -> Element<'a, Message> {
     let title = format!("{} {}", stage_name, idx + 1);
-    let mut content = column![stage_header(&title, idx, &state, true)].spacing(SPACING_TIGHT);
+    let mut content =
+        column![stage_header(&title, idx, &state, HeaderKind::Card)].spacing(SPACING_TIGHT);
 
     if !state.is_collapsed {
         content = content.push(dimmed_if(state.bypassed, body()));
     }
 
-    let padding = if state.is_collapsed {
-        PADDING_SMALL
-    } else {
-        PADDING_NORMAL
-    };
-
-    container(content.padding(padding))
+    container(content.padding(card_padding(state.is_collapsed)))
         .width(Length::Fill)
         .style(card_style)
         .into()
@@ -528,11 +548,21 @@ mod tests {
     }
 
     #[test]
+    fn cards_and_link_rows_share_their_side_insets() {
+        // The link row pads like a collapsed card and leaves the collapse button's width
+        // empty, so its ⏻ lines up with every card's.
+        let (open, shut) = (card_padding(false), card_padding(true));
+        assert!((open.left - shut.left).abs() < f32::EPSILON);
+        assert!((open.right - shut.right).abs() < f32::EPSILON);
+        assert!((shut.top - PADDING_SMALL).abs() < f32::EPSILON, "K-4");
+    }
+
+    #[test]
     fn card_header_is_collapse_bypass_title_then_move_and_remove() {
         use HeaderSlot::{Bypass, Collapse, MoveDown, MoveUp, Remove, Title};
         // K-2.
         assert_eq!(
-            header_slots(true),
+            header_slots(HeaderKind::Card),
             [Collapse, Bypass, Title, MoveUp, MoveDown, Remove]
         );
     }
@@ -542,7 +572,7 @@ mod tests {
         use HeaderSlot::{Bypass, MoveDown, MoveUp, Remove, Title};
         // K-3: ⏻ left of the title, × right-most.
         assert_eq!(
-            header_slots(false),
+            header_slots(HeaderKind::NamPane),
             [Bypass, Title, MoveUp, MoveDown, Remove]
         );
     }

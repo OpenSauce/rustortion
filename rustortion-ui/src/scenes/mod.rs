@@ -153,6 +153,20 @@ pub fn all() -> Vec<Scene> {
         Scene::new("standalone-nam-800x600", Standalone, (800.0, 600.0), || {
             tab(Tab::Nam)
         }),
+        // K-4/K-5/K-6: collapsed Noise Gate, bypassed Preamp (with its pick list) and NAM row.
+        Scene::new(
+            "standalone-amp-bypassed-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || {
+                vec![
+                    Message::TabSelected(Tab::Amp),
+                    Message::ToggleStageCollapse(0),
+                    Message::ToggleStageBypass(1),
+                    Message::ToggleStageBypass(2),
+                ]
+            },
+        ),
     ]
 }
 

@@ -13,8 +13,8 @@ use crate::components::nam_browser::{NamBrowser, NamViewContext};
 use crate::components::peak_meter::PeakMeterDisplay;
 use crate::components::pitch_shift_control::PitchShiftControl;
 use crate::components::widgets::common::{
-    PADDING_LARGE, PADDING_NORMAL, SPACING_NORMAL, SPACING_TIGHT, StageViewState,
-    TAB_BUTTON_PADDING, TEXT_SIZE_TAB, section_container, section_title,
+    PADDING_LARGE, SPACING_NORMAL, SPACING_TIGHT, StageViewState, TAB_BUTTON_PADDING,
+    TEXT_SIZE_TAB, section_container, section_title,
 };
 use crate::handlers::hotkey::HotkeyHandler;
 use crate::handlers::preset::PresetHandler;
@@ -543,7 +543,11 @@ impl<B: ParamBackend> SharedApp<B> {
 
         let content = column![
             collapse_toggle,
-            scrollable(stage_col.padding(PADDING_NORMAL)).height(Length::Fill),
+            // No inner padding: cards share the outer gutter with Collapse All and the add
+            // bar; the embedded scrollbar takes its own lane instead of covering them.
+            scrollable(stage_col)
+                .spacing(SPACING_NORMAL)
+                .height(Length::Fill),
             add_bar,
         ]
         .spacing(SPACING_TIGHT);
@@ -610,12 +614,9 @@ impl<B: ParamBackend> SharedApp<B> {
     }
 
     fn view_cabinet_tab(&self) -> Element<'_, Message> {
-        let content = scrollable(
-            column![self.ir_cabinet_control.view()]
-                .width(Length::Fill)
-                .padding(PADDING_NORMAL),
-        )
-        .height(Length::Fill);
+        let content = scrollable(column![self.ir_cabinet_control.view()].width(Length::Fill))
+            .spacing(SPACING_NORMAL)
+            .height(Length::Fill);
 
         view_tab_panel(content.into())
     }
@@ -707,9 +708,9 @@ impl<B: ParamBackend> SharedApp<B> {
 
         let content = scrollable(
             column![input_filters_section, pitch_section, oversampling_section,]
-                .spacing(SPACING_NORMAL)
-                .padding(PADDING_NORMAL),
+                .spacing(SPACING_NORMAL),
         )
+        .spacing(SPACING_NORMAL)
         .height(Length::Fill);
 
         view_tab_panel(content.into())

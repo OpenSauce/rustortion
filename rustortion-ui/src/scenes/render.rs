@@ -140,8 +140,9 @@ pub fn render_with(scene: &Scene, fonts: FontSet) -> Result<Rendered, Error> {
     )
 }
 
-/// Loads Inter and the icon font into iced's global font system once; with [`FontSet::Embedded`] also drops
-/// every system face and points the generic sans-serif at Inter.
+/// Loads Inter and the icon font into iced's global font system once; with
+/// [`FontSet::Embedded`] also drops every system face and points the generic sans-serif at
+/// Inter.
 pub fn install_fonts(fonts: FontSet) -> Result<(), Error> {
     static INSTALLED: OnceLock<FontSet> = OnceLock::new();
     let installed = *INSTALLED.get_or_init(|| {
@@ -259,6 +260,7 @@ pub fn write_png(path: &Path, png: &[u8]) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::font::ICON_FONT;
     use crate::scenes::by_id;
 
     #[test]
@@ -305,7 +307,7 @@ mod tests {
                 installed: FontSet::Embedded
             })
         ));
-        // Inter and the icon font (`font::ICON_FONT`'s family), and no system face.
+        // Inter and the icon font, and no system face.
         let mut system = font_system()
             .write()
             .unwrap_or_else(PoisonError::into_inner);
@@ -315,7 +317,10 @@ mod tests {
             .flat_map(|face| face.families.iter().map(|(name, _)| name.as_str()))
             .collect();
         assert!(families.contains(EMBEDDED_FAMILY), "{families:?}");
-        assert!(families.contains("Rustortion Icons"), "{families:?}");
+        let iced::font::Family::Name(icons) = ICON_FONT.family else {
+            panic!("ICON_FONT names no family");
+        };
+        assert!(families.contains(icons), "{families:?}");
         assert!(
             db.faces()
                 .all(|face| matches!(face.source, fontdb::Source::Binary(_))),
