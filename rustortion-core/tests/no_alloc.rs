@@ -1149,6 +1149,118 @@ mod message_arms {
         assert_eq!(handle.rejected_messages(), 6);
     }
 
+    /// Counts log records made on the calling thread; never formats, so it never allocates.
+    struct ThreadLogCounter;
+
+    thread_local! {
+        static LOG_RECORDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    impl log::Log for ThreadLogCounter {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
+        }
+        fn log(&self, _: &log::Record<'_>) {
+            LOG_RECORDS.with(|n| n.set(n.get() + 1));
+        }
+        fn flush(&self) {}
+    }
+
+    static LOG_COUNTER: ThreadLogCounter = ThreadLogCounter;
+
+    /// Log records this thread makes during `body`, with every level enabled.
+    fn log_records(body: impl FnOnce()) -> usize {
+        // Only this test installs a logger; it counts per thread, so parallel tests can't leak in.
+        let _ = log::set_logger(&LOG_COUNTER);
+        log::set_max_level(log::LevelFilter::Trace);
+        LOG_RECORDS.with(|n| n.set(0));
+        body();
+        LOG_RECORDS.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn every_message_kind_drains_without_allocating_or_logging() {
+        // A burst of every `EngineMessage` variant (accepted and refused arms, both recorder
+        // arms) on a standalone engine at full debug logging: nothing may allocate or log.
+        let max_ir_samples = (SAMPLE_RATE * DEFAULT_MAX_IR_MS) / 1000;
+        let mut cabinet = IrCabinet::new(ConvolverType::Fir, max_ir_samples);
+        cabinet.set_convolver(make_fir_convolver());
+        let (tuner, _) = Tuner::new(SAMPLE_RATE);
+        let (peak_meter, _) = PeakMeter::new(SAMPLE_RATE);
+        let samplers = Samplers::new(BUFFER_SIZE, 1.0, SAMPLE_RATE).unwrap();
+        let metronome = Metronome::new(120.0, SAMPLE_RATE);
+        let (rt_drop, _rt_drop_rx) = RtDropHandle::new();
+        let (mut engine, handle) = Engine::new(
+            tuner,
+            samplers,
+            Some(cabinet),
+            peak_meter,
+            metronome,
+            rt_drop,
+        )
+        .unwrap();
+        let (input, mut output) = buffers();
+        handle.add_stage(0, Box::new(LevelStage::new(0.5)));
+        engine.process(&input, &mut output).unwrap();
+
+        let rec_a = tempfile::tempdir().unwrap();
+        let rec_b = tempfile::tempdir().unwrap();
+        let level = || -> Box<dyn Stage> { Box::new(LevelStage::new(0.5)) };
+        let filter = |kind, hz| -> Option<Box<dyn Stage>> {
+            Some(Box::new(FilterStage::new(kind, hz, SAMPLE_RATE_F32)))
+        };
+        // GUI-thread work: build and queue every message.
+        let mut chain = AmplifierChain::new();
+        chain.add_stage(level());
+        chain.add_stage(level());
+        handle.set_amp_chain(chain);
+        handle.set_input_filters(
+            filter(FilterType::Highpass, 80.0),
+            filter(FilterType::Lowpass, 8000.0),
+        );
+        handle.set_parameter(0, "gain", 0.25);
+        handle.set_parameter(0, "gain", f32::NAN); // refused
+        handle.replace_stage(0, level());
+        handle.replace_stage(9, level()); // refused
+        handle.add_stage(1, level());
+        handle.remove_stage(1);
+        handle.remove_stage(9); // refused
+        handle.swap_stages(0, 1);
+        handle.set_stage_bypassed(0, true);
+        handle.set_stage_bypassed(9, true); // refused
+        handle
+            .start_recording(SAMPLE_RATE, rec_a.path().to_str().unwrap(), BUFFER_SIZE)
+            .unwrap();
+        handle
+            .start_recording(SAMPLE_RATE, rec_b.path().to_str().unwrap(), BUFFER_SIZE)
+            .unwrap(); // refused: already recording
+        handle.stop_recording();
+        handle.stop_recording(); // nothing to stop
+        handle.swap_ir_convolver(PreparedIr {
+            name: "burst".to_string(),
+            convolver: Box::new(make_fir_convolver()),
+        });
+        handle.clear_ir();
+        handle.set_ir_bypass(true);
+        handle.set_ir_gain(0.5);
+        handle.set_tuner_enabled(true);
+        handle.set_pitch_shift(5);
+        handle.set_pitch_shift(0);
+        handle.set_samplers(Samplers::new(BUFFER_SIZE, 1.0, SAMPLE_RATE).unwrap());
+
+        let mut violations = 0;
+        let records = log_records(|| violations = check_no_alloc(|| engine.handle_messages()));
+        assert_eq!(
+            violations, 0,
+            "message burst allocated {violations} time(s)"
+        );
+        assert_eq!(
+            records, 0,
+            "handle_messages logged {records} record(s) on the RT thread"
+        );
+        assert_eq!(handle.rejected_messages(), 4);
+    }
+
     #[test]
     fn remove_stage_drain_does_not_allocate() {
         // RemoveStage removes from the Vec and retires the old stage via
