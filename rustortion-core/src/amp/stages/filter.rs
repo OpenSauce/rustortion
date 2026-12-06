@@ -1,4 +1,6 @@
 use crate::amp::stages::Stage;
+use crate::amp::stages::common::finite_or;
+use crate::preset::InputFilterConfig;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
@@ -50,6 +52,12 @@ impl FilterStage {
     }
 
     pub fn new(filter_type: FilterType, cutoff: f32, sample_rate: f32) -> Self {
+        let d = InputFilterConfig::DEFAULT;
+        let fallback = match filter_type {
+            FilterType::Highpass => d.hp_cutoff,
+            FilterType::Lowpass => d.lp_cutoff,
+        };
+        let cutoff = finite_or(cutoff, fallback);
         Self {
             filter_type,
             cutoff,

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::amp::stages::Stage;
-use crate::amp::stages::common::{EnvelopeFollower, calculate_coefficient, db_to_lin};
+use crate::amp::stages::common::{EnvelopeFollower, calculate_coefficient, db_to_lin, finite_or};
 
 pub struct CompressorStage {
     attack_ms: f32,  // Attack time in milliseconds
@@ -22,12 +22,15 @@ impl CompressorStage {
         makeup_db: f32,
         sample_rate: f32,
     ) -> Self {
+        let d = CompressorConfig::DEFAULT;
+        let attack_ms = finite_or(attack_ms, d.attack_ms);
+        let release_ms = finite_or(release_ms, d.release_ms);
         Self {
             attack_ms,
             release_ms,
-            threshold: db_to_lin(threshold_db),
-            ratio,
-            makeup: db_to_lin(makeup_db),
+            threshold: db_to_lin(finite_or(threshold_db, d.threshold_db)),
+            ratio: finite_or(ratio, d.ratio),
+            makeup: db_to_lin(finite_or(makeup_db, d.makeup_db)),
             envelope: EnvelopeFollower::from_ms(attack_ms, release_ms, sample_rate),
             sample_rate,
         }
@@ -341,18 +344,20 @@ pub struct CompressorConfig {
 
 impl Default for CompressorConfig {
     fn default() -> Self {
-        Self {
-            attack_ms: 1.0,
-            release_ms: 100.0,
-            threshold_db: -20.0,
-            ratio: 4.0,
-            makeup_db: 0.0,
-            bypassed: false,
-        }
+        Self::DEFAULT
     }
 }
 
 impl CompressorConfig {
+    pub const DEFAULT: Self = Self {
+        attack_ms: 1.0,
+        release_ms: 100.0,
+        threshold_db: -20.0,
+        ratio: 4.0,
+        makeup_db: 0.0,
+        bypassed: false,
+    };
+
     pub fn to_stage(&self, sample_rate: f32) -> CompressorStage {
         CompressorStage::new(
             self.attack_ms,

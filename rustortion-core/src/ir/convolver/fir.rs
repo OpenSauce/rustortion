@@ -23,6 +23,7 @@ impl FirConvolver {
     }
 
     pub fn set_ir(&mut self, ir: &[f32]) -> Result<()> {
+        super::ensure_finite(ir)?;
         // Truncate IR if longer than max
         let truncated_len = ir.len().min(self.max_length);
 
