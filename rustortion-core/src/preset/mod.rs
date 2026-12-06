@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 pub mod manager;
 pub mod stage_config;
 
+use crate::amp::stages::common::finite_or;
 use crate::ir::cabinet::DEFAULT_IR_GAIN;
 
 pub use manager::Manager;
@@ -18,13 +19,17 @@ pub struct InputFilterConfig {
 
 impl Default for InputFilterConfig {
     fn default() -> Self {
-        Self {
-            hp_enabled: true,
-            hp_cutoff: 100.0,
-            lp_enabled: true,
-            lp_cutoff: 8000.0,
-        }
+        Self::DEFAULT
     }
+}
+
+impl InputFilterConfig {
+    pub const DEFAULT: Self = Self {
+        hp_enabled: true,
+        hp_cutoff: 100.0,
+        lp_enabled: true,
+        lp_cutoff: 8000.0,
+    };
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,7 +88,8 @@ impl Preset {
             author: None,
             stages,
             ir_name,
-            ir_gain,
+            // serde_json writes NaN/inf as `null`, which would make the saved preset unloadable.
+            ir_gain: finite_or(ir_gain, DEFAULT_IR_GAIN),
             pitch_shift_semitones,
             input_filters,
             ir_enabled: None,

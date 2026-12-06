@@ -1,3 +1,6 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use anyhow::Result;
 use crossbeam::channel::{Receiver, Sender, bounded};
 use log::{debug, error};
@@ -153,11 +156,15 @@ pub struct Engine {
     /// Sticky until read via [`Engine::take_nonfinite_seen`]; the RT thread
     /// only ever sets a `bool` here, reporting happens off the audio thread.
     nonfinite_seen: bool,
+    /// Messages refused on the audio thread (bad parameter, missing stage). Counted
+    /// rather than logged: a log record formats and writes to stderr on the RT thread.
+    rejected_messages: Arc<AtomicU32>,
 }
 
 #[derive(Clone)]
 pub struct EngineHandle {
     engine_sender: Sender<EngineMessage>,
+    rejected_messages: Arc<AtomicU32>,
 }
 
 impl Engine {
@@ -170,6 +177,7 @@ impl Engine {
         rt_drop: RtDropHandle,
     ) -> Result<(Self, EngineHandle)> {
         let (engine_sender, engine_receiver) = bounded::<EngineMessage>(128);
+        let rejected_messages = Arc::new(AtomicU32::new(0));
         let (input_meter, _) = peak_meter.new_like();
 
         let mut engine = Self {
@@ -192,10 +200,17 @@ impl Engine {
             fast_path_event: None,
             fast_path_reported: false,
             nonfinite_seen: false,
+            rejected_messages: Arc::clone(&rejected_messages),
         };
         engine.recompute_tail();
 
-        Ok((engine, EngineHandle { engine_sender }))
+        Ok((
+            engine,
+            EngineHandle {
+                engine_sender,
+                rejected_messages,
+            },
+        ))
     }
 
     /// Create an engine for plugin use (no JACK, no recorder, no file I/O).
@@ -214,6 +229,7 @@ impl Engine {
             Samplers::new_variable_block(max_buffer_size, oversample_factor, sample_rate)?;
         let (rt_drop_handle, rt_drop_rx) = RtDropHandle::new();
         let (engine_sender, engine_receiver) = bounded::<EngineMessage>(128);
+        let rejected_messages = Arc::new(AtomicU32::new(0));
 
         let mut engine = Self {
             chain: Box::new(AmplifierChain::new()),
@@ -235,10 +251,15 @@ impl Engine {
             fast_path_event: None,
             fast_path_reported: false,
             nonfinite_seen: false,
+            rejected_messages: Arc::clone(&rejected_messages),
         };
         engine.recompute_tail();
 
-        Ok((engine, EngineHandle { engine_sender }, rt_drop_rx))
+        let handle = EngineHandle {
+            engine_sender,
+            rejected_messages,
+        };
+        Ok((engine, handle, rt_drop_rx))
     }
 
     pub fn process(&mut self, input: &[f32], output: &mut [f32]) -> Result<()> {
@@ -428,6 +449,11 @@ impl Engine {
     /// taken.
     pub const fn take_fast_path_event(&mut self) -> Option<usize> {
         self.fast_path_event.take()
+    }
+
+    /// RT-safe: one relaxed atomic add, no formatting or I/O.
+    fn reject_message(&self) {
+        self.rejected_messages.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Read and clear the non-finite flag set by the input and signal-path guards.
@@ -663,20 +689,21 @@ impl Engine {
                     debug!("Received new amplifier chain");
                 }
                 EngineMessage::SetParameter(idx, name, value) => {
-                    if let Some(result) = self.chain.set_parameter(idx, name, value) {
-                        if let Err(e) = result {
-                            error!("Failed to set parameter '{name}' on stage {idx}: {e}");
-                        }
-                    } else {
-                        error!("SetParameter: stage index {idx} out of bounds");
+                    if !matches!(self.chain.set_parameter(idx, name, value), Some(Ok(()))) {
+                        self.reject_message();
                     }
                 }
                 EngineMessage::ReplaceStage(idx, new_stage) => {
-                    if let Some(old) = self.chain.replace_stage(idx, new_stage) {
-                        self.rt_drop.retire(old);
-                        debug!("Replaced stage at index {idx}");
-                    } else {
-                        error!("ReplaceStage: stage index {idx} out of bounds");
+                    // Either way a box leaves the chain; retire it so nothing frees here.
+                    match self.chain.replace_stage(idx, new_stage) {
+                        Ok(old) => {
+                            self.rt_drop.retire(old);
+                            debug!("Replaced stage at index {idx}");
+                        }
+                        Err(rejected) => {
+                            self.rt_drop.retire(rejected);
+                            self.reject_message();
+                        }
                     }
                 }
                 EngineMessage::AddStage(idx, stage) => {
@@ -685,6 +712,7 @@ impl Engine {
                         // stage off the RT thread rather than dropping (freeing)
                         // it here. The UI caps stage count, so this is a backstop.
                         self.rt_drop.retire(rejected);
+                        self.reject_message();
                     } else {
                         debug!("Added stage at index {idx}");
                     }
@@ -694,7 +722,7 @@ impl Engine {
                         self.rt_drop.retire(old);
                         debug!("Removed stage at index {idx}");
                     } else {
-                        error!("RemoveStage: stage index {idx} out of bounds");
+                        self.reject_message();
                     }
                 }
                 EngineMessage::SwapStages(a, b) => {
@@ -705,7 +733,7 @@ impl Engine {
                     if self.chain.set_bypassed(idx, bypassed) {
                         debug!("Stage {idx} bypass: {bypassed}");
                     } else {
-                        error!("SetStageBypassed: stage index {idx} out of bounds");
+                        self.reject_message();
                     }
                 }
                 EngineMessage::SetInputFilters(hp, lp) => {
@@ -829,6 +857,12 @@ impl Drop for Engine {
 }
 
 impl EngineHandle {
+    /// How many messages the engine has refused since it was built (wraps at `u32::MAX`):
+    /// an out-of-range or non-finite parameter, or a stage index that does not exist.
+    pub fn rejected_messages(&self) -> u32 {
+        self.rejected_messages.load(Ordering::Relaxed)
+    }
+
     pub fn send(&self, message: EngineMessage) {
         self.engine_sender.try_send(message).unwrap_or_else(|e| {
             error!("Failed to send engine message: {e}");

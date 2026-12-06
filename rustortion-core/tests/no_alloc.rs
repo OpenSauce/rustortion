@@ -1128,6 +1128,28 @@ mod message_arms {
     }
 
     #[test]
+    fn rejected_message_drain_does_not_allocate_or_free() {
+        // Rejected messages are counted, not logged; an out-of-range ReplaceStage
+        // retires the stage it carried instead of dropping it on the RT thread.
+        let (mut engine, handle, _rx) = plugin_engine(1.0);
+        let (input, mut output) = buffers();
+        handle.add_stage(0, Box::new(LevelStage::new(0.5)));
+        let violations = assert_drain_alloc_free(&mut engine, &input, &mut output, || {
+            handle.set_parameter(0, "gain", f32::NAN);
+            handle.set_parameter(0, "gain", 5.0);
+            handle.set_parameter(7, "gain", 0.5);
+            handle.replace_stage(7, Box::new(LevelStage::new(0.25)));
+            handle.remove_stage(7);
+            handle.set_stage_bypassed(7, true);
+        });
+        assert_eq!(
+            violations, 0,
+            "rejected-message drain allocated or freed {violations} time(s)"
+        );
+        assert_eq!(handle.rejected_messages(), 6);
+    }
+
+    #[test]
     fn remove_stage_drain_does_not_allocate() {
         // RemoveStage removes from the Vec and retires the old stage via
         // rt_drop. Vec::remove does not reallocate.

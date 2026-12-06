@@ -49,18 +49,18 @@ impl Drop for IrLoadHandle {
     }
 }
 
-/// Build a `Convolver` from IR coefficients.
-fn build_convolver(coefficients: &[f32], convolver_type: ConvolverType) -> Convolver {
+/// Build a `Convolver` from IR coefficients; `None` if they are rejected (e.g. non-finite).
+fn build_convolver(coefficients: &[f32], convolver_type: ConvolverType) -> Option<Convolver> {
     let mut convolver = match convolver_type {
         ConvolverType::Fir => Convolver::new_fir(coefficients.len()),
         ConvolverType::TwoStage => Convolver::new_two_stage(),
     };
 
-    if let Err(e) = convolver.set_ir(coefficients) {
-        error!("Failed to set IR on convolver: {e}");
-    }
-
     convolver
+        .set_ir(coefficients)
+        .inspect_err(|e| error!("Failed to set IR on convolver: {e}"))
+        .ok()?;
+    Some(convolver)
 }
 
 /// Spawn the IR load service on a background thread.
@@ -92,7 +92,11 @@ pub fn spawn(
                         }
 
                         let coefficients = cache.get(&name).unwrap();
-                        let convolver = build_convolver(coefficients, convolver_type);
+                        // A rejected IR is not sent, so the engine keeps the one it has.
+                        let Some(convolver) = build_convolver(coefficients, convolver_type) else {
+                            cache.remove(&name);
+                            continue;
+                        };
                         let prepared = PreparedIr {
                             name: name.clone(),
                             convolver: Box::new(convolver),
@@ -159,11 +163,23 @@ mod tests {
     #[test]
     fn test_build_convolver_fir() {
         let coefficients = vec![1.0, 0.5, 0.25];
-        let mut convolver = build_convolver(&coefficients, ConvolverType::Fir);
+        let mut convolver = build_convolver(&coefficients, ConvolverType::Fir).unwrap();
         // Verify it processes correctly (impulse response)
         let y0 = convolver.process_sample(1.0);
         let y1 = convolver.process_sample(0.0);
         assert!((y0 - 1.0).abs() < 1e-6);
         assert!((y1 - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn build_convolver_rejects_nonfinite_coefficients() {
+        for kind in [ConvolverType::Fir, ConvolverType::TwoStage] {
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                assert!(
+                    build_convolver(&[1.0, bad, 0.25], kind).is_none(),
+                    "{kind:?} {bad}"
+                );
+            }
+        }
     }
 }

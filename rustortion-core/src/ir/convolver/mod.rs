@@ -4,7 +4,15 @@ pub mod fir;
 pub use fft::TwoStageConvolver;
 pub use fir::FirConvolver;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
+
+/// Rejects an IR holding NaN/±inf before a convolver touches its state, so it keeps the old IR.
+fn ensure_finite(ir: &[f32]) -> Result<()> {
+    if let Some(i) = ir.iter().position(|x| !x.is_finite()) {
+        bail!("IR coefficient {i} is not finite ({})", ir[i]);
+    }
+    Ok(())
+}
 
 /// Convolver implementation selector
 /// Ignore Clippy warning here, we are avoiding any dynamic dispatches using a box by using an enum, at the cost of some memory.

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::amp::stages::Stage;
-use crate::amp::stages::common::{EnvelopeFollower, calculate_coefficient, db_to_lin};
+use crate::amp::stages::common::{EnvelopeFollower, calculate_coefficient, db_to_lin, finite_or};
 
 /// Noise gate stage for eliminating unwanted noise when not playing
 /// Features:
@@ -37,7 +37,12 @@ impl NoiseGateStage {
         release_ms: f32,
         sample_rate: f32,
     ) -> Self {
-        let threshold = db_to_lin(threshold_db);
+        let d = NoiseGateConfig::DEFAULT;
+        let threshold = db_to_lin(finite_or(threshold_db, d.threshold_db));
+        let ratio = finite_or(ratio, d.ratio);
+        let attack_ms = finite_or(attack_ms, d.attack_ms);
+        let hold_ms = finite_or(hold_ms, d.hold_ms);
+        let release_ms = finite_or(release_ms, d.release_ms);
 
         let attack_coeff = calculate_coefficient(attack_ms, sample_rate);
         let release_coeff = calculate_coefficient(release_ms, sample_rate);
@@ -445,18 +450,20 @@ pub struct NoiseGateConfig {
 
 impl Default for NoiseGateConfig {
     fn default() -> Self {
-        Self {
-            threshold_db: -40.0,
-            ratio: 10.0,
-            attack_ms: 1.0,
-            hold_ms: 10.0,
-            release_ms: 100.0,
-            bypassed: false,
-        }
+        Self::DEFAULT
     }
 }
 
 impl NoiseGateConfig {
+    pub const DEFAULT: Self = Self {
+        threshold_db: -40.0,
+        ratio: 10.0,
+        attack_ms: 1.0,
+        hold_ms: 10.0,
+        release_ms: 100.0,
+        bypassed: false,
+    };
+
     pub fn to_stage(&self, sample_rate: f32) -> NoiseGateStage {
         NoiseGateStage::new(
             self.threshold_db,

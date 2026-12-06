@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::amp::stages::Stage;
+use crate::amp::stages::common::finite_or;
 
 pub struct LevelStage {
     gain: f32,
@@ -8,7 +9,9 @@ pub struct LevelStage {
 
 impl LevelStage {
     pub const fn new(gain: f32) -> Self {
-        Self { gain }
+        Self {
+            gain: finite_or(gain, LevelConfig::DEFAULT.gain),
+        }
     }
 }
 
@@ -72,14 +75,16 @@ pub struct LevelConfig {
 
 impl Default for LevelConfig {
     fn default() -> Self {
-        Self {
-            gain: 1.0,
-            bypassed: false,
-        }
+        Self::DEFAULT
     }
 }
 
 impl LevelConfig {
+    pub const DEFAULT: Self = Self {
+        gain: 1.0,
+        bypassed: false,
+    };
+
     pub const fn to_stage(&self, _sample_rate: f32) -> LevelStage {
         LevelStage::new(self.gain)
     }

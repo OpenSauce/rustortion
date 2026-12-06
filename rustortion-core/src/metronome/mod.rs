@@ -15,7 +15,16 @@ pub struct Metronome {
 }
 
 impl Metronome {
+    /// What a non-finite or non-positive `bpm` falls back to (the tempo every caller uses).
+    pub const DEFAULT_BPM: f32 = 120.0;
+
     pub fn new(bpm: f32, sample_rate: usize) -> Self {
+        // NaN or a negative tempo saturates `interval` to 0: a tick every sample.
+        let bpm = if bpm.is_finite() && bpm > 0.0 {
+            bpm
+        } else {
+            Self::DEFAULT_BPM
+        };
         Self {
             bpm,
             sample_rate,
@@ -112,5 +121,20 @@ impl Metronome {
 
     pub const fn toggle_metronome(&mut self) {
         self.enabled = !self.enabled;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bad_bpm_ticks_at_120_not_every_sample() {
+        // 120 bpm at 48 kHz is one beat per 24 000 samples.
+        for bpm in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -60.0] {
+            let metronome = Metronome::new(bpm, 48_000);
+            assert_eq!(metronome.interval, 24_000, "bpm {bpm}");
+        }
+        assert_eq!(Metronome::new(60.0, 48_000).interval, 48_000);
     }
 }

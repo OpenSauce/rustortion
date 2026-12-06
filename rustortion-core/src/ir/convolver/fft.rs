@@ -117,6 +117,7 @@ impl TwoStageConvolver {
     }
 
     pub fn set_ir(&mut self, ir: &[f32]) -> Result<()> {
+        super::ensure_finite(ir)?;
         if ir.is_empty() {
             self.head_coeffs.fill(0.0);
             self.tail_partitions.clear();

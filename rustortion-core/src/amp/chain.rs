@@ -136,17 +136,16 @@ impl AmplifierChain {
         }
     }
 
-    /// Replace a stage at the given index, returning the old one.
+    /// Replace a stage at the given index, returning the old one. An out-of-range index
+    /// hands `new_stage` back as the error, so the RT caller can retire it instead of freeing it.
     pub fn replace_stage(
         &mut self,
         idx: usize,
         new_stage: Box<dyn Stage>,
-    ) -> Option<Box<dyn Stage>> {
-        if idx < self.stages.len() {
-            let old = std::mem::replace(&mut self.stages[idx].inner, new_stage);
-            Some(old)
-        } else {
-            None
+    ) -> Result<Box<dyn Stage>, Box<dyn Stage>> {
+        match self.stages.get_mut(idx) {
+            Some(slot) => Ok(std::mem::replace(&mut slot.inner, new_stage)),
+            None => Err(new_stage),
         }
     }
 
@@ -258,7 +257,8 @@ mod tests {
         chain.add_stage(make_level(0.5));
         chain.add_stage(make_level(1.0));
         let old = chain.replace_stage(0, make_level(0.25));
-        assert!(old.is_some());
+        assert!(old.is_ok());
+        assert!(chain.replace_stage(2, make_level(0.1)).is_err());
         let out = chain.process(1.0);
         assert!((out - 0.25).abs() < 1e-6);
     }
