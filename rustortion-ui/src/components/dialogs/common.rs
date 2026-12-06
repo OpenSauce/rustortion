@@ -77,7 +77,9 @@ pub fn input_captured_view<'a, M: Clone + 'a>(
     let has_preset = selected_preset.is_some();
 
     let preset_picker = row![
-        text(tr!(assign_to)).width(Length::Fixed(80.0)),
+        text(tr!(assign_to))
+            .width(Length::Fixed(80.0))
+            .style(theme::text_label),
         pick_list(presets.to_vec(), selected_preset, on_select)
             .width(Length::Fill)
             .placeholder(tr!(select_preset))
