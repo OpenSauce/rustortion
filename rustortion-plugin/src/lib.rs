@@ -1,7 +1,9 @@
 use nice_plug::prelude::*;
 use nice_plug_iced::iced::PollSubNotifier;
 use nice_plug_iced::{IcedEditor, IcedEditorState};
-use rustortion_core::audio::engine::{Engine, EngineHandle, PreparedIr};
+use rustortion_core::audio::engine::{
+    Engine, EngineHandle, PreparedIr, newly_rejected, rejected_messages_warning,
+};
 use rustortion_core::ir::cabinet::{DEFAULT_IR_GAIN, DEFAULT_MAX_IR_MS};
 use rustortion_core::ir::loader::IrLoader;
 use rustortion_core::preset::InputFilterConfig;
@@ -86,6 +88,8 @@ enum PluginTask {
     /// itself happens here, off the RT path, and each condition is reported at
     /// most once per activation.
     LogRuntimeIssue(&'static str),
+    /// Warn that the engine refused this many more messages since the last report.
+    LogRejectedMessages(u32),
     /// Report which oversampling path the audio thread settled on. Every field
     /// is a plain integer the RT thread already had in hand — no formatting and
     /// no allocation there; the message is assembled in the task executor.
@@ -398,6 +402,8 @@ struct RustortionPlugin {
     /// One-shot guards so an event on the audio thread is logged once per
     /// activation instead of once per block.
     reported: ReportOnce,
+    /// `Engine::rejected_messages` as of the last report; zeroed with each new engine.
+    last_rejected: u32,
     editor_state: Arc<IcedEditorState>,
 }
 
@@ -472,6 +478,7 @@ impl Default for RustortionPlugin {
             reported_latency: 0,
             engaged_fifo: None,
             reported: ReportOnce::default(),
+            last_rejected: 0,
             editor_state: editor::editor_state(),
         }
     }
@@ -1119,6 +1126,7 @@ impl RustortionPlugin {
     /// Build the engine for this host config and wire it up. False if it fails.
     fn install_engine(&mut self, buffer_config: &BufferConfig) -> bool {
         self.reported.reset();
+        self.last_rejected = 0;
         // REV-24: the engine built below starts with its own default IR gain,
         // so the `process()` delta check must fire on the very first block to
         // push the real parameter value into it. A sentinel that no gain can
@@ -1444,6 +1452,10 @@ impl Plugin for RustortionPlugin {
                     nice_log!("{msg}");
                     return;
                 }
+                PluginTask::LogRejectedMessages(count) => {
+                    log::warn!("{}", rejected_messages_warning(count));
+                    return;
+                }
                 PluginTask::LogOversamplingMode {
                     engaged,
                     block_len,
@@ -1484,6 +1496,7 @@ impl Plugin for RustortionPlugin {
 
             match task {
                 PluginTask::LogRuntimeIssue(_)
+                | PluginTask::LogRejectedMessages(_)
                 | PluginTask::LogOversamplingMode { .. }
                 | PluginTask::ApplyPitch { .. }
                 | PluginTask::ApplyInputFilters { .. }
@@ -1626,6 +1639,12 @@ impl Plugin for RustortionPlugin {
 
             let failed = engine.process(input_buf, output_buf).is_err();
             let nonfinite = engine.take_nonfinite_seen();
+            // An integer compare here; the warning is formatted in the task executor.
+            let rejected = engine.rejected_messages();
+            if let Some(count) = newly_rejected(self.last_rejected, rejected) {
+                self.last_rejected = rejected;
+                context.execute_background(PluginTask::LogRejectedMessages(count));
+            }
             // Plain integer reads; the message is formatted off the RT thread.
             let engaged_block = engine.take_fifo_engaged_event();
             let fast_path_block = engine.take_fast_path_event();
@@ -2212,6 +2231,55 @@ mod tests {
     }
 
     // --- QF-3 item 2: `process()` neither allocates nor lazily initialises ---
+
+    /// The `LogRejectedMessages` counts among `tasks`.
+    fn rejected_reports(tasks: &[PluginTask]) -> Vec<u32> {
+        tasks
+            .iter()
+            .filter_map(|t| match t {
+                PluginTask::LogRejectedMessages(n) => Some(*n),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn refused_messages_are_reported_once_per_move_without_allocating() {
+        let mut plugin = plugin_with_params(0, 0);
+        activate_at(&mut plugin, 512);
+        let mut host = Host::new(512);
+        host.block(&mut plugin);
+        assert_eq!(rejected_reports(&host.take_tasks()), [] as [u32; 0]);
+        let handle = plugin.shared.engine_handle().unwrap();
+
+        handle.remove_stage(99);
+        handle.set_stage_bypassed(99, true);
+        assert_eq!(host.block(&mut plugin), 0, "reporting a refusal allocated");
+        assert_eq!(rejected_reports(&host.take_tasks()), [2]);
+
+        for _ in 0..3 {
+            host.block(&mut plugin);
+        }
+        assert_eq!(
+            rejected_reports(&host.take_tasks()),
+            [] as [u32; 0],
+            "not quiet"
+        );
+
+        handle.remove_stage(99);
+        host.block(&mut plugin);
+        assert_eq!(rejected_reports(&host.take_tasks()), [1]);
+
+        // A fresh engine counts from zero, and so does the report.
+        plugin.deactivate();
+        activate_at(&mut plugin, 512);
+        host.block(&mut plugin);
+        host.take_tasks();
+        plugin.shared.engine_handle().unwrap().remove_stage(99);
+        host.block(&mut plugin);
+        assert_eq!(rejected_reports(&host.take_tasks()), [1]);
+        plugin.deactivate();
+    }
 
     #[test]
     fn host_preset_change_queues_its_load_without_allocating() {

@@ -83,6 +83,22 @@ fn replace_nonfinite(buf: &mut [f32]) -> bool {
     seen
 }
 
+/// How many messages were refused since a poller last saw `last_seen`, or `None` if
+/// [`EngineHandle::rejected_messages`] has not moved. Wraps like the counter.
+#[must_use]
+pub const fn newly_rejected(last_seen: u32, now: u32) -> Option<u32> {
+    match now.wrapping_sub(last_seen) {
+        0 => None,
+        delta => Some(delta),
+    }
+}
+
+/// The warning both shells log, off the audio thread, when [`newly_rejected`] returns `count`.
+#[must_use]
+pub fn rejected_messages_warning(count: u32) -> String {
+    format!("engine refused {count} message(s): a parameter or stage change it could not apply")
+}
+
 pub struct PreparedIr {
     pub name: String,
     /// Boxed so it can be swapped into the cabinet on the RT thread without
@@ -451,6 +467,11 @@ impl Engine {
         self.fast_path_event.take()
     }
 
+    /// Same counter as [`EngineHandle::rejected_messages`]; an atomic load, safe on the audio thread.
+    pub fn rejected_messages(&self) -> u32 {
+        self.rejected_messages.load(Ordering::Relaxed)
+    }
+
     /// RT-safe: one relaxed atomic add, no formatting or I/O.
     fn reject_message(&self) {
         self.rejected_messages.fetch_add(1, Ordering::Relaxed);
@@ -677,7 +698,6 @@ impl Engine {
         self.samplers.resize_buffers(new_size)
     }
 
-    #[allow(clippy::cognitive_complexity)]
     pub fn handle_messages(&mut self) {
         let mut handled_any = false;
         while let Ok(message) = self.engine_receiver.try_recv() {
@@ -686,7 +706,6 @@ impl Engine {
                 EngineMessage::SetAmpChain(new_chain) => {
                     let old = std::mem::replace(&mut self.chain, new_chain);
                     self.rt_drop.retire(old);
-                    debug!("Received new amplifier chain");
                 }
                 EngineMessage::SetParameter(idx, name, value) => {
                     if !matches!(self.chain.set_parameter(idx, name, value), Some(Ok(()))) {
@@ -696,10 +715,7 @@ impl Engine {
                 EngineMessage::ReplaceStage(idx, new_stage) => {
                     // Either way a box leaves the chain; retire it so nothing frees here.
                     match self.chain.replace_stage(idx, new_stage) {
-                        Ok(old) => {
-                            self.rt_drop.retire(old);
-                            debug!("Replaced stage at index {idx}");
-                        }
+                        Ok(old) => self.rt_drop.retire(old),
                         Err(rejected) => {
                             self.rt_drop.retire(rejected);
                             self.reject_message();
@@ -713,26 +729,20 @@ impl Engine {
                         // it here. The UI caps stage count, so this is a backstop.
                         self.rt_drop.retire(rejected);
                         self.reject_message();
-                    } else {
-                        debug!("Added stage at index {idx}");
                     }
                 }
                 EngineMessage::RemoveStage(idx) => {
                     if let Some(old) = self.chain.remove_stage(idx) {
                         self.rt_drop.retire(old);
-                        debug!("Removed stage at index {idx}");
                     } else {
                         self.reject_message();
                     }
                 }
                 EngineMessage::SwapStages(a, b) => {
                     self.chain.swap_stages(a, b);
-                    debug!("Swapped stages {a} and {b}");
                 }
                 EngineMessage::SetStageBypassed(idx, bypassed) => {
-                    if self.chain.set_bypassed(idx, bypassed) {
-                        debug!("Stage {idx} bypass: {bypassed}");
-                    } else {
+                    if !self.chain.set_bypassed(idx, bypassed) {
                         self.reject_message();
                     }
                 }
@@ -745,11 +755,9 @@ impl Engine {
                     if let Some(old) = std::mem::replace(&mut self.input_lowpass, lp) {
                         self.rt_drop.retire(old);
                     }
-                    debug!("Updated input filters");
                 }
                 EngineMessage::SwapIrConvolver(mut prepared) => {
                     if let Some(ref mut cab) = self.ir_cabinet {
-                        debug!("IR convolver swapped: {}", prepared.name);
                         // Swap the new convolver in; `prepared` is left holding
                         // the old convolver. Retire the whole `PreparedIr` (old
                         // convolver + name `String`) off the RT thread so
@@ -761,19 +769,16 @@ impl Engine {
                 EngineMessage::ClearIr => {
                     if let Some(ref mut cab) = self.ir_cabinet {
                         cab.clear_convolver();
-                        debug!("IR cleared");
                     }
                 }
                 EngineMessage::SetIrBypass(bypass) => {
                     if let Some(ref mut cab) = self.ir_cabinet {
                         cab.set_bypass(bypass);
-                        debug!("IR Cabinet bypass: {bypass}");
                     }
                 }
                 EngineMessage::SetIrGain(gain) => {
                     if let Some(ref mut cab) = self.ir_cabinet {
                         cab.set_gain(gain);
-                        debug!("IR Cabinet gain: {gain}");
                     }
                 }
                 EngineMessage::SetTunerEnabled(enabled) => {
@@ -793,7 +798,6 @@ impl Engine {
                 EngineMessage::SetSamplers(new_samplers) => {
                     let old = std::mem::replace(&mut self.samplers, new_samplers);
                     self.rt_drop.retire(old);
-                    debug!("Samplers swapped");
                 }
             }
         }
@@ -809,24 +813,20 @@ impl Engine {
 
     fn handle_start_recording(&mut self, mut recorder: Box<Recorder>) {
         if self.recorder.is_some() {
-            debug!("Recorder already active, ignoring start request");
             // Finalise its (empty) file and free it off the RT thread.
             recorder.end_stream();
             self.rt_drop.retire(recorder);
             return;
         }
 
-        debug!("Recorder updated");
         self.recorder = Some(recorder);
     }
 
     fn handle_stop_recording(&mut self) {
         let Some(mut recorder) = self.recorder.take() else {
-            debug!("No active recorder to stop");
             return;
         };
 
-        debug!("Stopping recorder");
         // End the stream here, not in a `Drop` on the drop thread, so the writer
         // still finalises the WAV if `retire` has to leak the box.
         recorder.end_stream();
@@ -841,7 +841,6 @@ impl Engine {
         if let Some(old) = old {
             self.rt_drop.retire(old);
         }
-        debug!("Pitch shifter updated");
     }
 }
 
@@ -1088,5 +1087,40 @@ mod tests {
     fn plugin_engine_has_no_input_meter() {
         let (engine, _, _rx) = Engine::new_for_plugin(SR, BLOCK, None, 1.0).unwrap();
         assert!(engine.input_meter_handle().is_none());
+    }
+
+    #[test]
+    fn newly_rejected_reports_each_move_once() {
+        // A poller holding `last` warns once per move, then stays quiet until it moves again.
+        let mut last = 0;
+        let mut warnings = Vec::new();
+        for now in [0, 3, 3, 3, 4, 4] {
+            if let Some(delta) = newly_rejected(last, now) {
+                warnings.push(delta);
+                last = now;
+            }
+        }
+        assert_eq!(warnings, [3, 1]);
+        assert_eq!(
+            newly_rejected(u32::MAX - 1, 1),
+            Some(3),
+            "wraps like the counter"
+        );
+    }
+
+    #[test]
+    fn rejected_messages_warning_quotes_the_delta() {
+        let text = rejected_messages_warning(7);
+        assert!(text.contains("refused 7 message(s)"), "{text}");
+    }
+
+    #[test]
+    fn engine_and_handle_read_the_same_rejection_counter() {
+        let (mut engine, handle, _rx) = Engine::new_for_plugin(SR, BLOCK, None, 1.0).unwrap();
+        handle.set_stage_bypassed(3, true);
+        handle.remove_stage(3);
+        engine.handle_messages();
+        assert_eq!(handle.rejected_messages(), 2);
+        assert_eq!(engine.rejected_messages(), 2);
     }
 }
