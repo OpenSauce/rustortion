@@ -356,6 +356,16 @@ impl Engine {
         self.samplers.fifo_engaged()
     }
 
+    /// Engage the oversampling FIFO before any block; allocation-free and idempotent.
+    pub fn engage_fifo(&mut self) {
+        self.samplers.engage_fifo();
+    }
+
+    /// Oversampling factor of the samplers currently installed (not of any queued swap).
+    pub fn oversample_factor(&self) -> f64 {
+        self.samplers.get_oversample_factor()
+    }
+
     /// Read and clear the "oversampling FIFO just engaged" event, yielding the
     /// block length that triggered it. Fires at most once per activation
     /// (engagement is sticky). Returning the number instead of logging keeps
