@@ -3,15 +3,17 @@ use rustortion_core::audio::engine::{Engine, EngineHandle};
 use rustortion_core::ir::cabinet::{DEFAULT_IR_GAIN, DEFAULT_MAX_IR_MS};
 use rustortion_core::ir::loader::IrLoader;
 use rustortion_core::preset::stage_config::StageConfig;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 mod backend;
 mod editor;
 mod factory;
+pub mod host_state;
 mod ir_helper;
 pub mod params;
 
+use host_state::{BlockAction, activation_stages, block_action, host_load_pending};
 use params::RustortionParams;
 
 /// Directory the plugin loads user-provided `.nam` models from:
@@ -27,6 +29,8 @@ pub fn user_nam_dir() -> std::path::PathBuf {
 
 enum PluginTask {
     LoadPreset(String),
+    /// Apply a host state load (preset menu, A/B, undo) to the running engine.
+    RestoreHostState,
     /// Combined task: create new samplers at the given factor, then reload the
     /// preset so time-based stages are rebuilt at the correct effective rate.
     ChangeOversamplingAndReload {
@@ -73,12 +77,37 @@ pub(crate) struct SharedState {
     active_oversampling: AtomicU32,
     /// GUI stage chain — survives editor close/reopen within the same session.
     gui_stages: Mutex<Option<Vec<StageConfig>>>,
+    /// `chain_state` generation last applied to an engine, written by [`restore_state`].
+    applied_generation: AtomicU64,
+}
+
+impl Default for SharedState {
+    fn default() -> Self {
+        Self {
+            engine_handle: Mutex::new(None),
+            ir_loader: Mutex::new(None),
+            preset_manager: Mutex::new(None),
+            sample_rate: AtomicU32::new(0),
+            max_buffer_size: AtomicU32::new(0),
+            requested_oversampling: AtomicU32::new(1),
+            active_oversampling: AtomicU32::new(1),
+            gui_stages: Mutex::new(None),
+            applied_generation: AtomicU64::new(0),
+        }
+    }
 }
 
 impl SharedState {
     pub(crate) fn store_gui_stages(&self, stages: &[StageConfig]) {
         if let Ok(mut g) = self.gui_stages.lock() {
             *g = Some(stages.to_vec());
+        }
+    }
+
+    /// Forget the session chain, so a later rebuild falls back to the preset.
+    pub(crate) fn clear_gui_stages(&self) {
+        if let Ok(mut g) = self.gui_stages.lock() {
+            *g = None;
         }
     }
 
@@ -97,6 +126,8 @@ struct RustortionPlugin {
     preset_names: Vec<String>,
     editor_preset_names: Arc<Mutex<Vec<String>>>,
     last_preset_idx: i32,
+    /// `chain_state` generation `process()` last saw, so a load is queued only once.
+    last_seen_generation: u64,
     last_ir_gain: f32,
     /// Last IR-bypass value pushed into the engine, or `None` when nothing has
     /// been pushed since activation. `None` rather than a plain `bool` so the
@@ -151,19 +182,11 @@ impl Default for RustortionPlugin {
             engine_handle: None,
             rt_drop_thread: None,
             sample_rate: 44100.0,
-            shared: Arc::new(SharedState {
-                engine_handle: Mutex::new(None),
-                ir_loader: Mutex::new(None),
-                preset_manager: Mutex::new(None),
-                sample_rate: AtomicU32::new(0),
-                max_buffer_size: AtomicU32::new(0),
-                requested_oversampling: AtomicU32::new(1),
-                active_oversampling: AtomicU32::new(1),
-                gui_stages: Mutex::new(None),
-            }),
+            shared: Arc::new(SharedState::default()),
             preset_names: Vec::new(),
             editor_preset_names: Arc::new(Mutex::new(Vec::new())),
             last_preset_idx: -1,
+            last_seen_generation: 0,
             last_ir_gain: DEFAULT_IR_GAIN,
             last_ir_bypass: None,
             active_oversampling: 1, // 1x (no oversampling)
@@ -387,7 +410,175 @@ fn do_load_preset(
     handle.set_input_filters(hp, lp);
 }
 
+/// A persisted oversampling factor as a supported power of two in {1, 2, 4, 8, 16}.
+/// Corrupted or legacy values round down to the nearest supported factor.
+const fn normalize_oversampling(raw: u32) -> u32 {
+    match raw {
+        16.. => 16,
+        8..=15 => 8,
+        4..=7 => 4,
+        2..=3 => 2,
+        _ => 1,
+    }
+}
+
+/// Apply the persisted state to an engine: shared by `initialize()` and `RestoreHostState`.
+///
+/// The generation is read before any state and recorded as applied only afterwards,
+/// so a host load that lands meanwhile stays pending. Without a handle nothing is recorded.
+fn restore_state(
+    handle: Option<&EngineHandle>,
+    shared: &SharedState,
+    params: &RustortionParams,
+    sample_rate: f32,
+    os_factor: u32,
+) {
+    let generation = params.chain_state.generation();
+    let Some(handle) = handle else { return };
+    let loaded = host_load_pending(
+        generation,
+        shared.applied_generation.load(Ordering::Acquire),
+    );
+    let stages = activation_stages(loaded, shared.take_gui_stages(), params.chain_state.get());
+
+    let preset_manager = shared.preset_manager.lock().ok().and_then(|g| g.clone());
+    let ir_loader = shared.ir_loader.lock().ok().and_then(|g| g.clone());
+    // `preset_names` is built from this same list, in the same order.
+    let preset = usize::try_from(params.preset_idx.value())
+        .ok()
+        .and_then(|i| preset_manager.as_deref()?.get_presets().get(i));
+
+    if let Some(stages) = &stages {
+        #[allow(clippy::cast_precision_loss)]
+        let effective_sr = sample_rate * os_factor as f32;
+        let mut chain = rustortion_core::amp::chain::AmplifierChain::new();
+        for stage_cfg in stages {
+            chain.add_stage(stage_cfg.to_runtime(effective_sr));
+        }
+        for (i, stage_cfg) in stages.iter().enumerate() {
+            if stage_cfg.bypassed() {
+                chain.set_bypassed(i, true);
+            }
+        }
+        handle.set_amp_chain(chain);
+
+        // Cabinet: the user's pick, else the preset's, else none (as `do_load_preset`).
+        match params.saved_ir_or(preset.and_then(|p| p.ir_name.clone())) {
+            Some(ir_name) => {
+                if let Some(loader) = &ir_loader {
+                    load_ir_by_name(handle, loader, &ir_name);
+                }
+            }
+            None => handle.clear_ir(),
+        }
+
+        // A restored chain means the host params describe the saved sound. On a fresh
+        // insert they hold defaults, and the preset's own pitch and filters apply.
+        handle.set_pitch_shift(params.pitch_shift.value());
+        apply_input_filters_from_params(handle, params, sample_rate);
+        shared.store_gui_stages(stages);
+    } else {
+        if let Some(preset) = preset {
+            do_load_preset(
+                handle,
+                preset_manager.as_deref(),
+                ir_loader.as_deref(),
+                sample_rate,
+                os_factor,
+                &preset.name,
+                &params.ir_name,
+            );
+        }
+        // Else a later oversampling change or editor open resurrects the old chain.
+        shared.clear_gui_stages();
+    }
+
+    // The host's values, not the preset's: on the task path `process()`'s delta checks
+    // see no change and would leave the preset's level in place.
+    handle.set_ir_gain(params.ir_gain.value());
+    handle.set_ir_bypass(params.ir_bypass.value());
+    shared
+        .applied_generation
+        .store(generation, Ordering::Release);
+}
+
+/// The `LoadPreset` task. Yields to a pending host load, which owns `ir_name` and the
+/// chain; its restore follows.
+fn load_preset_task(
+    handle: &EngineHandle,
+    shared: &SharedState,
+    params: &RustortionParams,
+    name: &str,
+) {
+    if host_load_pending(
+        params.chain_state.generation(),
+        shared.applied_generation.load(Ordering::Acquire),
+    ) {
+        return;
+    }
+    let mgr = shared.preset_manager.lock().ok().and_then(|g| g.clone());
+    let loader = shared.ir_loader.lock().ok().and_then(|g| g.clone());
+    let sample_rate = f32::from_bits(shared.sample_rate.load(Ordering::Relaxed));
+    let os_factor = shared.active_oversampling.load(Ordering::Relaxed);
+    do_load_preset(
+        handle,
+        mgr.as_deref(),
+        loader.as_deref(),
+        sample_rate,
+        os_factor,
+        name,
+        &params.ir_name,
+    );
+}
+
+/// The `RestoreHostState` task: a host load seen by `process()`, applied unless already applied.
+fn restore_host_state(handle: &EngineHandle, shared: &SharedState, params: &RustortionParams) {
+    if !host_load_pending(
+        params.chain_state.generation(),
+        shared.applied_generation.load(Ordering::Acquire),
+    ) {
+        return;
+    }
+    let sample_rate = f32::from_bits(shared.sample_rate.load(Ordering::Relaxed));
+    let os_factor = shared.active_oversampling.load(Ordering::Relaxed);
+    restore_state(Some(handle), shared, params, sample_rate, os_factor);
+    // `process()` sees the change and queues `ChangeOversamplingAndReload`,
+    // which rebuilds from the stages restored above.
+    let loaded_os = normalize_oversampling(params.oversampling_factor.load(Ordering::Relaxed));
+    shared
+        .requested_oversampling
+        .store(loaded_os, Ordering::Relaxed);
+}
+
 impl RustortionPlugin {
+    /// Queue a host state load, else a preset change from the GUI.
+    ///
+    /// The load costs one atomic load and a compare per block. Its own `preset_idx`
+    /// must not also queue `LoadPreset`, which would reload the preset over it.
+    #[allow(clippy::cast_sign_loss)]
+    fn queue_state_tasks(&mut self, context: &impl ProcessContext<Self>) {
+        let generation = self.params.chain_state.generation();
+        let idx = self.params.preset_idx.value();
+        match block_action(
+            generation,
+            self.last_seen_generation,
+            idx,
+            self.last_preset_idx,
+        ) {
+            BlockAction::RestoreHostState => {
+                context.execute_background(PluginTask::RestoreHostState);
+            }
+            BlockAction::LoadPreset => {
+                if let Some(name) = self.preset_names.get(idx as usize) {
+                    context.execute_background(PluginTask::LoadPreset(name.clone()));
+                }
+            }
+            BlockAction::Nothing => {}
+        }
+        self.last_seen_generation = generation;
+        self.last_preset_idx = idx;
+    }
+
     /// Push changed host parameters into the engine, once per block.
     ///
     /// Every check is gated on a delta, so an untouched parameter costs nothing.
@@ -580,21 +771,8 @@ impl Plugin for RustortionPlugin {
                 PluginTask::LogRuntimeIssue(_) | PluginTask::LogOversamplingMode { .. } => {
                     unreachable!("handled above")
                 }
-                PluginTask::LoadPreset(name) => {
-                    let mgr = shared.preset_manager.lock().ok().and_then(|g| g.clone());
-                    let loader = shared.ir_loader.lock().ok().and_then(|g| g.clone());
-                    let sample_rate = f32::from_bits(shared.sample_rate.load(Ordering::Relaxed));
-                    let os_factor = shared.active_oversampling.load(Ordering::Relaxed);
-                    do_load_preset(
-                        &handle,
-                        mgr.as_deref(),
-                        loader.as_deref(),
-                        sample_rate,
-                        os_factor,
-                        &name,
-                        &params.ir_name,
-                    );
-                }
+                PluginTask::LoadPreset(name) => load_preset_task(&handle, &shared, &params, &name),
+                PluginTask::RestoreHostState => restore_host_state(&handle, &shared, &params),
                 PluginTask::ChangeOversamplingAndReload {
                     factor,
                     preset_name,
@@ -694,17 +872,9 @@ impl Plugin for RustortionPlugin {
             max_ir_samples,
         );
 
-        // Read oversampling factor from persisted param, normalized to a valid
-        // power-of-two in {1, 2, 4, 8, 16}. Corrupted/legacy values are rounded
-        // down to the nearest supported factor.
-        let raw_os = self.params.oversampling_factor.load(Ordering::Relaxed);
-        let os_factor = match raw_os {
-            16.. => 16,
-            8..=15 => 8,
-            4..=7 => 4,
-            2..=3 => 2,
-            _ => 1,
-        };
+        // Read oversampling factor from the persisted field.
+        let os_factor =
+            normalize_oversampling(self.params.oversampling_factor.load(Ordering::Relaxed));
         self.active_oversampling = os_factor;
         self.shared
             .requested_oversampling
@@ -777,137 +947,18 @@ impl Plugin for RustortionPlugin {
                 self.input_buf.resize(max_buffer_size, 0.0);
                 self.output_buf.resize(max_buffer_size, 0.0);
 
-                // Re-load chain state: prefer DAW-persisted chain (user may have
-                // added/removed stages), fall back to preset from disk.
-                let restored_idx = self.params.preset_idx.value();
-                self.last_preset_idx = restored_idx;
-
-                // Prefer gui_stages (editor's in-session state) over chain_state
-                // (DAW persist, may be stale due to nih-plug re-deserialization).
-                let persisted_stages = self
-                    .shared
-                    .gui_stages
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone())
-                    .or_else(|| self.params.chain_state.lock().ok().and_then(|g| g.clone()));
-
-                // Whether this activation is restoring existing state (a
-                // disable/re-enable cycle, or a reopened project) rather than a
-                // fresh insert. The host's parameters only describe reality in
-                // the former case — see the restore block at the end of this
-                // `if let`.
-                let restoring = persisted_stages.is_some();
-
-                if let Some(handle) = &self.engine_handle {
-                    if let Some(stages) = &persisted_stages {
-                        // Restore from DAW-persisted chain state
-                        #[allow(clippy::cast_precision_loss)]
-                        let effective_sr = self.sample_rate * os_factor as f32;
-                        let mut chain = rustortion_core::amp::chain::AmplifierChain::new();
-                        for stage_cfg in stages {
-                            chain.add_stage(stage_cfg.to_runtime(effective_sr));
-                        }
-                        for (i, stage_cfg) in stages.iter().enumerate() {
-                            if stage_cfg.bypassed() {
-                                chain.set_bypassed(i, true);
-                            }
-                        }
-                        handle.set_amp_chain(chain);
-
-                        // Also load IR/filters/pitch from preset (those are
-                        // persisted via nih-plug params and applied separately)
-                        #[allow(clippy::cast_sign_loss)]
-                        let preset = self
-                            .preset_names
-                            .get(restored_idx as usize)
-                            .cloned()
-                            .and_then(|name| {
-                                self.shared
-                                    .preset_manager
-                                    .lock()
-                                    .ok()
-                                    .and_then(|g| g.clone())
-                                    .and_then(|mgr| mgr.get_preset_by_name(&name).cloned())
-                            });
-
-                        // Cabinet: prefer the IR the user picked (persisted with
-                        // the project) over the preset's own, the same
-                        // precedence `chain_state` takes over the preset's
-                        // stages. Without this a chosen cabinet reverted to the
-                        // preset's on every reactivation and project reload.
-                        let ir_to_load = self
-                            .params
-                            .saved_ir_or(preset.as_ref().and_then(|p| p.ir_name.clone()));
-
-                        if let Some(ir_name) = &ir_to_load
-                            && let Some(loader) =
-                                self.shared.ir_loader.lock().ok().and_then(|g| g.clone())
-                        {
-                            load_ir_by_name(handle, &loader, ir_name);
-                        }
-
-                        if let Some(preset) = &preset {
-                            handle.set_ir_gain(preset.ir_gain);
-                            // Deliberately no `set_pitch_shift` here. This arm
-                            // only runs when `restoring` is true, so the restore
-                            // block below immediately overwrites it with the
-                            // host's own value — and each call builds a
-                            // `PitchShifter` with its own FFT plans, so doing
-                            // both allocates one purely to discard it.
-                        }
-                    } else {
-                        // No persisted chain — fall back to loading preset from disk
-                        #[allow(clippy::cast_sign_loss)]
-                        if let Some(name) = self.preset_names.get(restored_idx as usize).cloned() {
-                            let mgr = self
-                                .shared
-                                .preset_manager
-                                .lock()
-                                .ok()
-                                .and_then(|g| g.clone());
-                            let loader = self.shared.ir_loader.lock().ok().and_then(|g| g.clone());
-                            do_load_preset(
-                                handle,
-                                mgr.as_deref(),
-                                loader.as_deref(),
-                                self.sample_rate,
-                                os_factor,
-                                &name,
-                                &self.params.ir_name,
-                            );
-                        }
-                    }
-
-                    // Seed gui_stages from DAW-persisted chain state only if
-                    // the editor hasn't already stored its own (newer) data.
-                    // nih-plug can re-deserialize chain_state at any time,
-                    // reverting our in-memory writes, so gui_stages is the
-                    // authoritative in-session source of truth.
-                    let gui_already_set = self.shared.gui_stages.lock().is_ok_and(|g| g.is_some());
-                    if !gui_already_set && let Some(stages) = persisted_stages {
-                        self.shared.store_gui_stages(&stages);
-                    }
-
-                    // Re-apply the host's pitch shift and input filters to the
-                    // fresh engine. `deactivate()` dropped the previous one and
-                    // the replacement starts at *its* own defaults, so without
-                    // this the user's settings silently vanish on every
-                    // disable/re-enable cycle. Both allocate (a pitch shifter
-                    // builds FFT plans, filters build stages), which is why
-                    // they are applied here on the main thread rather than
-                    // through a `process()` delta check like IR gain and bypass.
-                    //
-                    // Gated on `restoring`: on a fresh insert the params still
-                    // hold their defaults while `do_load_preset` above has
-                    // already applied the preset's own pitch shift and filters,
-                    // and overwriting those with defaults would trade this bug
-                    // for a worse one.
-                    if restoring {
-                        handle.set_pitch_shift(self.params.pitch_shift.value());
-                        apply_input_filters_from_params(handle, &self.params, self.sample_rate);
-                    }
-                }
+                // Restore the chain, cabinet, pitch and filters. After a host state
+                // load the loaded chain wins; otherwise the editor's session chain does.
+                self.last_preset_idx = self.params.preset_idx.value();
+                // Read before the restore, so a load landing during it is still queued.
+                self.last_seen_generation = self.params.chain_state.generation();
+                restore_state(
+                    self.engine_handle.as_ref(),
+                    &self.shared,
+                    &self.params,
+                    self.sample_rate,
+                    os_factor,
+                );
 
                 // Report plugin delay compensation. The chain and pitch shifter
                 // are configured above via engine messages, which the engine
@@ -936,16 +987,7 @@ impl Plugin for RustortionPlugin {
         _aux: &mut AuxiliaryBuffers,
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
-        // Check for preset change from the GUI (preset_idx is a nih-plug param,
-        // so it is persisted with DAW project state automatically)
-        let idx = self.params.preset_idx.value();
-        if idx != self.last_preset_idx {
-            #[allow(clippy::cast_sign_loss)]
-            if let Some(name) = self.preset_names.get(idx as usize) {
-                context.execute_background(PluginTask::LoadPreset(name.clone()));
-            }
-            self.last_preset_idx = idx;
-        }
+        self.queue_state_tasks(context);
 
         // Check for oversampling change (read from SharedState, written by GUI)
         let requested_os = self
@@ -1119,3 +1161,119 @@ impl Vst3Plugin for RustortionPlugin {
 
 nih_export_clap!(RustortionPlugin);
 nih_export_vst3!(RustortionPlugin);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustortion_core::amp::stages::level::LevelConfig;
+    use std::collections::BTreeMap;
+
+    const SR: f32 = 48_000.0;
+
+    fn level(gain: f32) -> StageConfig {
+        StageConfig::Level(LevelConfig {
+            gain,
+            bypassed: false,
+        })
+    }
+
+    /// The session chain's gains, or `None` if it is unset.
+    fn session_gains(shared: &SharedState) -> Option<Vec<f32>> {
+        let stages = shared.take_gui_stages()?;
+        Some(
+            stages
+                .iter()
+                .map(|c| match c {
+                    StageConfig::Level(l) => l.gain,
+                    other => panic!("unexpected stage {other:?}"),
+                })
+                .collect(),
+        )
+    }
+
+    /// What the framework does on a host state load, through the real derive.
+    fn host_load(params: &RustortionParams, chain_json: &str) {
+        let fields: BTreeMap<String, String> =
+            [("chain_state".to_owned(), chain_json.to_owned())].into();
+        params.deserialize_fields(&fields);
+    }
+
+    fn applied(shared: &SharedState) -> u64 {
+        shared.applied_generation.load(Ordering::Acquire)
+    }
+
+    #[test]
+    fn restore_without_an_engine_leaves_the_load_pending() {
+        let (shared, params) = (SharedState::default(), RustortionParams::default());
+        shared.store_gui_stages(&[level(0.1)]);
+        host_load(&params, r#"[{"Level":{"gain":0.7}}]"#);
+
+        restore_state(None, &shared, &params, SR, 1);
+        assert_eq!(applied(&shared), 0);
+        assert_eq!(session_gains(&shared), Some(vec![0.1]));
+    }
+
+    #[test]
+    fn restore_applies_a_host_load_over_the_session_chain() {
+        let (shared, params) = (SharedState::default(), RustortionParams::default());
+        shared.store_gui_stages(&[level(0.1)]);
+        host_load(&params, r#"[{"Level":{"gain":0.7}}]"#);
+        let (_engine, handle, _rt_drop) = Engine::new_for_plugin(48_000, 64, None, 1.0).unwrap();
+
+        restore_state(Some(&handle), &shared, &params, SR, 1);
+        assert_eq!(applied(&shared), 1);
+        assert_eq!(session_gains(&shared), Some(vec![0.7]));
+    }
+
+    #[test]
+    fn restore_of_a_null_chain_clears_the_session_chain() {
+        let (shared, params) = (SharedState::default(), RustortionParams::default());
+        shared.store_gui_stages(&[level(0.1)]);
+        host_load(&params, "null");
+        let (_engine, handle, _rt_drop) = Engine::new_for_plugin(48_000, 64, None, 1.0).unwrap();
+
+        restore_state(Some(&handle), &shared, &params, SR, 1);
+        assert_eq!(applied(&shared), 1);
+        assert_eq!(session_gains(&shared), None);
+    }
+
+    #[test]
+    fn restore_without_a_load_keeps_the_session_chain() {
+        let (shared, params) = (SharedState::default(), RustortionParams::default());
+        params.chain_state.store_from_editor(&[level(0.3)]);
+        shared.store_gui_stages(&[level(0.1)]);
+        let (_engine, handle, _rt_drop) = Engine::new_for_plugin(48_000, 64, None, 1.0).unwrap();
+
+        restore_state(Some(&handle), &shared, &params, SR, 1);
+        assert_eq!(applied(&shared), 0);
+        assert_eq!(session_gains(&shared), Some(vec![0.1]));
+    }
+
+    #[test]
+    fn restore_seeds_the_session_chain_from_the_persisted_one() {
+        let (shared, params) = (SharedState::default(), RustortionParams::default());
+        params.chain_state.store_from_editor(&[level(0.3)]);
+        let (_engine, handle, _rt_drop) = Engine::new_for_plugin(48_000, 64, None, 1.0).unwrap();
+
+        restore_state(Some(&handle), &shared, &params, SR, 1);
+        assert_eq!(session_gains(&shared), Some(vec![0.3]));
+    }
+
+    #[test]
+    fn oversampling_rounds_down_to_a_supported_factor() {
+        let cases = [
+            (0, 1),
+            (1, 1),
+            (3, 2),
+            (4, 4),
+            (7, 4),
+            (8, 8),
+            (15, 8),
+            (16, 16),
+            (u32::MAX, 16),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(normalize_oversampling(raw), expected, "raw {raw}");
+        }
+    }
+}
