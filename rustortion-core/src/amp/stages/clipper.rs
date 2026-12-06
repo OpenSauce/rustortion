@@ -135,25 +135,42 @@ impl TubeTable {
             };
         }
 
+        let input_min = input_min as f32;
+        let input_max = input_max as f32;
+
+        // Recentre so f(0) = 0: the interpolator's weights sum to 1, so subtracting
+        // its value at 0 shifts the whole curve. Then peak-normalise the larger half.
+        let idle = Self::interpolate(&table, input_min, input_max, 0.0);
+        for v in &mut table {
+            *v -= idle;
+        }
+        let peak = table.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        if peak > 0.0 {
+            for v in &mut table {
+                *v /= peak;
+            }
+        }
+
         Self {
             table,
-            input_min: input_min as f32,
-            input_max: input_max as f32,
+            input_min,
+            input_max,
         }
     }
 
+    /// Catmull-Rom lookup over `table`, which spans `[input_min, input_max]`.
     #[inline]
-    fn process(&self, input: f32) -> f32 {
-        let clamped = input.clamp(self.input_min, self.input_max);
-        let normalized = (clamped - self.input_min) / (self.input_max - self.input_min);
-        let index_f = normalized * (self.table.len() - 1) as f32;
-        let idx = (index_f as usize).min(self.table.len() - 2);
+    fn interpolate(table: &[f32; Self::SIZE], input_min: f32, input_max: f32, input: f32) -> f32 {
+        let clamped = input.clamp(input_min, input_max);
+        let normalized = (clamped - input_min) / (input_max - input_min);
+        let index_f = normalized * (Self::SIZE - 1) as f32;
+        let idx = (index_f as usize).min(Self::SIZE - 2);
         let frac = index_f - idx as f32;
 
-        let p0 = self.table[idx.saturating_sub(1)];
-        let p1 = self.table[idx];
-        let p2 = self.table[(idx + 1).min(self.table.len() - 1)];
-        let p3 = self.table[(idx + 2).min(self.table.len() - 1)];
+        let p0 = table[idx.saturating_sub(1)];
+        let p1 = table[idx];
+        let p2 = table[(idx + 1).min(Self::SIZE - 1)];
+        let p3 = table[(idx + 2).min(Self::SIZE - 1)];
 
         let coeff_a = (-0.5f32).mul_add(p0, 1.5 * p1) + (-1.5f32).mul_add(p2, 0.5 * p3);
         let coeff_b = 2.5f32.mul_add(-p1, p0) + 2.0f32.mul_add(p2, -0.5 * p3);
@@ -163,7 +180,11 @@ impl TubeTable {
             .mul_add(frac, coeff_b)
             .mul_add(frac, coeff_c)
             .mul_add(frac, p1)
-            .clamp(-1.0, 1.0)
+    }
+
+    #[inline]
+    fn process(&self, input: f32) -> f32 {
+        Self::interpolate(&self.table, self.input_min, self.input_max, input).clamp(-1.0, 1.0)
     }
 }
 
@@ -226,19 +247,42 @@ mod tests {
         }
     }
 
+    /// A12: zero in must be zero out, or the preamp's DC blocker passes a step.
+    #[test]
+    fn test_triode_zero_maps_to_zero() {
+        for drive in [0.5, 1.0, 4.0, 10.0] {
+            let output = ClipperType::Triode.process(0.0, drive);
+            assert!(output.abs() <= 1e-6, "f(0) = {output} at drive={drive}");
+        }
+    }
+
+    #[test]
+    fn test_triode_table_monotonic() {
+        for (i, pair) in TRIODE_TABLE.table.windows(2).enumerate() {
+            assert!(
+                pair[1] >= pair[0],
+                "table falls at {i}: {} -> {}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    /// Peak-normalised: the larger half reaches ±1 and nothing exceeds it.
     #[test]
     fn test_triode_table_normalized() {
         let table = &TRIODE_TABLE.table;
         let min = table.iter().copied().fold(f32::INFINITY, f32::min);
         let max = table.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         assert!(
-            (min - (-1.0)).abs() < 0.05,
-            "table min should be near -1.0, got {min}"
+            (min.abs().max(max.abs()) - 1.0).abs() < 1e-6,
+            "larger half should peak at 1.0, got min={min} max={max}"
         );
-        assert!(
-            (max - 1.0).abs() < 0.05,
-            "table max should be near 1.0, got {max}"
-        );
+        for i in -2000..=2000 {
+            let input = i as f32 * 0.006;
+            let output = ClipperType::Triode.process(input, 1.0);
+            assert!(output.abs() <= 1.0, "|f({input})| = {output} > 1");
+        }
     }
 
     #[test]
