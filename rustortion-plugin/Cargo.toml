@@ -8,9 +8,25 @@ crate-type = ["cdylib"]
 
 [dependencies]
 rustortion-core = { path = "../rustortion-core" }
-nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "28b149ec" }
+# nih-plug always set FTZ/DAZ around process()/reset(); nice-plug does so only with this feature.
+nice-plug = { version = "0.4.2", features = ["unsafe_flush_denormals"] }
+# No `fira-sans`: keeps iced's default font, as the old fork and the standalone do.
+nice-plug-iced = { version = "0.5.0", default-features = false, features = [
+    "wgpu",
+    "tiny-skia",
+    "crisp",
+    "web-colors",
+    "thread-pool",
+    "x11",
+    "tokio",
+] }
 rustortion-ui = { path = "../rustortion-ui" }
-iced_baseview = { git = "https://github.com/OpenSauce/iced_baseview.git", tag = "v0.1.0" }
+# For the log -> tracing bridge in `setup_logger` (`try_init` installs `LogTracer`).
+tracing-subscriber = { version = "0.3.23", default-features = false, features = [
+    "fmt",
+    "std",
+    "tracing-log",
+] }
 crossbeam = "0.8"
 log = "0.4"
 dirs = "7"

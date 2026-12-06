@@ -1,7 +1,8 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use nih_plug::prelude::{GuiContext, Param};
+use nice_plug::context::gui::GuiContext;
+use nice_plug::prelude::Param;
 use rustortion_core::amp::chain::AmplifierChain;
 use rustortion_core::amp::stages::Stage;
 use rustortion_core::amp::stages::filter::{FilterStage, FilterType};
@@ -22,23 +23,23 @@ use crate::params::RustortionParams;
 ///
 /// That is not a style preference. `deactivate()` drops the engine (and with
 /// it the receiving end of the channel) and nulls the shared slots; a
-/// subsequent `initialize()` rebuilds all of them, possibly at a different
-/// sample rate. nih-plug also permits `initialize()` to run repeatedly with no
-/// intervening `deactivate()` while restoring state. Anything captured when the
+/// subsequent `activate()` rebuilds all of them, possibly at a different
+/// sample rate. nice-plug also permits `activate()` to run repeatedly with no
+/// intervening `deactivate()`. Anything captured when the
 /// editor window opened outlives every one of those transitions, and the editor
 /// window is not reopened in between — so a captured value is a value that goes
 /// quietly wrong while the UI keeps looking alive.
 pub struct PluginBackend {
     params: Arc<RustortionParams>,
-    context: Arc<dyn GuiContext>,
+    context: GuiContext,
     shared_state: Arc<SharedState>,
     capabilities: Capabilities,
 }
 
 impl PluginBackend {
-    pub fn new(
+    pub const fn new(
         params: Arc<RustortionParams>,
-        context: Arc<dyn GuiContext>,
+        context: GuiContext,
         shared_state: Arc<SharedState>,
     ) -> Self {
         Self {
@@ -50,14 +51,14 @@ impl PluginBackend {
     }
 
     /// The handle for the engine that is running *right now*, or `None` between
-    /// `deactivate()` and the next `initialize()`.
+    /// `deactivate()` and the next `activate()`.
     fn engine(&self) -> Option<EngineHandle> {
         self.shared_state.engine_handle.lock().ok()?.clone()
     }
 
     /// The IR loader belonging to the current engine.
     ///
-    /// Rebuilt by `initialize()` bound to the then-current sample rate, since
+    /// Rebuilt by `activate()` bound to the then-current sample rate, since
     /// the loader is what resamples IRs on the way in. A loader from a previous
     /// activation resamples to the wrong rate; one captured while the plugin
     /// was inactive is `None` forever and silently disables IR selection.
@@ -65,7 +66,7 @@ impl PluginBackend {
         self.shared_state.ir_loader.lock().ok()?.clone()
     }
 
-    /// The host's sample rate, or `None` before the first `initialize()`.
+    /// The host's sample rate, or `None` before the first `activate()`.
     ///
     /// The shared slot starts at zero, and a host may open the editor before it
     /// activates the plugin. Building a stage at 0 Hz is not merely inaccurate:
@@ -89,7 +90,7 @@ impl PluginBackend {
     /// No engine is a legitimate state, not an error, so this is `debug` rather
     /// than `warn`. But it is also how the stale-handle bug stayed hidden for
     /// four months: every dropped edit went into a log line nobody was running
-    /// with. Leave a trail for the next `NIH_LOG=debug` session.
+    /// with. Leave a trail for the next `NICE_LOG=debug` session.
     fn note_dropped_edit(what: &str) {
         log::debug!("GUI edit '{what}' dropped: no active engine");
     }
@@ -113,7 +114,7 @@ impl PluginBackend {
 
     /// Mark the DAW session dirty so `#[persist]` state is saved with the project.
     ///
-    /// nih-plug serializes `#[persist]` fields passively: writing one does not
+    /// nice-plug serializes `#[persist]` fields passively: writing one does not
     /// tell the host anything changed, so a project holding only persist-field
     /// edits may never be offered for save. Touching a real parameter with its
     /// own current value is the nudge — it changes no audio but does mark the
@@ -127,7 +128,7 @@ impl PluginBackend {
 
     /// Notify the host that a parameter value changed from the GUI.
     /// SAFETY: `ptr` must be a valid `ParamPtr` from one of our `RustortionParams` fields.
-    fn notify_host_param_changed(&self, ptr: nih_plug::prelude::ParamPtr, normalized: f32) {
+    fn notify_host_param_changed(&self, ptr: nice_plug::prelude::ParamPtr, normalized: f32) {
         // SAFETY: The ParamPtr comes from our own params struct and is valid for the
         // lifetime of the plugin. The raw_* methods require that the pointer is valid.
         unsafe {
@@ -365,7 +366,7 @@ impl ParamBackend for PluginBackend {
     fn persist_chain_state(&self, stages: &[StageConfig]) {
         // Store in SharedState for editor close/reopen within same session
         self.shared_state.store_gui_stages(stages);
-        // Store in nih-plug persist field for DAW project save/restore
+        // Store in nice-plug persist field for DAW project save/restore
         // Not a host load, so this must not bump the chain generation.
         self.params.chain_state.store_from_editor(stages);
         self.mark_state_dirty();
