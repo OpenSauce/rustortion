@@ -1,15 +1,16 @@
-use iced::widget::{column, row, text};
-use iced::{Element, Length};
+use iced::widget::column;
+use iced::Element;
 
 use rustortion_core::amp::stages::multiband_saturator::MultibandSaturatorConfig;
-use crate::components::widgets::common::{
-    SPACING_NORMAL, SPACING_SECTION, SPACING_TIGHT, TEXT_SIZE_INFO, labeled_slider, stage_card,
-    StageViewState,
-};
+use crate::components::widgets::common::{labeled_slider, stage_card, sub_head, StageViewState};
 use crate::messages::Message;
+use crate::theme::{ROW_GAP, SPACE_S};
 use crate::tr;
 
 use super::{ParamUpdate, StageMessage};
+
+/// S-10: 6 px more than the row gap above each sub-head after the first (72 px head to head).
+const GROUP_GAP: f32 = ROW_GAP + SPACE_S;
 
 // --- Message ---
 
@@ -42,147 +43,91 @@ pub const fn apply(cfg: &mut MultibandSaturatorConfig, msg: MultibandSaturatorMe
 
 // --- View ---
 
+const fn msg(idx: usize, m: MultibandSaturatorMessage) -> Message {
+    Message::Stage(idx, StageMessage::MultibandSaturator(m))
+}
+
+/// A sub-head and its two rows (S-9).
+fn group<'a>(head: &'a str, rows: [Element<'a, Message>; 2]) -> Element<'a, Message> {
+    let [a, b] = rows;
+    column![sub_head(head), a, b].spacing(ROW_GAP).into()
+}
+
+/// Drive (0–100 %) and Level (0–2) of one band.
+fn band_rows<'a>(
+    drive: f32,
+    level: f32,
+    on_drive: impl Fn(f32) -> Message + 'a,
+    on_level: impl Fn(f32) -> Message + 'a,
+) -> [Element<'a, Message>; 2] {
+    [
+        labeled_slider(tr!(drive), 0.0..=1.0, drive, on_drive, |v| format!("{:.0}%", v * 100.0), 0.01),
+        labeled_slider(tr!(level), 0.0..=2.0, level, on_level, |v| format!("{v:.2}"), 0.01),
+    ]
+}
+
+/// Crossover, Low, Mid and High Band stacked on the shared columns (S-10).
 pub fn view(
     idx: usize,
     cfg: &MultibandSaturatorConfig,
     state: StageViewState,
 ) -> Element<'_, Message> {
+    use MultibandSaturatorMessage as M;
     stage_card(
         tr!(stage_multiband_saturator),
         idx,
         state,
         || {
-            let crossover_section = column![
-                text(tr!(crossover)).size(TEXT_SIZE_INFO),
-                labeled_slider(
-                    tr!(low_freq),
-                    50.0..=500.0,
-                    cfg.low_freq,
-                    move |v| Message::Stage(
-                        idx,
-                        StageMessage::MultibandSaturator(
-                            MultibandSaturatorMessage::LowFreqChanged(v)
-                        )
+            let crossover = group(
+                tr!(crossover),
+                [
+                    labeled_slider(
+                        tr!(low_freq),
+                        50.0..=500.0,
+                        cfg.low_freq,
+                        move |v| msg(idx, M::LowFreqChanged(v)),
+                        |v| format!("{v:.0} {}", tr!(hz)),
+                        1.0,
                     ),
-                    |v| format!("{v:.0} {}", tr!(hz)),
-                    1.0
-                ),
-                labeled_slider(
-                    tr!(high_freq),
-                    1000.0..=6000.0,
-                    cfg.high_freq,
-                    move |v| Message::Stage(
-                        idx,
-                        StageMessage::MultibandSaturator(
-                            MultibandSaturatorMessage::HighFreqChanged(v)
-                        )
+                    labeled_slider(
+                        tr!(high_freq),
+                        1000.0..=6000.0,
+                        cfg.high_freq,
+                        move |v| msg(idx, M::HighFreqChanged(v)),
+                        |v| format!("{v:.0} {}", tr!(hz)),
+                        10.0,
                     ),
-                    |v| format!("{v:.0} {}", tr!(hz)),
-                    10.0
-                ),
-            ]
-            .spacing(SPACING_TIGHT);
-
-            let low_band_section = column![
-                text(tr!(low_band)).size(TEXT_SIZE_INFO),
-                labeled_slider(
-                    tr!(drive),
-                    0.0..=1.0,
+                ],
+            );
+            let low = group(
+                tr!(low_band),
+                band_rows(
                     cfg.low_drive,
-                    move |v| Message::Stage(
-                        idx,
-                        StageMessage::MultibandSaturator(
-                            MultibandSaturatorMessage::LowDriveChanged(v)
-                        )
-                    ),
-                    |v| format!("{:.0}%", v * 100.0),
-                    0.01
-                ),
-                labeled_slider(
-                    tr!(level),
-                    0.0..=2.0,
                     cfg.low_level,
-                    move |v| Message::Stage(
-                        idx,
-                        StageMessage::MultibandSaturator(
-                            MultibandSaturatorMessage::LowLevelChanged(v)
-                        )
-                    ),
-                    |v| format!("{v:.2}"),
-                    0.01
+                    move |v| msg(idx, M::LowDriveChanged(v)),
+                    move |v| msg(idx, M::LowLevelChanged(v)),
                 ),
-            ]
-            .spacing(SPACING_TIGHT);
-
-            let mid_band_section = column![
-                text(tr!(mid_band)).size(TEXT_SIZE_INFO),
-                labeled_slider(
-                    tr!(drive),
-                    0.0..=1.0,
+            );
+            let mid = group(
+                tr!(mid_band),
+                band_rows(
                     cfg.mid_drive,
-                    move |v| Message::Stage(
-                        idx,
-                        StageMessage::MultibandSaturator(
-                            MultibandSaturatorMessage::MidDriveChanged(v)
-                        )
-                    ),
-                    |v| format!("{:.0}%", v * 100.0),
-                    0.01
-                ),
-                labeled_slider(
-                    tr!(level),
-                    0.0..=2.0,
                     cfg.mid_level,
-                    move |v| Message::Stage(
-                        idx,
-                        StageMessage::MultibandSaturator(
-                            MultibandSaturatorMessage::MidLevelChanged(v)
-                        )
-                    ),
-                    |v| format!("{v:.2}"),
-                    0.01
+                    move |v| msg(idx, M::MidDriveChanged(v)),
+                    move |v| msg(idx, M::MidLevelChanged(v)),
                 ),
-            ]
-            .spacing(SPACING_TIGHT);
-
-            let high_band_section = column![
-                text(tr!(high_band)).size(TEXT_SIZE_INFO),
-                labeled_slider(
-                    tr!(drive),
-                    0.0..=1.0,
+            );
+            let high = group(
+                tr!(high_band),
+                band_rows(
                     cfg.high_drive,
-                    move |v| Message::Stage(
-                        idx,
-                        StageMessage::MultibandSaturator(
-                            MultibandSaturatorMessage::HighDriveChanged(v)
-                        )
-                    ),
-                    |v| format!("{:.0}%", v * 100.0),
-                    0.01
-                ),
-                labeled_slider(
-                    tr!(level),
-                    0.0..=2.0,
                     cfg.high_level,
-                    move |v| Message::Stage(
-                        idx,
-                        StageMessage::MultibandSaturator(
-                            MultibandSaturatorMessage::HighLevelChanged(v)
-                        )
-                    ),
-                    |v| format!("{v:.2}"),
-                    0.01
+                    move |v| msg(idx, M::HighDriveChanged(v)),
+                    move |v| msg(idx, M::HighLevelChanged(v)),
                 ),
-            ]
-            .spacing(SPACING_TIGHT);
+            );
 
-            let bands_row = row![low_band_section, mid_band_section, high_band_section]
-                .spacing(SPACING_SECTION)
-                .width(Length::Fill);
-
-            column![crossover_section, bands_row]
-                .spacing(SPACING_NORMAL)
-                .into()
+            column![crossover, low, mid, high].spacing(GROUP_GAP).into()
         },
     )
 }

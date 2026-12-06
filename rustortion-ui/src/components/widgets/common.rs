@@ -41,27 +41,43 @@ pub const TEXT_BUTTON_PADDING: [f32; 2] = [SPACE_XS, SPACE_S];
 /// Collapse cell, bypass cell and a small gap end on [`TITLE_EDGE`]; this is what is left.
 pub const HEADER_LEAD: f32 = TITLE_EDGE - GUTTER - 2.0 * ICON_CELL - SPACE_S;
 
-/// `label` | slider | value on the shared columns: the label from the text edge, the value
-/// right-aligned to the right edge.
-pub fn labeled_slider<'a, F: 'a + Fn(f32) -> Message>(
+/// A label as drawn in the label column: without its trailing colon (RL-2 §L). Inline text
+/// such as "Captured: Ctrl+3" keeps its colon.
+pub fn column_label(label: &str) -> &str {
+    label.trim_end_matches([':', '\u{ff1a}'])
+}
+
+/// `label` in the label column: 144 px from the text edge, label colour, no colon.
+pub fn label_cell(label: &str) -> text::Text<'_> {
+    text(column_label(label))
+        .width(LABEL_COLUMN)
+        .wrapping(Wrapping::None)
+        .style(theme::text_label)
+}
+
+/// `label` | `control` on the shared columns, centred on one row.
+pub fn labeled_row<'a>(
     label: &'a str,
+    control: impl Into<Element<'a, Message>>,
+) -> iced::widget::Row<'a, Message> {
+    row![label_cell(label), control.into()].align_y(Alignment::Center)
+}
+
+/// A slider, then its value right-aligned in the value column: all of a row right of its label.
+pub fn slider_with_value<'a, F: 'a + Fn(f32) -> Message>(
     range: std::ops::RangeInclusive<f32>,
     value: f32,
     on_change: F,
-    format: impl Fn(f32) -> String + 'a,
+    shown: String,
     step: f32,
 ) -> Element<'a, Message> {
     row![
-        text(label)
-            .width(LABEL_COLUMN)
-            .wrapping(Wrapping::None)
-            .style(theme::text_label),
         slider(range, value, on_change)
             .width(Length::Fill)
             .height(SLIDER_HEIGHT)
             .step(step)
             .style(theme::slider),
-        text(format(value))
+        text(shown)
             .width(VALUE_COLUMN)
             .align_x(Alignment::End)
             .wrapping(Wrapping::None)
@@ -72,6 +88,32 @@ pub fn labeled_slider<'a, F: 'a + Fn(f32) -> Message>(
     .into()
 }
 
+/// `label` | slider | value on the shared columns: the label from the text edge, the value
+/// right-aligned to the right edge.
+pub fn labeled_slider<'a, F: 'a + Fn(f32) -> Message>(
+    label: &'a str,
+    range: std::ops::RangeInclusive<f32>,
+    value: f32,
+    on_change: F,
+    format: impl Fn(f32) -> String + 'a,
+    step: f32,
+) -> Element<'a, Message> {
+    labeled_row(
+        label,
+        slider_with_value(range, value, on_change, format(value), step),
+    )
+    .height(ROW_HEIGHT)
+    .into()
+}
+
+/// An EQ fader: both halves of the rail in the track colour, since its value is bipolar (S-8).
+fn fader(theme: &iced::Theme, status: slider::Status) -> slider::Style {
+    let mut style = theme::slider(theme, status);
+    style.rail.backgrounds.0 = style.rail.backgrounds.1;
+    style
+}
+
+/// A vertical fader: band name above (11 px, label colour), value below (11 px, title colour).
 pub fn labeled_vertical_slider<'a, F: 'a + Fn(f32) -> Message>(
     label: String,
     range: std::ops::RangeInclusive<f32>,
@@ -87,12 +129,41 @@ pub fn labeled_vertical_slider<'a, F: 'a + Fn(f32) -> Message>(
             .height(height)
             .width(SLIDER_HEIGHT)
             .step(step)
-            .style(theme::slider),
+            .style(fader),
         text(format(value)).size(TYPE_META).style(theme::text_title),
     ]
     .spacing(SPACE_XS)
     .align_x(Alignment::Center)
     .into()
+}
+
+/// `faders` spread evenly over the slider column, each centred in an equal share (S-8, F-8).
+pub fn fader_bank<'a>(
+    faders: impl IntoIterator<Item = Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let cells = faders.into_iter().map(|f| {
+        container(f)
+            .width(Length::Fill)
+            .center_x(Length::Fill)
+            .into()
+    });
+    row![
+        Space::new().width(LABEL_COLUMN),
+        row(cells).width(Length::Fill),
+        Space::new().width(VALUE_COLUMN),
+    ]
+    .into()
+}
+
+/// A sub-head inside a stage body (Multiband's "Crossover", "Low Band"…): 13 px, text colour,
+/// on the text edge, one row tall (S-9).
+pub fn sub_head(label: &str) -> Element<'_, Message> {
+    text(label)
+        .size(TYPE_BODY)
+        .height(ROW_HEIGHT)
+        .align_y(Alignment::Center)
+        .wrapping(Wrapping::None)
+        .into()
 }
 
 /// A glyph centred in a 22 × 22 cell, with no background at rest.
@@ -160,7 +231,8 @@ pub fn dimmed<'a>(
         .into()
 }
 
-fn dimmed_if<'a>(
+/// [`dimmed`] when `dim`, otherwise `content` as it is.
+pub fn dimmed_if<'a>(
     dim: bool,
     theme: ColorTheme,
     content: impl Into<Element<'a, Message>>,
@@ -225,18 +297,23 @@ const fn collapse_glyph(collapsed: bool) -> &'static str {
 }
 
 fn bypass_button<'a>(idx: usize, bypassed: bool) -> Element<'a, Message> {
+    power_button(
+        bypassed,
+        Message::ToggleStageBypass(idx),
+        tr!(stage_bypass_tooltip),
+    )
+}
+
+/// ⏻ in a 22 px cell: the accent while on, the meta colour when bypassed.
+fn power_button(bypassed: bool, message: Message, tip: &str) -> Element<'_, Message> {
     let style = if bypassed {
         theme::bypass_off_button
     } else {
         theme::bypass_on_button
     };
     tooltip(
-        icon_cell(
-            icon(Icon::Power).size(ICON_FONT_SIZE),
-            Some(Message::ToggleStageBypass(idx)),
-            style,
-        ),
-        container(text(tr!(stage_bypass_tooltip)).size(TYPE_META))
+        icon_cell(icon(Icon::Power).size(ICON_FONT_SIZE), Some(message), style),
+        container(text(tip).size(TYPE_META))
             .padding([SPACE_XS, SPACE_S])
             .style(theme::panel),
         tooltip::Position::Bottom,
@@ -351,17 +428,6 @@ const fn body_padding() -> Padding {
     }
 }
 
-/// A list's content runs [`GLYPH_OVERHANG`] past the list edge; a stage gives it back, so
-/// its band and × cell end on that edge (780 at 800 wide).
-fn on_band_edge<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    container(content)
-        .padding(Padding {
-            right: GLYPH_OVERHANG,
-            ..Padding::ZERO
-        })
-        .into()
-}
-
 /// `header` on the stage band: [`HEADER_HEIGHT`] tall, from the rail to the band edge.
 fn on_stage_band<'a>(header: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     container(header)
@@ -404,7 +470,33 @@ pub fn stage_link_row<'a>(
     ]
     .align_y(Alignment::Center);
 
-    on_band_edge(with_rail(state.bypassed, on_stage_band(content)))
+    with_rail(state.bypassed, on_stage_band(content))
+}
+
+/// A unit with an on/off state but no place in the chain (the cabinet, C-A): rail, band with
+/// [⏻] title in the stage columns (no collapse, move or remove), body dimmed when bypassed.
+pub fn rail_unit<'a>(
+    title: &str,
+    bypassed: bool,
+    theme: ColorTheme,
+    power: (Message, &'a str),
+    body: Element<'a, Message>,
+) -> Element<'a, Message> {
+    let (on_power, tip) = power;
+    let header = row![
+        Space::new().width(ICON_CELL),
+        power_button(bypassed, on_power, tip),
+        Space::new().width(SPACE_S),
+        stage_title(title, bypassed, theme),
+    ]
+    .height(ICON_CELL)
+    .align_y(Alignment::Center);
+    let content = column![
+        on_stage_band(header),
+        container(dimmed_if(bypassed, theme, body)).padding(body_padding()),
+    ]
+    .spacing(SPACE_XS);
+    with_rail(bypassed, content)
 }
 
 /// A stage: rail, the K-2 header on its band, then the body unless collapsed (K-4). A
@@ -430,7 +522,7 @@ pub fn stage_card<'a>(
         );
     }
 
-    on_band_edge(with_rail(state.bypassed, content))
+    with_rail(state.bypassed, content)
 }
 
 // ── Shared helpers ──────────────────────────────────────────────────────────
@@ -463,7 +555,7 @@ pub fn section<'a>(title: &'a str, body: Element<'a, Message>) -> Element<'a, Me
         right: BODY_INSET,
         ..Padding::ZERO
     });
-    on_band_edge(column![head, body].spacing(SPACE_XS))
+    column![head, body].spacing(SPACE_XS).into()
 }
 
 /// A section with no surface: content on the stage text edge, ending on the value edge.
@@ -522,14 +614,10 @@ pub fn labeled_picker<'a, T>(
 where
     T: ToString + PartialEq + Clone + 'a,
 {
-    row![
-        text(label)
-            .width(LABEL_COLUMN)
-            .wrapping(Wrapping::None)
-            .style(theme::text_label),
+    labeled_row(
+        label,
         styled_pick_list(options, selected, on_change).width(Length::Fill),
-    ]
-    .align_y(Alignment::Center)
+    )
     .into()
 }
 
@@ -554,13 +642,44 @@ mod tests {
     }
 
     #[test]
-    fn bands_end_on_780_and_values_on_773() {
-        // H-10/H-13 at 800 wide: a list's content runs to 786 (RL-1's × overhang); the band
-        // ends on 780 and body values 7 px inside it, at 773.
-        let list_content_edge = 800.0 - GUTTER + GLYPH_OVERHANG;
-        let band_edge = list_content_edge - GLYPH_OVERHANG;
-        assert!((band_edge - 780.0).abs() < f32::EPSILON);
-        assert!((band_edge - body_padding().right - 773.0).abs() < f32::EPSILON);
+    fn values_end_7_px_inside_the_band() {
+        // G-4: band edge 780, values 773 at 800 wide. The band edge itself is measured in
+        // renders (`scenes::tests::bands_end_on_the_hairline_whether_or_not_the_list_scrolls`).
+        assert!((780.0 - body_padding().right - 773.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn column_labels_lose_a_trailing_colon_in_en_and_zh() {
+        // RL-2 §L: "Clipper:" and "IR:" lose it; ZH uses the full-width colon.
+        assert_eq!(column_label("Clipper:"), "Clipper");
+        assert_eq!(column_label("Oversampling Factor:"), "Oversampling Factor");
+        assert_eq!(column_label("削波器："), "削波器");
+        assert_eq!(column_label("过采样倍数:"), "过采样倍数");
+        assert_eq!(column_label("Gain"), "Gain");
+        // Only a trailing colon goes; inline ones stay.
+        assert_eq!(column_label("Ratio 4:1"), "Ratio 4:1");
+    }
+
+    #[test]
+    fn every_colon_label_in_both_languages_is_trimmed() {
+        // The keys drawn in a label column that carry a colon today, read from both tables
+        // directly (switching the global language would race the render tests).
+        for t in [&crate::i18n::EN, &crate::i18n::ZH_CN] {
+            for label in [
+                t.clipper,
+                t.model,
+                t.type_label,
+                t.ir,
+                t.oversampling_factor,
+            ] {
+                let shown = column_label(label);
+                assert!(
+                    !shown.ends_with(':') && !shown.ends_with('\u{ff1a}'),
+                    "{label:?} is drawn as {shown:?}"
+                );
+                assert!(!shown.is_empty());
+            }
+        }
     }
 
     #[test]

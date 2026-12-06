@@ -1,9 +1,11 @@
-use iced::widget::{pick_list, row, text};
-use iced::{Alignment, Element};
+use iced::Element;
 
-use crate::components::widgets::common::{SPACING_TIGHT, TEXT_SIZE_INFO};
+use crate::components::widgets::common::{labeled_row, styled_pick_list};
 use crate::messages::Message;
 use crate::tr;
+
+/// Width of the INPUT tab's Engine pick lists (Pitch Shift, Oversampling Factor), I-4.
+pub const ENGINE_PICK_WIDTH: f32 = 96.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemitoneOption(pub i32);
@@ -65,19 +67,17 @@ impl PitchShiftControl {
         self.semitones
     }
 
+    /// The "Pitch Shift" row of the Engine section: a 96 px pick list at the control edge (I-4).
     pub fn view(&self) -> Element<'static, Message> {
-        row![
-            text(format!("{}:", tr!(pitch_shift)))
-                .size(TEXT_SIZE_INFO)
-                .style(crate::theme::text_label),
-            pick_list(
-                &SEMITONE_OPTIONS[..],
+        labeled_row(
+            tr!(pitch_shift),
+            styled_pick_list(
+                SEMITONE_OPTIONS.to_vec(),
                 Some(SemitoneOption(self.semitones)),
-                |opt| Message::PitchShiftChanged(opt.0)
-            ),
-        ]
-        .spacing(SPACING_TIGHT)
-        .align_y(Alignment::Center)
+                |opt| Message::PitchShiftChanged(opt.0),
+            )
+            .width(ENGINE_PICK_WIDTH),
+        )
         .into()
     }
 }

@@ -1,10 +1,10 @@
-use iced::widget::{checkbox, column, row, slider, text};
-use iced::{Alignment, Element, Length};
+use iced::widget::{column, text};
+use iced::{Alignment, Element};
 use rustortion_core::ir::cabinet::{DEFAULT_IR_GAIN, IR_GAIN_MAX_DB, IR_GAIN_MIN_DB};
 
-use crate::components::widgets::common::{SPACING_NORMAL, TEXT_SIZE_INFO, labeled_picker, section};
+use crate::components::widgets::common::{labeled_picker, labeled_slider, rail_unit};
 use crate::messages::Message;
-use crate::theme::{self, LABEL_COLUMN, ROW_HEIGHT, SLIDER_HEIGHT, VALUE_COLUMN};
+use crate::theme::{self, ColorTheme, ROW_GAP, ROW_HEIGHT};
 use crate::tr;
 
 pub struct IrCabinetControl {
@@ -62,7 +62,14 @@ impl IrCabinetControl {
         self.gain
     }
 
-    pub fn view(&self) -> Element<'static, Message> {
+    /// What the power glyph sends: the bypass flipped, as the old "Bypassed" checkbox sent it.
+    pub const fn power_message(&self) -> Message {
+        Message::IrBypassed(!self.bypassed)
+    }
+
+    /// The cabinet as a rail unit (C-A): ⏻ "Cabinet IR", then the IR and Level rows, and a
+    /// "No IR loaded" line in the warning colour when no IR is picked.
+    pub fn view(&self, theme: ColorTheme) -> Element<'static, Message> {
         let ir_selector = labeled_picker(
             tr!(ir),
             self.available_irs.clone(),
@@ -70,52 +77,67 @@ impl IrCabinetControl {
             Message::IrSelected,
         );
 
-        let bypass_control = checkbox(self.bypassed)
-            .label(tr!(bypassed))
-            .on_toggle(Message::IrBypassed)
-            .style(theme::checkbox);
-
         // Shown in dB over the same range as the plugin's host parameter; 0 dB is unity.
         // `max(0.0)`: a negative gain from a hand-edited preset would otherwise show as NaN.
         let gain_db = (20.0 * self.gain.max(0.0).log10()).clamp(IR_GAIN_MIN_DB, IR_GAIN_MAX_DB);
-        let gain_label = format!("{}:", tr!(level));
-        let gain_control = row![
-            text(gain_label)
-                .width(LABEL_COLUMN)
-                .style(theme::text_label),
-            slider(IR_GAIN_MIN_DB..=IR_GAIN_MAX_DB, gain_db, |db| {
-                Message::IrGainChanged(10.0_f32.powf(db / 20.0))
-            })
-            .width(Length::Fill)
-            .height(SLIDER_HEIGHT)
-            .step(0.5_f32)
-            .style(theme::slider),
-            text(format!("{gain_db:+.1} dB"))
-                .width(VALUE_COLUMN)
-                .align_x(Alignment::End)
-                .style(theme::text_title),
-        ]
-        .height(ROW_HEIGHT)
-        .align_y(Alignment::Center);
+        let gain_control = labeled_slider(
+            tr!(level),
+            IR_GAIN_MIN_DB..=IR_GAIN_MAX_DB,
+            gain_db,
+            |db| Message::IrGainChanged(10.0_f32.powf(db / 20.0)),
+            |db| format!("{db:+.1} dB"),
+            0.5,
+        );
 
-        let status = if self.bypassed {
-            let bypassed_status = format!("({})", tr!(bypassed));
-            text(bypassed_status)
-                .size(TEXT_SIZE_INFO)
-                .style(theme::text_meta)
-        } else if let Some(ref ir_name) = self.selected_ir {
-            text(format!("{} {}", tr!(active), ir_name))
-                .size(TEXT_SIZE_INFO)
-                .style(theme::text_meta)
+        let mut body = column![ir_selector, gain_control].spacing(ROW_GAP);
+        if self.selected_ir.is_none() {
+            body = body.push(
+                text(tr!(no_ir_loaded))
+                    .height(ROW_HEIGHT)
+                    .align_y(Alignment::Center)
+                    .style(theme::text_warning),
+            );
+        }
+
+        let tip = if self.bypassed {
+            tr!(nam_enable_ir)
         } else {
-            text(tr!(no_ir_loaded))
-                .size(TEXT_SIZE_INFO)
-                .style(theme::text_warning)
+            tr!(nam_bypass_ir)
         };
+        rail_unit(
+            tr!(cabinet_ir),
+            self.bypassed,
+            theme,
+            (self.power_message(), tip),
+            body.into(),
+        )
+    }
+}
 
-        let content =
-            column![ir_selector, gain_control, bypass_control, status].spacing(SPACING_NORMAL);
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-        section(tr!(cabinet_ir), content.into())
+    /// The state `message` leaves the control in, handled as `SharedApp::update` handles it.
+    fn apply(control: &mut IrCabinetControl, message: &Message) {
+        match message {
+            Message::IrBypassed(bypassed) => control.set_bypassed(*bypassed),
+            other => panic!("the power glyph sent {other:?}"),
+        }
+    }
+
+    #[test]
+    fn power_glyph_toggles_the_bypass_the_checkbox_toggled() {
+        // C-A: same message as the old checkbox (`IrBypassed(!bypassed)`); accent means on.
+        let mut control = IrCabinetControl::new(false, DEFAULT_IR_GAIN);
+        let sent = control.power_message();
+        assert!(matches!(sent, Message::IrBypassed(true)));
+        apply(&mut control, &sent);
+        assert!(control.is_bypassed());
+
+        let sent = control.power_message();
+        assert!(matches!(sent, Message::IrBypassed(false)));
+        apply(&mut control, &sent);
+        assert!(!control.is_bypassed());
     }
 }

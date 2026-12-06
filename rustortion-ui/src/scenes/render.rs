@@ -173,6 +173,49 @@ pub fn install_fonts(fonts: FontSet) -> Result<(), Error> {
     }
 }
 
+fn headless(default_font: Font) -> Result<Renderer, Error> {
+    iced::futures::executor::block_on(<Renderer as Headless>::new(
+        default_font,
+        DEFAULT_TEXT_SIZE,
+        Some(BACKEND),
+    ))
+    .filter(|renderer| renderer.name() == BACKEND)
+    .ok_or(Error::NoRenderer)
+}
+
+/// Rasterises `root` alone at `size` (scale 1, Inter as the default font) in `theme`.
+pub fn render_element(
+    root: Element<'_, Message>,
+    size: Size,
+    theme: &Theme,
+) -> Result<Rendered, Error> {
+    install_fonts(FontSet::Embedded)?;
+    rasterise(root, size, 1.0, crate::font::EMBEDDED_FONT, theme)
+}
+
+/// The messages `root`, laid out at `size`, publishes for a left press at `at`.
+pub fn press_at(
+    root: Element<'_, Message>,
+    size: Size,
+    at: iced::Point,
+) -> Result<Vec<Message>, Error> {
+    install_fonts(FontSet::Embedded)?;
+    let mut renderer = headless(crate::font::EMBEDDED_FONT)?;
+    let mut ui = UserInterface::build(root, size, Cache::default(), &mut renderer);
+    let mut messages = Vec::new();
+    let _ = ui.update(
+        &[
+            Event::Mouse(mouse::Event::CursorMoved { position: at }),
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        ],
+        mouse::Cursor::Available(at),
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut messages,
+    );
+    Ok(messages)
+}
+
 fn rasterise(
     root: Element<'_, Message>,
     size: Size,
@@ -180,13 +223,7 @@ fn rasterise(
     default_font: Font,
     theme: &Theme,
 ) -> Result<Rendered, Error> {
-    let mut renderer = iced::futures::executor::block_on(<Renderer as Headless>::new(
-        default_font,
-        DEFAULT_TEXT_SIZE,
-        Some(BACKEND),
-    ))
-    .filter(|renderer| renderer.name() == BACKEND)
-    .ok_or(Error::NoRenderer)?;
+    let mut renderer = headless(default_font)?;
 
     let base = theme.base();
     let width = (size.width * scale).round() as u32;
