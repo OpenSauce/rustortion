@@ -1,4 +1,5 @@
 use crate::amp::stages::Stage;
+use crate::amp::stages::common::finite;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
@@ -176,7 +177,7 @@ impl Stage for ToneStackStage {
     // Parameter management
     // -------------------------------------------------------------
     fn set_parameter(&mut self, name: &str, value: f32) -> Result<(), &'static str> {
-        let v = value.clamp(0.0, 2.0);
+        let v = finite(value)?.clamp(0.0, 2.0);
         match name {
             "bass" => self.bass = v,
             "mid" => self.mid = v,

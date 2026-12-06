@@ -4,6 +4,8 @@ use std::sync::Arc;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use rustfft::num_complex::Complex;
 
+use crate::amp::stages::common::finite;
+
 /// Interpolate between two phases using shortest-path unwrapping.
 fn lerp_phase(ph0: f64, ph1: f64, t: f64) -> f64 {
     let mut d = ph1 - ph0;
@@ -165,8 +167,11 @@ impl PitchShifter {
         self.first_frame = true;
     }
 
-    /// Update the pitch ratio without reallocating buffers.
+    /// Update the pitch ratio without reallocating buffers. Non-finite input is ignored.
     pub fn set_semitones(&mut self, semitones: f32) {
+        let Ok(semitones) = finite(semitones) else {
+            return;
+        };
         self.ratio = (semitones as f64 / 12.0).exp2();
         self.last_phase.fill(0.0);
         self.accum_phase.fill(0.0);
@@ -395,5 +400,30 @@ impl PitchShifter {
                 self.peak_bin[j] = right;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_semitones_ignores_nonfinite() {
+        let mut shifter = PitchShifter::new(7.0);
+        // 2^(7/12), the perfect-fifth ratio.
+        let fifth = 1.498_307_076_876_681_5;
+        assert!((shifter.ratio - fifth).abs() < 1e-12);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            shifter.set_semitones(bad);
+            assert!(
+                (shifter.ratio - fifth).abs() < 1e-12,
+                "{bad} changed the ratio to {}",
+                shifter.ratio
+            );
+        }
+        let mut block: Vec<f32> = (0..8192).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+        shifter.process_block(&mut block);
+        assert!(block.iter().all(|s| s.is_finite()));
+        assert!(block.iter().any(|s| s.abs() > 0.01), "shifter went silent");
     }
 }

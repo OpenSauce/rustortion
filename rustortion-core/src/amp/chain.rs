@@ -1,4 +1,5 @@
 use crate::amp::stages::Stage;
+use crate::amp::stages::common::finite;
 
 struct BypassableStage {
     inner: Box<dyn Stage>,
@@ -79,7 +80,7 @@ impl AmplifierChain {
         }
     }
 
-    /// Forward a parameter change to a live stage.
+    /// Forward a parameter change to a live stage. NaN/±inf never reach the stage.
     pub fn set_parameter(
         &mut self,
         idx: usize,
@@ -88,7 +89,7 @@ impl AmplifierChain {
     ) -> Option<Result<(), &'static str>> {
         self.stages
             .get_mut(idx)
-            .map(|s| s.inner.set_parameter(name, value))
+            .map(|s| finite(value).and_then(|v| s.inner.set_parameter(name, v)))
     }
 
     /// Read a parameter from a live stage.
@@ -182,6 +183,36 @@ mod tests {
     fn set_parameter_out_of_bounds_returns_none() {
         let mut chain = AmplifierChain::new();
         assert!(chain.set_parameter(0, "gain", 0.5).is_none());
+    }
+
+    /// Stores whatever it is given, unchecked.
+    struct Permissive(f32);
+
+    impl Stage for Permissive {
+        fn process(&mut self, input: f32) -> f32 {
+            input * self.0
+        }
+        fn reset(&mut self) {}
+        fn set_parameter(&mut self, _: &str, value: f32) -> Result<(), &'static str> {
+            self.0 = value;
+            Ok(())
+        }
+        fn get_parameter(&self, _: &str) -> Result<f32, &'static str> {
+            Ok(self.0)
+        }
+    }
+
+    #[test]
+    fn set_parameter_keeps_nonfinite_from_the_stage() {
+        let mut chain = AmplifierChain::new();
+        chain.add_stage(Box::new(Permissive(0.5)));
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(matches!(chain.set_parameter(0, "x", bad), Some(Err(_))));
+            assert_eq!(chain.get_parameter(0, "x"), Some(Ok(0.5)), "{bad}");
+        }
+        assert!((chain.process(1.0) - 0.5).abs() < 1e-6);
+        // Out of bounds still reports `None`, not the finiteness error.
+        assert!(chain.set_parameter(1, "x", f32::NAN).is_none());
     }
 
     #[test]

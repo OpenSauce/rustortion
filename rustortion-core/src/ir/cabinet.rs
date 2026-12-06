@@ -1,6 +1,7 @@
 use log::debug;
 use serde::{Deserialize, Serialize};
 
+use crate::amp::stages::common::finite;
 use crate::ir::convolver::Convolver;
 
 /// Configuration for convolver type
@@ -122,8 +123,11 @@ impl IrCabinet {
         self.bypassed
     }
 
+    /// Non-finite gain is ignored, keeping the previous one.
     pub const fn set_gain(&mut self, gain: f32) {
-        self.output_gain = gain.clamp(0.0, 2.0);
+        if let Ok(gain) = finite(gain) {
+            self.output_gain = gain.clamp(0.0, 2.0);
+        }
     }
 
     pub const fn gain(&self) -> f32 {
@@ -170,6 +174,24 @@ mod tests {
                 "{context}: sample {i} differs: got {a}, expected {e}"
             );
         }
+    }
+
+    /// `f32::clamp` passes NaN through, so a NaN gain used to make every block NaN.
+    #[test]
+    fn set_gain_ignores_nonfinite() {
+        let mut cab = loaded_cabinet(ConvolverType::Fir);
+        cab.set_gain(0.7);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            cab.set_gain(bad);
+            assert!(
+                cab.gain() == 0.7,
+                "{bad} changed the gain to {}",
+                cab.gain()
+            );
+        }
+        let mut block = vec![0.5_f32; 512];
+        cab.process_block(&mut block);
+        assert!(block.iter().all(|s| s.is_finite()));
     }
 
     /// BUG-8 regression: `clear_convolver` used to call `Convolver::reset`,
