@@ -35,6 +35,13 @@ const RESAMPLE_CHUNK: usize = 1024;
 /// first sample bends the response by several dB; 8 samples is under 0.2 ms of latency.
 const RESAMPLE_PRE_RING: usize = 8;
 
+/// Length of the resampler's sinc filter, in source samples.
+const RESAMPLE_SINC_LEN: usize = 256;
+
+/// Source samples kept past the cut: each output reads `RESAMPLE_SINC_LEN / 2 + 1` samples
+/// ahead, so one full sinc length covers that look-ahead with room to spare.
+const RESAMPLE_MARGIN: usize = RESAMPLE_SINC_LEN;
+
 pub struct IrLoader {
     available_ir_paths: Vec<(String, PathBuf)>,
     ir_directory: PathBuf,
@@ -129,17 +136,24 @@ impl IrLoader {
         // Trim before resampling: afterwards the resampler's pre-ring hides the silence.
         let mono = skip_leading_silence(&mono)?;
 
-        let resampled = if spec.sample_rate != self.target_sample_rate as u32 {
+        let source_rate = spec.sample_rate as usize;
+        let resampled = if source_rate == self.target_sample_rate {
+            log_truncation(mono.len(), max_ir_len(source_rate), source_rate);
+            mono.to_vec()
+        } else {
             debug!(
                 "Resampling IR from {} Hz to {} Hz",
                 spec.sample_rate, self.target_sample_rate
             );
+            // Cut before resampling: resampling the seconds `prepare_ir` drops was slow.
+            let keep = (DEFAULT_MAX_IR_MS * source_rate).div_ceil(1000);
+            log_truncation(mono.len(), keep, source_rate);
+            let mono = &mono[..mono.len().min(keep + RESAMPLE_MARGIN)];
+
             // Zeros ahead of the IR give the resampler room for its pre-ring.
             let mut padded = vec![0.0; RESAMPLE_PRE_RING];
             padded.extend_from_slice(mono);
             resample(&padded, spec.sample_rate, self.target_sample_rate as u32)?
-        } else {
-            mono.to_vec()
         };
 
         prepare_ir(&resampled, self.target_sample_rate)
@@ -200,14 +214,7 @@ fn prepare_ir(samples: &[f32], sample_rate: usize) -> Result<Vec<f32>> {
     let samples = skip_leading_silence(samples)?;
     let threshold = peak_of(samples) * SILENCE_RATIO;
 
-    let max_len = sample_rate * DEFAULT_MAX_IR_MS / 1000;
-    if samples.len() > max_len {
-        info!(
-            "IR truncated from {} to {max_len} samples ({DEFAULT_MAX_IR_MS} ms)",
-            samples.len()
-        );
-    }
-
+    let max_len = max_ir_len(sample_rate);
     let mut ir = samples[..samples.len().min(max_len)].to_vec();
     while ir.last().is_some_and(|x| x.abs() <= threshold) {
         ir.pop();
@@ -235,6 +242,21 @@ fn prepare_ir(samples: &[f32], sample_rate: usize) -> Result<Vec<f32>> {
     }
 
     Ok(ir)
+}
+
+/// Longest IR the convolver gets, in samples at `sample_rate`.
+const fn max_ir_len(sample_rate: usize) -> usize {
+    sample_rate * DEFAULT_MAX_IR_MS / 1000
+}
+
+/// Log the cap once, in source samples (the resampling path cuts before resampling).
+fn log_truncation(source_len: usize, kept: usize, source_rate: usize) {
+    if source_len > kept {
+        info!(
+            "IR truncated from {source_len} to {kept} source samples at {source_rate} Hz \
+             ({DEFAULT_MAX_IR_MS} ms)"
+        );
+    }
 }
 
 fn peak_of(samples: &[f32]) -> f32 {
@@ -293,7 +315,7 @@ fn resample(samples: &[f32], from_rate: u32, to_rate: u32) -> Result<Vec<f32>> {
     let ratio = to_rate as f64 / from_rate as f64;
 
     let params = SincInterpolationParameters {
-        sinc_len: 256,
+        sinc_len: RESAMPLE_SINC_LEN,
         f_cutoff: Some(0.95),
         interpolation: SincInterpolationType::Linear,
         oversampling_factor: 256,
@@ -595,6 +617,86 @@ mod tests {
             assert!(
                 onset_ms < 0.25,
                 "{sample_rate} Hz: IR starts {onset_ms:.2} ms late"
+            );
+        }
+    }
+
+    /// The loader before IR-TRUNC, kept as the reference: resample the whole
+    /// source, then let `prepare_ir` cut it to `DEFAULT_MAX_IR_MS`.
+    fn load_resampling_whole(samples: &[f32], from: u32, to: usize) -> Vec<f32> {
+        let mono = skip_leading_silence(samples).unwrap();
+        let resampled = if from as usize == to {
+            mono.to_vec()
+        } else {
+            let mut padded = vec![0.0; RESAMPLE_PRE_RING];
+            padded.extend_from_slice(mono);
+            resample(&padded, from, to as u32).unwrap()
+        };
+        prepare_ir(&resampled, to).unwrap()
+    }
+
+    /// 5 ms of silence, then `seconds` of noise decaying with a 0.3 s time constant.
+    fn long_room_ir(sample_rate: u32, seconds: f32) -> Vec<f32> {
+        let mut seed = 0x9e37_79b9_u32;
+        let mut samples = vec![0.0_f32; sample_rate as usize / 200];
+        samples.extend((0..(sample_rate as f32 * seconds) as usize).map(|n| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = (seed >> 8) as f32 / (1 << 23) as f32 - 1.0;
+            noise * (-(n as f32) / (0.3 * sample_rate as f32)).exp()
+        }));
+        samples
+    }
+
+    /// Cutting a long IR before resampling must give the convolver the IR that
+    /// resampling it whole and cutting afterwards gave.
+    #[test]
+    fn long_ir_cut_before_resampling_matches_whole_resample() {
+        for (from, to) in [(44_100, 48_000), (96_000, 48_000), (48_000, 96_000)] {
+            let samples = long_room_ir(from, 1.0);
+            let (_tmp, loader) = loader_at(to);
+            let new = loader
+                .load_ir_from_bytes(&wav_bytes(&samples, from))
+                .unwrap();
+            let old = load_resampling_whole(&samples, from, to);
+
+            assert!(
+                new.len().abs_diff(old.len()) <= 1,
+                "{from} -> {to} Hz: length {} vs {}",
+                new.len(),
+                old.len()
+            );
+            let peak = old.iter().fold(0.0_f32, |m, x| m.max(x.abs()));
+            let worst = new
+                .iter()
+                .zip(&old)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                worst <= 1e-5 * peak,
+                "{from} -> {to} Hz: differs by {:.2e} of peak",
+                worst / peak
+            );
+        }
+    }
+
+    /// Nothing changes where nothing is resampled or nothing is cut.
+    #[test]
+    fn same_rate_and_short_irs_load_exactly_as_before() {
+        let long = long_room_ir(48_000, 1.0);
+        let (_tmp, loader) = loader_at(48_000);
+        let new = loader
+            .load_ir_from_bytes(&wav_bytes(&long, 48_000))
+            .unwrap();
+        assert_eq!(new, load_resampling_whole(&long, 48_000, 48_000));
+
+        for (from, to) in [(44_100, 48_000), (96_000, 48_000), (48_000, 48_000)] {
+            let short = cab_ir(from);
+            let (_tmp, loader) = loader_at(to);
+            let new = loader.load_ir_from_bytes(&wav_bytes(&short, from)).unwrap();
+            assert_eq!(
+                new,
+                load_resampling_whole(&short, from, to),
+                "{from} -> {to} Hz"
             );
         }
     }
