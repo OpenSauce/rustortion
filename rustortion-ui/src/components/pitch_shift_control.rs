@@ -67,7 +67,9 @@ impl PitchShiftControl {
 
     pub fn view(&self) -> Element<'static, Message> {
         row![
-            text(format!("{}:", tr!(pitch_shift))).size(TEXT_SIZE_INFO),
+            text(format!("{}:", tr!(pitch_shift)))
+                .size(TEXT_SIZE_INFO)
+                .style(crate::theme::text_label),
             pick_list(
                 &SEMITONE_OPTIONS[..],
                 Some(SemitoneOption(self.semitones)),

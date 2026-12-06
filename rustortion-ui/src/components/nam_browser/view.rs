@@ -523,16 +523,25 @@ fn stage_header<'a>(idx: usize, title: String, bypassed: bool) -> Element<'a, Me
         tr!(stage_bypass_tooltip),
         tooltip::Position::Bottom,
     );
-    row![
-        bypass,
-        text(title)
-            .size(TEXT_SIZE_SECTION_TITLE)
-            .wrapping(Wrapping::WordOrGlyph)
-            .width(Length::Fill),
-        icon_button("×", Some(Message::RemoveStage(idx)), theme::remove_button),
-    ]
-    .spacing(SPACING_NORMAL)
+    // The pane title on a band, as a stage header is (H-1, H-10).
+    container(
+        row![
+            bypass,
+            text(title)
+                .size(theme::TYPE_HEAD)
+                .font(crate::font::HEAD_FONT)
+                .style(theme::text_title)
+                .wrapping(Wrapping::WordOrGlyph)
+                .width(Length::Fill),
+            icon_button("×", Some(Message::RemoveStage(idx)), theme::remove_button),
+        ]
+        .spacing(SPACING_NORMAL)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .height(theme::HEADER_HEIGHT)
     .align_y(Alignment::Center)
+    .style(theme::band)
     .into()
 }
 
@@ -690,7 +699,7 @@ fn detail_rows<'a>(info: Option<&ModelInfo>, native_rate: u32) -> Element<'a, Me
         row![
             text(label)
                 .size(TEXT_SIZE_SMALL)
-                .style(theme::text_meta)
+                .style(theme::text_label)
                 .width(Length::FillPortion(3)),
             text(value)
                 .size(TEXT_SIZE_SMALL)

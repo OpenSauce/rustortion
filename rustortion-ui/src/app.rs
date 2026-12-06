@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
-use iced::widget::{button, checkbox, column, container, row, scrollable, slider, space, text};
+use iced::widget::{
+    button, checkbox, column, container, row, rule, scrollable, slider, space, stack, text,
+};
 use iced::{
     Alignment, Element, Length, Padding, Subscription, Task, keyboard, time, time::Duration,
 };
@@ -14,8 +16,9 @@ use crate::components::peak_meter::PeakMeterDisplay;
 use crate::components::pitch_shift_control::PitchShiftControl;
 use crate::components::widgets::common::{
     HEADER_LEAD, SPACING_NORMAL, SPACING_TIGHT, StageViewState, TAB_BUTTON_PADDING, TEXT_SIZE_TAB,
-    section_container, section_title, styled_pick_list, text_button,
+    section, styled_pick_list, text_button,
 };
+use crate::font::HEAD_FONT;
 use crate::handlers::hotkey::HotkeyHandler;
 use crate::handlers::preset::PresetHandler;
 use crate::messages::{HotkeyMessage, Message, NamTabMessage, PresetMessage};
@@ -513,7 +516,12 @@ impl<B: ParamBackend> SharedApp<B> {
         header_row.into()
     }
 
+    /// Tabs as 12 px SemiBold capitals over a 2 px underline, on a hairline (H-3, H-11).
     fn view_tab_bar(&self) -> Element<'_, Message> {
+        // Word line, gap, underline: 4 + 16 + 4 + 2 = the 26 px row (RL-2 T-5).
+        const TAB_LINE_HEIGHT: f32 = 16.0;
+        const TAB_ROW_HEIGHT: f32 =
+            TAB_BUTTON_PADDING[0] + TAB_LINE_HEIGHT + SPACE_XS + theme::TAB_UNDERLINE;
         let tabs = [
             (Tab::Io, tr!(tab_io)),
             (Tab::Amp, tr!(tab_amp)),
@@ -526,9 +534,29 @@ impl<B: ParamBackend> SharedApp<B> {
 
         for (tab, label) in tabs {
             let is_active = self.active_tab == tab;
-            let btn = button(text(label).size(TEXT_SIZE_TAB))
+            // F-3: a 2 px bar as wide as the word, accent under the open tab only (H-3).
+            let underline: Element<'_, Message> = if is_active {
+                rule::horizontal(theme::TAB_UNDERLINE)
+                    .style(theme::tab_underline)
+                    .into()
+            } else {
+                space().height(theme::TAB_UNDERLINE).into()
+            };
+            let word = column![
+                text(label)
+                    .size(TEXT_SIZE_TAB)
+                    .font(HEAD_FONT)
+                    .line_height(text::LineHeight::Absolute(TAB_LINE_HEIGHT.into())),
+                space().height(SPACE_XS),
+                underline,
+            ]
+            .width(Length::Shrink);
+            let btn = button(word)
                 .on_press(Message::TabSelected(tab))
-                .padding(TAB_BUTTON_PADDING)
+                .padding(Padding {
+                    bottom: 0.0,
+                    ..Padding::from(TAB_BUTTON_PADDING)
+                })
                 .style(if is_active {
                     tab_button_active
                 } else {
@@ -537,10 +565,19 @@ impl<B: ParamBackend> SharedApp<B> {
             tab_row = tab_row.push(btn);
         }
 
-        container(tab_row)
-            .width(Length::Fill)
-            .center_x(Length::Fill)
-            .into()
+        // H-11: the full-width hairline under the row; the open tab's underline sits on it.
+        let hairline = column![
+            space().height(TAB_ROW_HEIGHT - theme::HAIRLINE),
+            rule::horizontal(theme::HAIRLINE).style(theme::hairline),
+        ];
+        stack![
+            hairline,
+            container(tab_row)
+                .width(Length::Fill)
+                .center_x(Length::Fill)
+        ]
+        .width(Length::Fill)
+        .into()
     }
 
     fn view_amp_tab(&self) -> Element<'_, Message> {
@@ -684,7 +721,9 @@ impl<B: ParamBackend> SharedApp<B> {
                 .on_toggle(Message::InputFilterHighpassToggle)
                 .style(theme::checkbox),
             row![
-                text(tr!(cutoff)).width(LABEL_COLUMN),
+                text(tr!(cutoff))
+                    .width(LABEL_COLUMN)
+                    .style(theme::text_label),
                 slider(
                     0.0..=1000.0,
                     self.input_filter_config.hp_cutoff,
@@ -700,7 +739,8 @@ impl<B: ParamBackend> SharedApp<B> {
                     tr!(hz)
                 ))
                 .width(VALUE_COLUMN)
-                .align_x(Alignment::End),
+                .align_x(Alignment::End)
+                .style(theme::text_title),
             ]
             .height(ROW_HEIGHT)
             .align_y(Alignment::Center),
@@ -713,7 +753,9 @@ impl<B: ParamBackend> SharedApp<B> {
                 .on_toggle(Message::InputFilterLowpassToggle)
                 .style(theme::checkbox),
             row![
-                text(tr!(cutoff)).width(LABEL_COLUMN),
+                text(tr!(cutoff))
+                    .width(LABEL_COLUMN)
+                    .style(theme::text_label),
                 slider(
                     1000.0..=20000.0,
                     self.input_filter_config.lp_cutoff,
@@ -729,44 +771,36 @@ impl<B: ParamBackend> SharedApp<B> {
                     tr!(hz)
                 ))
                 .width(VALUE_COLUMN)
-                .align_x(Alignment::End),
+                .align_x(Alignment::End)
+                .style(theme::text_title),
             ]
             .height(ROW_HEIGHT)
             .align_y(Alignment::Center),
         ]
         .spacing(SPACING_TIGHT);
 
-        let input_filters_section = section_container(
-            column![section_title(tr!(input_filters)), hp_section, lp_section,]
+        let input_filters_section = section(
+            tr!(input_filters),
+            column![hp_section, lp_section]
                 .spacing(SPACING_NORMAL)
                 .into(),
         );
 
-        let pitch_section = section_container(
-            column![
-                section_title(tr!(pitch_shift)),
-                self.pitch_shift_control.view(),
-            ]
-            .spacing(SPACING_NORMAL)
-            .into(),
-        );
+        let pitch_section = section(tr!(pitch_shift), self.pitch_shift_control.view());
 
         let oversampling_factors = vec![1u32, 2, 4, 8, 16];
-        let oversampling_section = section_container(
-            column![
-                section_title(tr!(oversampling_factor)),
-                row![
-                    styled_pick_list(
-                        oversampling_factors,
-                        Some(self.oversampling_factor),
-                        Message::OversamplingChanged,
-                    ),
-                    text(format!("({}x)", self.oversampling_factor)),
-                ]
-                .spacing(SPACING_NORMAL)
-                .align_y(Alignment::Center),
+        let oversampling_section = section(
+            tr!(oversampling_factor),
+            row![
+                styled_pick_list(
+                    oversampling_factors,
+                    Some(self.oversampling_factor),
+                    Message::OversamplingChanged,
+                ),
+                text(format!("({}x)", self.oversampling_factor)),
             ]
             .spacing(SPACING_NORMAL)
+            .align_y(Alignment::Center)
             .into(),
         );
 

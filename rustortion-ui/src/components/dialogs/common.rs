@@ -5,6 +5,7 @@ use crate::components::widgets::common::{
     BORDER_RADIUS_DIALOG, PADDING_NORMAL, SPACING_NORMAL, SPACING_TIGHT, TEXT_BUTTON_PADDING,
     TEXT_SIZE_INFO, TEXT_SIZE_LABEL,
 };
+use crate::font::HEAD_FONT;
 use crate::theme;
 use crate::tr;
 
@@ -13,7 +14,10 @@ use super::{DIALOG_TITLE_ROW_SPACING, DIALOG_TITLE_SIZE};
 /// Standard dialog title row: title text + spacer + close button.
 pub fn dialog_title_row<'a, M: Clone + 'a>(title: &'a str, close_msg: M) -> Element<'a, M> {
     row![
-        text(title).size(DIALOG_TITLE_SIZE).style(theme::text_title),
+        text(title)
+            .size(DIALOG_TITLE_SIZE)
+            .font(HEAD_FONT)
+            .style(theme::text_title),
         space::horizontal(),
         button(tr!(close))
             .padding(TEXT_BUTTON_PADDING)
@@ -73,7 +77,9 @@ pub fn input_captured_view<'a, M: Clone + 'a>(
     let has_preset = selected_preset.is_some();
 
     let preset_picker = row![
-        text(tr!(assign_to)).width(Length::Fixed(80.0)),
+        text(tr!(assign_to))
+            .width(Length::Fixed(80.0))
+            .style(theme::text_label),
         pick_list(presets.to_vec(), selected_preset, on_select)
             .width(Length::Fill)
             .placeholder(tr!(select_preset))
@@ -87,11 +93,11 @@ pub fn input_captured_view<'a, M: Clone + 'a>(
         button(tr!(confirm_mapping))
             .padding(TEXT_BUTTON_PADDING)
             .on_press(confirm_msg)
-            .style(theme::text_button)
+            .style(theme::confirm_button)
     } else {
         button(tr!(confirm_mapping))
             .padding(TEXT_BUTTON_PADDING)
-            .style(theme::text_button)
+            .style(theme::confirm_button)
     };
 
     container(column![captured_text, preset_picker, confirm_button,].spacing(SPACING_NORMAL))

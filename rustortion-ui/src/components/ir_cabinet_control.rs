@@ -2,9 +2,7 @@ use iced::widget::{checkbox, column, row, slider, text};
 use iced::{Alignment, Element, Length};
 use rustortion_core::ir::cabinet::{DEFAULT_IR_GAIN, IR_GAIN_MAX_DB, IR_GAIN_MIN_DB};
 
-use crate::components::widgets::common::{
-    SPACING_NORMAL, TEXT_SIZE_INFO, labeled_picker, section_container, section_title,
-};
+use crate::components::widgets::common::{SPACING_NORMAL, TEXT_SIZE_INFO, labeled_picker, section};
 use crate::messages::Message;
 use crate::theme::{self, LABEL_COLUMN, ROW_HEIGHT, SLIDER_HEIGHT, VALUE_COLUMN};
 use crate::tr;
@@ -82,7 +80,9 @@ impl IrCabinetControl {
         let gain_db = (20.0 * self.gain.max(0.0).log10()).clamp(IR_GAIN_MIN_DB, IR_GAIN_MAX_DB);
         let gain_label = format!("{}:", tr!(level));
         let gain_control = row![
-            text(gain_label).width(LABEL_COLUMN),
+            text(gain_label)
+                .width(LABEL_COLUMN)
+                .style(theme::text_label),
             slider(IR_GAIN_MIN_DB..=IR_GAIN_MAX_DB, gain_db, |db| {
                 Message::IrGainChanged(10.0_f32.powf(db / 20.0))
             })
@@ -92,7 +92,8 @@ impl IrCabinetControl {
             .style(theme::slider),
             text(format!("{gain_db:+.1} dB"))
                 .width(VALUE_COLUMN)
-                .align_x(Alignment::End),
+                .align_x(Alignment::End)
+                .style(theme::text_title),
         ]
         .height(ROW_HEIGHT)
         .align_y(Alignment::Center);
@@ -112,15 +113,9 @@ impl IrCabinetControl {
                 .style(theme::text_warning)
         };
 
-        let content = column![
-            section_title(tr!(cabinet_ir)),
-            ir_selector,
-            gain_control,
-            bypass_control,
-            status,
-        ]
-        .spacing(SPACING_NORMAL);
+        let content =
+            column![ir_selector, gain_control, bypass_control, status].spacing(SPACING_NORMAL);
 
-        section_container(content.into())
+        section(tr!(cabinet_ir), content.into())
     }
 }

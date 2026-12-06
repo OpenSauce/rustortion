@@ -7,7 +7,7 @@ use super::common::{
     mapping_list_view, waiting_for_input_view,
 };
 use super::{DIALOG_CONTENT_PADDING, DIALOG_CONTENT_SPACING};
-use crate::components::widgets::common::{SPACING_NORMAL, TEXT_SIZE_SECTION_TITLE};
+use crate::components::widgets::common::SPACING_NORMAL;
 use crate::hotkey::{HotkeyMapping, is_uncapturable_key, serialize_key, serialize_modifiers};
 use crate::messages::HotkeyMessage;
 use crate::theme;
@@ -183,7 +183,8 @@ impl HotkeyDialog {
 
     fn mappings_section_view(&self) -> Element<'_, HotkeyMessage> {
         let header = iced::widget::text(tr!(hotkeys))
-            .size(TEXT_SIZE_SECTION_TITLE)
+            .size(theme::TYPE_HEAD)
+            .font(crate::font::HEAD_FONT)
             .style(theme::text_title);
 
         let add_button = if self.learning_state == LearningState::Idle {

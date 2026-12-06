@@ -298,6 +298,61 @@ mod tests {
         );
     }
 
+    /// Summed distance from the background over every pixel of `label` drawn in `font`.
+    fn ink(label: &str, font: Font) -> u64 {
+        use iced::widget::{container, text};
+        install_fonts(FontSet::Embedded).expect("fonts");
+        let theme = crate::theme::ColorTheme::Rail.theme();
+        let root: Element<'_, Message> = container(
+            text(label.to_owned())
+                .font(font)
+                .size(crate::theme::TYPE_HEAD),
+        )
+        .padding(6)
+        .into();
+        let r = rasterise(
+            root,
+            Size::new(260.0, 32.0),
+            1.0,
+            crate::font::EMBEDDED_FONT,
+            &theme,
+        )
+        .expect("render");
+        let bg = r.rgba[..4].to_vec();
+        r.rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| {
+                (0..3)
+                    .map(|i| u64::from(px[i].abs_diff(bg[i])))
+                    .sum::<u64>()
+            })
+            .sum()
+    }
+
+    #[test]
+    fn head_font_is_semibold_with_more_ink_than_regular() {
+        // RL-1b step 1: Inter 600 carries ~15-20 % more ink than 400; an ignored `wght`
+        // axis would give identical renders.
+        let label = "Multiband Saturator 3";
+        let regular = ink(label, crate::font::EMBEDDED_FONT);
+        let semibold = ink(label, crate::font::HEAD_FONT);
+        assert!(regular > 0, "nothing drawn");
+        let ratio = semibold as f64 / regular as f64;
+        println!("ink: regular {regular}, semibold {semibold}, ratio {ratio:.4}");
+        assert!(ratio >= 1.08, "SemiBold ink ratio {ratio:.4} < 1.08");
+        // A continuous axis, not a synthetic bold: Medium sits between, Bold above.
+        let weight = |w| Font {
+            weight: w,
+            ..crate::font::EMBEDDED_FONT
+        };
+        let medium = ink(label, weight(iced::font::Weight::Medium));
+        let bold = ink(label, weight(iced::font::Weight::Bold));
+        println!("ink: medium {medium}, bold {bold}");
+        assert!(regular < medium && medium < semibold && semibold < bold);
+    }
+
     #[test]
     fn embedded_font_set_is_the_one_installed_in_tests() {
         install_fonts(FontSet::Embedded).expect("embedded");

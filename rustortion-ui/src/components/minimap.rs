@@ -24,23 +24,26 @@ const fn stage_abbreviation(cfg: &StageConfig) -> &'static str {
     }
 }
 
-/// Text blocks with no box: the open tab's stages bright, bypassed ones dim (DS-1 §0).
+/// Text blocks with no box, even on hover (T-9): the open tab's stages bright, bypassed ones
+/// dim; a hovered word brightens instead, like a tab.
 fn block_style(
     is_active_tab: bool,
     bypassed: bool,
 ) -> impl Fn(&iced::Theme, iced::widget::button::Status) -> iced::widget::button::Style {
     move |theme: &iced::Theme, status| {
         let p = Palette::of(theme);
-        let text_color = match (bypassed, is_active_tab) {
+        let hovered = matches!(
+            status,
+            iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed
+        );
+        let text_color = match (bypassed, is_active_tab || hovered) {
             (true, _) => p.disabled,
             (false, true) => p.title,
             (false, false) => p.text,
         };
-        let background = matches!(status, iced::widget::button::Status::Hovered)
-            .then_some(iced::Background::Color(p.field));
         iced::widget::button::Style {
             text_color,
-            background,
+            background: None,
             border: iced::Border::default().rounded(theme::RADIUS),
             ..iced::widget::button::Style::default()
         }
@@ -134,4 +137,28 @@ pub fn view<'a>(
         .center_x(Length::Fill)
         .padding([5, 10])
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::widget::button::Status;
+
+    #[test]
+    fn chain_blocks_have_no_hover_box_and_brighten_instead() {
+        // RL-2 T-9 / H-15, Rail: no background in any state; a hovered word takes #ecebe8.
+        let theme = crate::theme::ColorTheme::Rail.theme();
+        let style = block_style(false, false);
+        for status in [Status::Active, Status::Hovered, Status::Pressed] {
+            assert_eq!(style(&theme, status).background, None, "{status:?}");
+        }
+        assert_eq!(
+            style(&theme, Status::Active).text_color,
+            iced::Color::from_rgb8(0xb9, 0xb7, 0xb1)
+        );
+        assert_eq!(
+            style(&theme, Status::Hovered).text_color,
+            iced::Color::from_rgb8(0xec, 0xeb, 0xe8)
+        );
+    }
 }
