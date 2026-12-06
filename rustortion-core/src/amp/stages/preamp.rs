@@ -325,32 +325,52 @@ mod tests {
     /// A12: on a −12 dBFS 110 Hz sine the settled output carries no DC offset.
     #[test]
     fn triode_settled_output_has_no_dc() {
-        const RATE: usize = 48_000;
-        let amp = 10.0_f32.powf(-12.0 / 20.0);
         for (gain, bias) in [(1.1, 0.0), (5.0, 0.15), (6.5, 0.7)] {
-            let mut stage = PreampStage::new(gain, bias, ClipperType::Triode, RATE as f32);
-            let sine =
-                |n: usize| amp * (std::f32::consts::TAU * 110.0 * n as f32 / RATE as f32).sin();
-            for n in 0..RATE / 2 {
-                stage.process(sine(n));
-            }
-            // 0.5 s more: exactly 55 periods of 110 Hz at 48 kHz.
-            let (mut sum, mut sum2) = (0.0_f64, 0.0_f64);
-            for n in RATE / 2..RATE {
-                let y = f64::from(stage.process(sine(n)));
-                sum += y;
-                sum2 += y * y;
-            }
-            let len = (RATE / 2) as f64;
-            let mean = sum / len;
-            let rms = (sum2 / len).sqrt();
-            println!("gain={gain} bias={bias}: mean={mean:e} rms={rms:e}");
+            let (mean, rms) = triode_sine_response(gain, bias);
+            println!("gain={gain} bias={bias}: mean={mean:e} ac_rms={rms:e}");
             assert!(rms > 1e-3, "no signal at gain={gain} bias={bias}");
             assert!(
                 mean.abs() < 0.01 * rms,
                 "DC {mean} is not < 1% of RMS {rms} at gain={gain} bias={bias}"
             );
         }
+    }
+
+    /// A12: recentring must not change loudness. Reference AC RMS measured on
+    /// main (0dcbba8) with this same harness, before the recentre.
+    #[test]
+    fn triode_level_matches_main() {
+        for (gain, bias, main_rms) in [
+            (1.1, 0.0, 0.067_137_21),
+            (5.0, 0.15, 0.190_574_16),
+            (6.5, 0.7, 0.167_075_00),
+        ] {
+            let (_, rms) = triode_sine_response(gain, bias);
+            let db = 20.0 * (rms / main_rms).log10();
+            println!("gain={gain} bias={bias}: ac_rms={rms:e} vs main {main_rms:e} ({db:+.3} dB)");
+            assert!(
+                db.abs() <= 0.5,
+                "Triode level moved {db:+.2} dB from main at gain={gain} bias={bias}"
+            );
+        }
+    }
+
+    /// Triode preamp on a −12 dBFS 110 Hz sine at 48 kHz: (mean, AC RMS) over
+    /// 0.5–1.0 s, which is exactly 55 periods.
+    fn triode_sine_response(gain: f32, bias: f32) -> (f64, f64) {
+        const RATE: usize = 48_000;
+        let amp = 10.0_f32.powf(-12.0 / 20.0);
+        let mut stage = PreampStage::new(gain, bias, ClipperType::Triode, RATE as f32);
+        let sine = |n: usize| amp * (std::f32::consts::TAU * 110.0 * n as f32 / RATE as f32).sin();
+        for n in 0..RATE / 2 {
+            stage.process(sine(n));
+        }
+        let out: Vec<f64> = (RATE / 2..RATE)
+            .map(|n| f64::from(stage.process(sine(n))))
+            .collect();
+        let mean = out.iter().sum::<f64>() / out.len() as f64;
+        let var = out.iter().map(|y| (y - mean).powi(2)).sum::<f64>() / out.len() as f64;
+        (mean, var.sqrt())
     }
 
     #[test]
