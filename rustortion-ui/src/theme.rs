@@ -407,7 +407,7 @@ pub fn pick_list(theme: &Theme, status: widget::pick_list::Status) -> widget::pi
         widget::pick_list::Status::Opened { .. } => (p.field, square().color(p.accent).width(1.0)),
     };
     widget::pick_list::Style {
-        text_color: p.title,
+        text_color: p.text,
         placeholder_color: p.meta,
         handle_color: p.meta,
         background: Background::Color(background),
@@ -441,7 +441,7 @@ pub fn text_input(theme: &Theme, status: widget::text_input::Status) -> widget::
         value: if matches!(status, widget::text_input::Status::Disabled) {
             p.disabled
         } else {
-            p.title
+            p.text
         },
         selection: Color { a: 0.4, ..p.accent },
     }
@@ -796,6 +796,15 @@ mod tests {
             bypass_off_button(&theme, button::Status::Active).text_color,
             rgb(0x8a_8882)
         );
+    }
+
+    #[test]
+    fn fields_show_their_value_in_the_label_colour() {
+        // The DS-1 Rail mockup draws pick-list values in #b9b7b1, not the title colour.
+        let theme = ColorTheme::Rail.theme();
+        let style = pick_list(&theme, widget::pick_list::Status::Active);
+        assert_eq!(style.text_color, rgb(0xb9_b7b1));
+        assert_eq!(style.background, Background::Color(rgb(0x24_2426)));
     }
 
     #[test]
