@@ -242,18 +242,30 @@ fn bypass_button<'a>(idx: usize, bypassed: bool) -> Element<'a, Message> {
 
 /// Small capitals (a no-op for scripts without case), then "BYPASSED" in the meta colour.
 fn stage_title<'a>(title: &str, bypassed: bool, theme: ColorTheme) -> Element<'a, Message> {
-    let name = dimmed_if(
-        bypassed,
-        theme,
-        text(title.to_uppercase())
-            .size(TYPE_TITLE)
-            .style(theme::text_title)
-            .wrapping(Wrapping::WordOrGlyph),
-    );
-    let mut title_row = row![name].spacing(SPACE_M).align_y(Alignment::Center);
-    if bypassed {
+    let name = text(title.to_uppercase())
+        .size(TYPE_TITLE)
+        .style(theme::text_title)
+        .wrapping(Wrapping::WordOrGlyph);
+    titled(name, bypassed, theme)
+}
+
+/// The "BYPASSED" tag shown after a bypassed stage's title, so bypass is not colour alone.
+fn bypassed_tag(bypassed: bool) -> Option<String> {
+    bypassed.then(|| tr!(bypassed).to_uppercase())
+}
+
+/// `name` (dimmed if bypassed) then the bypassed tag in the meta colour; fills the row.
+fn titled<'a>(
+    name: impl Into<Element<'a, Message>>,
+    bypassed: bool,
+    theme: ColorTheme,
+) -> Element<'a, Message> {
+    let mut title_row = row![dimmed_if(bypassed, theme, name)]
+        .spacing(SPACE_M)
+        .align_y(Alignment::Center);
+    if let Some(tag) = bypassed_tag(bypassed) {
         title_row = title_row.push(
-            text(tr!(bypassed).to_uppercase())
+            text(tag)
                 .size(TYPE_META)
                 .style(theme::text_meta)
                 .wrapping(Wrapping::None),
@@ -348,13 +360,12 @@ pub fn stage_link_row<'a>(
         Space::new().width(ICON_CELL),
         bypass_button(idx, state.bypassed),
         Space::new().width(SPACE_S),
-        dimmed_if(
-            state.bypassed,
-            state.theme,
+        titled(
             text(label)
                 .style(theme::text_title)
-                .width(Length::Fill)
                 .wrapping(Wrapping::WordOrGlyph),
+            state.bypassed,
+            state.theme,
         ),
         text_button(text(format!("{open_label} \u{203a}")), Some(on_open)),
         header_slot(HeaderSlot::MoveUp, "", idx, state),
@@ -488,6 +499,14 @@ mod tests {
     fn pick_list_in_a_row_is_22_px() {
         // §3: controls in a row are 22 px; iced's default line height is 1.3.
         assert!((2.0f32.mul_add(SPACE_XXS_PICK, TYPE_BODY * 1.3) - 22.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn only_bypassed_stages_get_the_bypassed_tag() {
+        // DS-1 §0: the word after a bypassed title, in capitals like the title.
+        crate::i18n::set_language(crate::i18n::Language::English);
+        assert_eq!(bypassed_tag(true).as_deref(), Some("BYPASSED"));
+        assert_eq!(bypassed_tag(false), None);
     }
 
     #[test]
