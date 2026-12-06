@@ -735,6 +735,39 @@ mod ir_cabinet {
     }
 
     #[test]
+    fn nonfinite_setter_messages_do_not_allocate() {
+        // Covers: the finiteness checks in SetIrGain and SetParameter, run from handle_messages.
+        let max_ir_samples = (SAMPLE_RATE * DEFAULT_MAX_IR_MS) / 1000;
+        let mut cabinet = IrCabinet::new(ConvolverType::Fir, max_ir_samples);
+        cabinet.set_convolver(make_fir_convolver());
+        let (mut engine, handle, _rx) = plugin_engine_with_ir(1.0, cabinet);
+        let mut chain = AmplifierChain::new();
+        chain.add_stage(Box::new(ToneStackStage::new(
+            ToneStackModel::British,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            SAMPLE_RATE as f32,
+        )));
+        handle.set_amp_chain(chain);
+        let (input, mut output) = buffers();
+        engine.process(&input, &mut output).unwrap();
+
+        let violations = check_no_alloc(|| {
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                handle.set_ir_gain(bad);
+                handle.set_parameter(0, "bass", bad);
+                engine.process(&input, &mut output).unwrap();
+            }
+        });
+        assert_eq!(
+            violations, 0,
+            "non-finite setter messages allocated {violations} time(s) on the RT path"
+        );
+    }
+
+    #[test]
     fn clear_convolver_does_not_allocate() {
         // Covers: IrCabinet::clear_convolver (reachable from the RT thread via
         // EngineMessage::ClearIr). Must drop the IR without freeing anything.

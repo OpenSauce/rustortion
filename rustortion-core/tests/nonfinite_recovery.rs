@@ -15,6 +15,7 @@ use rustortion_core::audio::rt_drop::RtDropReceiver;
 use rustortion_core::audio::samplers::Samplers;
 use rustortion_core::ir::cabinet::{ConvolverType, DEFAULT_MAX_IR_MS, IrCabinet};
 use rustortion_core::ir::convolver::Convolver;
+use rustortion_core::preset::stage_config::{StageConfig, StageType};
 
 const SR: usize = 48_000;
 const SR_F32: f32 = 48_000.0;
@@ -262,17 +263,42 @@ fn nan_inside_the_oversampled_chain_neither_panics_nor_silences() {
     }
 }
 
-/// The master-bus guard is the only one behind the pitch shifter and the cab.
-/// A NaN IR gain (`clamp` passes NaN through) makes the cab emit NaN there.
-#[test]
-fn nan_from_the_cab_is_caught_on_the_master_bus() {
+/// Emits `len` samples of `f32::MAX` from its `fire_at`-th sample, once. Finite,
+/// so the post-chain guard lets it through; the cab's tap sum overflows it to inf.
+struct HugeOnce {
+    count: usize,
+    fire_at: usize,
+    len: usize,
+}
+
+impl Stage for HugeOnce {
+    fn process(&mut self, input: f32) -> f32 {
+        let fire = (self.fire_at..self.fire_at + self.len).contains(&self.count);
+        self.count += 1;
+        if fire { f32::MAX } else { input }
+    }
+
+    fn reset(&mut self) {}
+
+    fn set_parameter(&mut self, _: &str, _: f32) -> Result<(), &'static str> {
+        Err("no parameters")
+    }
+
+    fn get_parameter(&self, _: &str) -> Result<f32, &'static str> {
+        Err("no parameters")
+    }
+}
+
+/// Plugin engine with a 64-tap FIR cab (tap sum ~8) and the given chain, warmed up.
+fn cab_engine(chain: AmplifierChain) -> (Engine, EngineHandle, RtDropReceiver, f32) {
     let mut convolver = Convolver::new_fir((SR * DEFAULT_MAX_IR_MS) / 1000);
     let ir: Vec<f32> = (0..64).map(|i| (-(i as f32) / 16.0).exp() * 0.5).collect();
     convolver.set_ir(&ir).unwrap();
     let mut cabinet = IrCabinet::new(ConvolverType::Fir, (SR * DEFAULT_MAX_IR_MS) / 1000);
     cabinet.set_convolver(convolver);
-    let (mut engine, handle, _rx) =
+    let (mut engine, handle, rx) =
         Engine::new_for_plugin(SR, BLOCK, Some(cabinet), 1.0).expect("engine should construct");
+    handle.set_amp_chain(chain);
 
     let mut output = vec![0.0_f32; BLOCK];
     for block in 0..WARMUP_BLOCKS {
@@ -281,22 +307,146 @@ fn nan_from_the_cab_is_caught_on_the_master_bus() {
     let reference = rms(&output);
     assert!(reference > 0.01, "warm-up produced no signal ({reference})");
     assert!(!engine.take_nonfinite_seen());
+    (engine, handle, rx, reference)
+}
 
-    handle.set_ir_gain(f32::NAN);
+/// The master-bus guard is the only one behind the pitch shifter and the cab.
+/// A huge but finite chain output passes the post-chain guard and overflows in the cab.
+#[test]
+fn overflow_in_the_cab_is_caught_on_the_master_bus() {
+    let mut chain = AmplifierChain::new();
+    chain.add_stage(Box::new(HugeOnce {
+        count: 0,
+        fire_at: WARMUP_BLOCKS * BLOCK + 40,
+        len: 4,
+    }));
+    let (mut engine, _handle, _rx, reference) = cab_engine(chain);
+
+    let mut output = vec![0.0_f32; BLOCK];
     engine
         .process(&sine_block(WARMUP_BLOCKS), &mut output)
         .unwrap();
     assert!(
         output.iter().all(|s| s.is_finite()),
-        "a NaN from the cab reached the output"
+        "a non-finite sample from the cab reached the output"
     );
     assert!(
         engine.take_nonfinite_seen(),
-        "the master-bus guard should flag the cab NaN"
+        "the master-bus guard should flag the cab overflow"
     );
 
-    handle.set_ir_gain(1.0);
     let levels = run_blocks(&mut engine, WARMUP_BLOCKS + 1, 4);
-    println!("cab NaN: normal {reference}, levels after the gain is restored {levels:?}");
+    println!("cab overflow: normal {reference}, levels after it {levels:?}");
     assert!(levels.iter().all(|&l| l > 0.1 * reference), "{levels:?}");
+}
+
+/// NaN/±inf IR gain is ignored: the cab keeps its gain, so nothing is flagged
+/// and the output matches an engine that never saw the bad values.
+#[test]
+fn nonfinite_ir_gain_is_ignored() {
+    let (mut engine, handle, _rx, _) = cab_engine(AmplifierChain::new());
+    let (mut control, control_handle, _control_rx, _) = cab_engine(AmplifierChain::new());
+    handle.set_ir_gain(0.5);
+    control_handle.set_ir_gain(0.5);
+
+    for (i, bad) in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY]
+        .into_iter()
+        .enumerate()
+    {
+        handle.set_ir_gain(bad);
+        let first = WARMUP_BLOCKS + 2 * i;
+        let levels = run_blocks(&mut engine, first, 2);
+        let expected = run_blocks(&mut control, first, 2);
+        assert!(
+            !engine.take_nonfinite_seen(),
+            "IR gain {bad} made the engine non-finite"
+        );
+        assert_eq!(levels, expected, "IR gain {bad} changed the output");
+    }
+}
+
+/// A NaN/±inf stage parameter sent through the engine never reaches the audio.
+#[test]
+fn nonfinite_stage_parameter_through_the_engine_is_ignored() {
+    let mut chain = AmplifierChain::new();
+    chain.add_stage(StageConfig::from(StageType::ToneStack).to_runtime(SR_F32));
+    let (mut engine, handle, _rx, reference) = cab_engine(chain);
+
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for name in ["bass", "mid", "treble", "presence"] {
+            handle.set_parameter(0, name, bad);
+        }
+    }
+    let levels = run_blocks(&mut engine, WARMUP_BLOCKS, 4);
+    assert!(
+        !engine.take_nonfinite_seen(),
+        "a non-finite tone stack setting made the engine non-finite"
+    );
+    assert!(levels.iter().all(|&l| l > 0.5 * reference), "{levels:?}");
+}
+
+/// Every parameter of every registered stage ignores NaN/±inf: the value reads
+/// back unchanged and the stage's output stays finite.
+#[test]
+fn every_stage_parameter_ignores_nonfinite_values() {
+    // Names taken from each stage's `set_parameter` match.
+    let params: &[(StageType, &[&str])] = &[
+        (StageType::Preamp, &["gain", "bias"]),
+        (
+            StageType::Compressor,
+            &["threshold", "ratio", "attack", "release", "makeup"],
+        ),
+        (StageType::ToneStack, &["bass", "mid", "treble", "presence"]),
+        (StageType::PowerAmp, &["drive", "sag", "sag_release"]),
+        (StageType::Level, &["gain"]),
+        (
+            StageType::NoiseGate,
+            &["threshold", "ratio", "attack", "hold", "release"],
+        ),
+        (
+            StageType::MultibandSaturator,
+            &[
+                "low_drive",
+                "mid_drive",
+                "high_drive",
+                "low_level",
+                "mid_level",
+                "high_level",
+                "low_freq",
+                "high_freq",
+            ],
+        ),
+        (StageType::Nam, &["input_gain_db", "output_gain_db", "mix"]),
+        (StageType::Delay, &["delay_time", "feedback", "mix"]),
+        (StageType::Reverb, &["room_size", "damping", "mix"]),
+        (StageType::Eq, &["band_0", "band_7", "band_15"]),
+        (StageType::Tremolo, &["rate", "depth", "shape"]),
+    ];
+    assert_eq!(params.len(), StageType::ALL.len(), "a stage is missing");
+
+    for &(kind, names) in params {
+        let mut stage = StageConfig::from(kind).to_runtime(SR_F32);
+        for &name in names {
+            let before = stage
+                .get_parameter(name)
+                .unwrap_or_else(|e| panic!("{kind:?}.{name}: {e}"));
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                assert!(
+                    stage.set_parameter(name, bad).is_err(),
+                    "{kind:?}.{name} accepted {bad}"
+                );
+                let after = stage.get_parameter(name).unwrap();
+                assert!(
+                    after == before,
+                    "{kind:?}.{name} = {bad} changed it from {before} to {after}"
+                );
+            }
+            let mut block = sine_block(0);
+            stage.process_block(&mut block);
+            assert!(
+                block.iter().all(|s| s.is_finite()),
+                "{kind:?} went non-finite after {name} was set non-finite"
+            );
+        }
+    }
 }
