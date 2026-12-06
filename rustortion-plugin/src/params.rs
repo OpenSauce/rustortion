@@ -300,14 +300,17 @@ mod tests {
     }
 
     #[test]
-    fn a_state_saved_before_editor_size_loads_as_none() {
+    fn a_state_without_editor_size_leaves_the_current_size_untouched() {
+        // nice-plug only visits keys present in the state, so an absent key keeps the instance's value.
         let params = RustortionParams::default();
+        *params.editor_size.lock().unwrap() = Some((1200.0, 900.0));
         let old_state: BTreeMap<String, String> = [
-            ("active_tab".to_owned(), r#""Amp""#.to_owned()),
+            ("active_tab".to_owned(), r#""Cabinet""#.to_owned()),
             ("ir_name".to_owned(), "null".to_owned()),
         ]
         .into();
         params.deserialize_fields(&old_state);
-        assert_eq!(*params.editor_size.lock().unwrap(), None);
+        assert_eq!(*params.active_tab.lock().unwrap(), Tab::Cabinet);
+        assert_eq!(*params.editor_size.lock().unwrap(), Some((1200.0, 900.0)));
     }
 }
