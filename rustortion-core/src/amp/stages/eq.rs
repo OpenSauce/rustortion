@@ -3,6 +3,7 @@ use std::f64::consts::PI;
 use serde::{Deserialize, Serialize};
 
 use crate::amp::stages::Stage;
+use crate::amp::stages::common::finite_or;
 
 pub const NUM_BANDS: usize = 16;
 pub const BAND_FREQS: [f64; NUM_BANDS] = [
@@ -152,16 +153,19 @@ pub struct EqStage {
 impl EqStage {
     pub fn new(gains_db: [f32; NUM_BANDS], sample_rate: f32) -> Self {
         let sr = f64::from(sample_rate);
+        let defaults = EqConfig::DEFAULT.gains;
+        let gains_db: [f32; NUM_BANDS] = std::array::from_fn(|i| {
+            finite_or(gains_db[i], defaults[i]).clamp(MIN_GAIN_DB, MAX_GAIN_DB)
+        });
         let mut biquads = std::array::from_fn(|_| Biquad::new());
 
         for (i, biquad) in biquads.iter_mut().enumerate() {
-            let gain = gains_db[i].clamp(MIN_GAIN_DB, MAX_GAIN_DB);
-            biquad.set_peaking_eq(BAND_FREQS[i], f64::from(gain), BANDWIDTH, sr);
+            biquad.set_peaking_eq(BAND_FREQS[i], f64::from(gains_db[i]), BANDWIDTH, sr);
         }
 
         Self {
             biquads,
-            gains_db: gains_db.map(|g| g.clamp(MIN_GAIN_DB, MAX_GAIN_DB)),
+            gains_db,
             sample_rate: sr,
         }
     }
@@ -521,14 +525,17 @@ pub struct EqConfig {
 
 impl Default for EqConfig {
     fn default() -> Self {
-        Self {
-            gains: [0.0; NUM_BANDS],
-            bypassed: false,
-        }
+        Self::DEFAULT
     }
 }
 
 impl EqConfig {
+    /// Also the fallback for non-finite constructor arguments.
+    pub const DEFAULT: Self = Self {
+        gains: [0.0; NUM_BANDS],
+        bypassed: false,
+    };
+
     pub fn to_stage(&self, sample_rate: f32) -> EqStage {
         EqStage::new(self.gains, sample_rate)
     }

@@ -1,5 +1,5 @@
 use crate::amp::stages::Stage;
-use crate::amp::stages::common::{DcBlocker, EnvelopeFollower, calculate_coefficient};
+use crate::amp::stages::common::{DcBlocker, EnvelopeFollower, calculate_coefficient, finite_or};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
@@ -42,11 +42,13 @@ impl PowerAmpStage {
         sag_release_ms: f32,
         sample_rate: f32,
     ) -> Self {
-        let sag_release_ms = sag_release_ms.clamp(SAG_RELEASE_MIN_MS, SAG_RELEASE_MAX_MS);
+        let d = PowerAmpConfig::DEFAULT;
+        let sag_release_ms =
+            finite_or(sag_release_ms, d.sag_release).clamp(SAG_RELEASE_MIN_MS, SAG_RELEASE_MAX_MS);
         Self {
-            drive: drive.clamp(0.0, 1.0),
+            drive: finite_or(drive, d.drive).clamp(0.0, 1.0),
             amp_type,
-            sag: sag.clamp(0.0, 1.0),
+            sag: finite_or(sag, d.sag).clamp(0.0, 1.0),
             sag_release: sag_release_ms,
             sag_envelope: EnvelopeFollower::from_ms(10.0, sag_release_ms, sample_rate),
             dc_blocker: DcBlocker::new(10.0, sample_rate),
@@ -344,17 +346,20 @@ pub struct PowerAmpConfig {
 
 impl Default for PowerAmpConfig {
     fn default() -> Self {
-        Self {
-            drive: 0.5,
-            amp_type: PowerAmpType::ClassAB,
-            sag: 0.3,
-            sag_release: 120.0,
-            bypassed: false,
-        }
+        Self::DEFAULT
     }
 }
 
 impl PowerAmpConfig {
+    /// Also the fallback for non-finite constructor arguments.
+    pub const DEFAULT: Self = Self {
+        drive: 0.5,
+        amp_type: PowerAmpType::ClassAB,
+        sag: 0.3,
+        sag_release: 120.0,
+        bypassed: false,
+    };
+
     pub fn to_stage(&self, sample_rate: f32) -> PowerAmpStage {
         PowerAmpStage::new(
             self.drive,

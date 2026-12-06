@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::amp::stages::Stage;
-use crate::amp::stages::common::calculate_coefficient;
+use crate::amp::stages::common::{calculate_coefficient, finite_or};
 
 const MAX_DELAY_MS: f32 = 2000.0;
 const MAX_FEEDBACK: f32 = 0.95;
@@ -26,9 +26,10 @@ pub struct DelayStage {
 
 impl DelayStage {
     pub fn new(delay_ms: f32, feedback: f32, mix: f32, sample_rate: f32) -> Self {
-        let delay_ms = delay_ms.clamp(0.0, MAX_DELAY_MS);
-        let feedback = feedback.clamp(0.0, MAX_FEEDBACK);
-        let mix = mix.clamp(0.0, 1.0);
+        let d = DelayConfig::DEFAULT;
+        let delay_ms = finite_or(delay_ms, d.delay_ms).clamp(0.0, MAX_DELAY_MS);
+        let feedback = finite_or(feedback, d.feedback).clamp(0.0, MAX_FEEDBACK);
+        let mix = finite_or(mix, d.mix).clamp(0.0, 1.0);
 
         let max_samples = (MAX_DELAY_MS * 0.001 * sample_rate) as usize + 2;
         let delay_samples = delay_ms * 0.001 * sample_rate;
@@ -465,16 +466,19 @@ pub struct DelayConfig {
 
 impl Default for DelayConfig {
     fn default() -> Self {
-        Self {
-            delay_ms: 300.0,
-            feedback: 0.3,
-            mix: 0.5,
-            bypassed: false,
-        }
+        Self::DEFAULT
     }
 }
 
 impl DelayConfig {
+    /// Also the fallback for non-finite constructor arguments.
+    pub const DEFAULT: Self = Self {
+        delay_ms: 300.0,
+        feedback: 0.3,
+        mix: 0.5,
+        bypassed: false,
+    };
+
     pub fn to_stage(&self, sample_rate: f32) -> DelayStage {
         DelayStage::new(self.delay_ms, self.feedback, self.mix, sample_rate)
     }

@@ -3,7 +3,7 @@ use nam_rs::{Model, NamModel};
 use serde::{Deserialize, Serialize};
 
 use crate::amp::stages::Stage;
-use crate::amp::stages::common::db_to_lin;
+use crate::amp::stages::common::{db_to_lin, finite_or};
 use crate::nam::registry;
 
 /// Valid range for the input/output gain knobs, matching the UI and plugin params.
@@ -226,23 +226,31 @@ const fn default_normalize() -> bool {
 
 impl Default for NamConfig {
     fn default() -> Self {
-        Self {
-            model_name: None,
-            input_gain_db: 0.0,
-            output_gain_db: 0.0,
-            mix: 1.0,
-            bypassed: false,
-            normalize: true,
-        }
+        Self::DEFAULT
     }
 }
 
 impl NamConfig {
+    /// Also the fallback for non-finite gains and mix.
+    pub const DEFAULT: Self = Self {
+        model_name: None,
+        input_gain_db: 0.0,
+        output_gain_db: 0.0,
+        mix: 1.0,
+        bypassed: false,
+        normalize: true,
+    };
+
     fn clamped_gains(&self) -> (f32, f32, f32) {
+        let d = Self::DEFAULT;
         (
-            db_to_lin(self.input_gain_db.clamp(GAIN_DB_MIN, GAIN_DB_MAX)),
-            db_to_lin(self.output_gain_db.clamp(GAIN_DB_MIN, GAIN_DB_MAX)),
-            self.mix.clamp(0.0, 1.0),
+            db_to_lin(
+                finite_or(self.input_gain_db, d.input_gain_db).clamp(GAIN_DB_MIN, GAIN_DB_MAX),
+            ),
+            db_to_lin(
+                finite_or(self.output_gain_db, d.output_gain_db).clamp(GAIN_DB_MIN, GAIN_DB_MAX),
+            ),
+            finite_or(self.mix, d.mix).clamp(0.0, 1.0),
         )
     }
 

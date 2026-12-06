@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::amp::stages::Stage;
-use crate::amp::stages::common::{DcBlocker, EnvelopeFollower};
+use crate::amp::stages::common::{DcBlocker, EnvelopeFollower, finite_or};
 use std::f32::consts::PI;
 
 /// Linkwitz-Riley 4th order crossover filter (cascaded 2nd order Butterworth)
@@ -175,6 +175,10 @@ impl MultibandSaturatorStage {
         high_freq: f32,
         sample_rate: f32,
     ) -> Self {
+        let d = MultibandSaturatorConfig::DEFAULT;
+        // Sanitised before the crossovers are built from them.
+        let low_freq = finite_or(low_freq, d.low_freq).clamp(50.0, 500.0);
+        let high_freq = finite_or(high_freq, d.high_freq).clamp(1000.0, 6000.0);
         Self {
             // Low/mid crossover
             low_lp: LR4Filter::new(low_freq, sample_rate, false),
@@ -194,14 +198,14 @@ impl MultibandSaturatorStage {
             mid_dc: DcBlocker::new(15.0, sample_rate),
             high_dc: DcBlocker::new(15.0, sample_rate),
 
-            low_drive: low_drive.clamp(0.0, 1.0),
-            mid_drive: mid_drive.clamp(0.0, 1.0),
-            high_drive: high_drive.clamp(0.0, 1.0),
-            low_level: low_level.clamp(0.0, 2.0),
-            mid_level: mid_level.clamp(0.0, 2.0),
-            high_level: high_level.clamp(0.0, 2.0),
-            low_freq: low_freq.clamp(50.0, 500.0),
-            high_freq: high_freq.clamp(1000.0, 6000.0),
+            low_drive: finite_or(low_drive, d.low_drive).clamp(0.0, 1.0),
+            mid_drive: finite_or(mid_drive, d.mid_drive).clamp(0.0, 1.0),
+            high_drive: finite_or(high_drive, d.high_drive).clamp(0.0, 1.0),
+            low_level: finite_or(low_level, d.low_level).clamp(0.0, 2.0),
+            mid_level: finite_or(mid_level, d.mid_level).clamp(0.0, 2.0),
+            high_level: finite_or(high_level, d.high_level).clamp(0.0, 2.0),
+            low_freq,
+            high_freq,
 
             sample_rate,
         }
@@ -568,21 +572,24 @@ pub struct MultibandSaturatorConfig {
 
 impl Default for MultibandSaturatorConfig {
     fn default() -> Self {
-        Self {
-            low_drive: 0.3,
-            mid_drive: 0.5,
-            high_drive: 0.4,
-            low_level: 1.0,
-            mid_level: 1.0,
-            high_level: 1.0,
-            low_freq: 200.0,
-            high_freq: 2500.0,
-            bypassed: false,
-        }
+        Self::DEFAULT
     }
 }
 
 impl MultibandSaturatorConfig {
+    /// Also the fallback for non-finite constructor arguments.
+    pub const DEFAULT: Self = Self {
+        low_drive: 0.3,
+        mid_drive: 0.5,
+        high_drive: 0.4,
+        low_level: 1.0,
+        mid_level: 1.0,
+        high_level: 1.0,
+        low_freq: 200.0,
+        high_freq: 2500.0,
+        bypassed: false,
+    };
+
     pub fn to_stage(&self, sample_rate: f32) -> MultibandSaturatorStage {
         MultibandSaturatorStage::new(
             self.low_drive,

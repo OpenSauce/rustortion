@@ -3,7 +3,7 @@ use std::f32::consts::TAU;
 use serde::{Deserialize, Serialize};
 
 use crate::amp::stages::Stage;
-use crate::amp::stages::common::calculate_coefficient;
+use crate::amp::stages::common::{calculate_coefficient, finite_or};
 
 const MIN_RATE_HZ: f32 = 0.1;
 const MAX_RATE_HZ: f32 = 20.0;
@@ -54,9 +54,10 @@ pub struct TremoloStage {
 
 impl TremoloStage {
     pub fn new(rate_hz: f32, depth: f32, shape: f32, sample_rate: f32) -> Self {
-        let rate_hz = rate_hz.clamp(MIN_RATE_HZ, MAX_RATE_HZ);
-        let depth = depth.clamp(0.0, 1.0);
-        let shape = shape.clamp(0.0, 1.0);
+        let d = TremoloConfig::DEFAULT;
+        let rate_hz = finite_or(rate_hz, d.rate_hz).clamp(MIN_RATE_HZ, MAX_RATE_HZ);
+        let depth = finite_or(depth, d.depth).clamp(0.0, 1.0);
+        let shape = finite_or(shape, d.shape).clamp(0.0, 1.0);
 
         let mut stage = Self {
             rate_hz,
@@ -403,16 +404,19 @@ pub struct TremoloConfig {
 
 impl Default for TremoloConfig {
     fn default() -> Self {
-        Self {
-            rate_hz: 5.0,
-            depth: 0.5,
-            shape: 0.0,
-            bypassed: false,
-        }
+        Self::DEFAULT
     }
 }
 
 impl TremoloConfig {
+    /// Also the fallback for non-finite constructor arguments.
+    pub const DEFAULT: Self = Self {
+        rate_hz: 5.0,
+        depth: 0.5,
+        shape: 0.0,
+        bypassed: false,
+    };
+
     pub fn to_stage(&self, sample_rate: f32) -> TremoloStage {
         TremoloStage::new(self.rate_hz, self.depth, self.shape, sample_rate)
     }

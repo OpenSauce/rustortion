@@ -6,6 +6,28 @@ pub fn db_to_lin(db: f32) -> f32 {
     10f32.powf(db / 20.0)
 }
 
+/// What a setter returns for NaN/±inf, which `f32::clamp` would let through.
+pub const NON_FINITE: &str = "Value must be finite";
+
+/// `Ok(value)` if finite, else [`NON_FINITE`]; setters bail on the error to keep their previous value.
+#[inline]
+pub const fn finite(value: f32) -> Result<f32, &'static str> {
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(NON_FINITE)
+    }
+}
+
+/// `value` if finite, else `fallback`: constructors have no previous value to keep.
+#[inline]
+pub const fn finite_or(value: f32, fallback: f32) -> f32 {
+    match finite(value) {
+        Ok(v) => v,
+        Err(_) => fallback,
+    }
+}
+
 /// Calculate a one-pole smoothing coefficient from a time constant in milliseconds.
 ///
 /// Returns `exp(-1 / (sample_rate * time_ms * 0.001))`.

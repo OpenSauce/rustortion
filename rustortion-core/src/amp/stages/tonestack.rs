@@ -1,4 +1,5 @@
 use crate::amp::stages::Stage;
+use crate::amp::stages::common::{finite, finite_or};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
@@ -56,12 +57,13 @@ impl ToneStackStage {
         presence: f32,
         sample_rate: f32,
     ) -> Self {
+        let d = ToneStackConfig::DEFAULT;
         Self {
             model,
-            bass: bass.clamp(0.0, 2.0),
-            mid: mid.clamp(0.0, 2.0),
-            treble: treble.clamp(0.0, 2.0),
-            presence: presence.clamp(0.0, 2.0),
+            bass: finite_or(bass, d.bass).clamp(0.0, 2.0),
+            mid: finite_or(mid, d.mid).clamp(0.0, 2.0),
+            treble: finite_or(treble, d.treble).clamp(0.0, 2.0),
+            presence: finite_or(presence, d.presence).clamp(0.0, 2.0),
             sample_rate,
 
             // state
@@ -176,7 +178,7 @@ impl Stage for ToneStackStage {
     // Parameter management
     // -------------------------------------------------------------
     fn set_parameter(&mut self, name: &str, value: f32) -> Result<(), &'static str> {
-        let v = value.clamp(0.0, 2.0);
+        let v = finite(value)?.clamp(0.0, 2.0);
         match name {
             "bass" => self.bass = v,
             "mid" => self.mid = v,
@@ -398,16 +400,21 @@ pub struct ToneStackConfig {
     pub bypassed: bool,
 }
 
+impl ToneStackConfig {
+    /// Also the fallback for non-finite constructor arguments.
+    pub const DEFAULT: Self = Self {
+        model: ToneStackModel::Modern,
+        bass: 0.5,
+        mid: 0.5,
+        treble: 0.5,
+        presence: 0.5,
+        bypassed: false,
+    };
+}
+
 impl Default for ToneStackConfig {
     fn default() -> Self {
-        Self {
-            model: ToneStackModel::Modern,
-            bass: 0.5,
-            mid: 0.5,
-            treble: 0.5,
-            presence: 0.5,
-            bypassed: false,
-        }
+        Self::DEFAULT
     }
 }
 
