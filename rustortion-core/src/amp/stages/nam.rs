@@ -1,5 +1,5 @@
 use log::warn;
-use nam_rs::Model;
+use nam_rs::{Model, NamModel};
 use serde::{Deserialize, Serialize};
 
 use crate::amp::stages::Stage;
@@ -10,6 +10,28 @@ use crate::nam::registry;
 const GAIN_DB_MIN: f32 = -24.0;
 const GAIN_DB_MAX: f32 = 24.0;
 
+/// Normalize target in dBFS RMS, as `targetLoudness` in NeuralAmpModelerPlugin's
+/// `NeuralAmpModeler.cpp` (`_SetOutputGain`).
+pub const NORMALIZE_TARGET_DBFS: f32 = -18.0;
+
+/// Offset in dB that brings a model's metadata `loudness` to [`NORMALIZE_TARGET_DBFS`],
+/// clamped to the knob range so bogus metadata can't blow up the gain.
+#[must_use]
+pub fn normalization_offset_db(loudness_dbfs: Option<f32>) -> Option<f32> {
+    loudness_dbfs
+        .filter(|l| l.is_finite())
+        .map(|l| (NORMALIZE_TARGET_DBFS - l).clamp(GAIN_DB_MIN, GAIN_DB_MAX))
+}
+
+/// Linear normalization gain; unity when disabled or the model records no loudness.
+#[must_use]
+pub fn normalization_gain(normalize: bool, loudness_dbfs: Option<f32>) -> f32 {
+    match normalization_offset_db(loudness_dbfs) {
+        Some(offset) if normalize => db_to_lin(offset),
+        _ => 1.0,
+    }
+}
+
 /// A Neural Amp Modeler stage running a `.nam` model of any supported architecture
 /// (WaveNet or LSTM), via the architecture-agnostic [`nam_rs::Model`].
 ///
@@ -19,6 +41,9 @@ pub struct NamStage {
     model: Option<Model>,
     input_gain: f32,
     output_gain: f32,
+    /// Loudness normalization from model metadata, kept apart from `output_gain` so
+    /// the knob reads back what the user set.
+    normalization_gain: f32,
     mix: f32,
     /// Native sample rate of the loaded model (0.0 if none), for UI display.
     native_sample_rate: f32,
@@ -36,6 +61,7 @@ impl NamStage {
             model: None,
             input_gain,
             output_gain,
+            normalization_gain: 1.0,
             mix,
             native_sample_rate: 0.0,
             sample_rate_mismatch: false,
@@ -55,6 +81,7 @@ impl NamStage {
             model: None,
             input_gain,
             output_gain,
+            normalization_gain: 1.0,
             mix,
             native_sample_rate,
             sample_rate_mismatch: true,
@@ -74,7 +101,8 @@ impl Stage for NamStage {
         let Some(model) = self.model.as_mut() else {
             return input;
         };
-        let wet = model.process_sample(input * self.input_gain) * self.output_gain;
+        let wet = model.process_sample(input * self.input_gain)
+            * (self.output_gain * self.normalization_gain);
         self.mix.mul_add(wet - input, input)
     }
 
@@ -101,8 +129,9 @@ impl Stage for NamStage {
         model.process_buffer(input);
 
         // Apply output gain and blend wet/dry per sample — same formula as `process`.
+        let wet_gain = self.output_gain * self.normalization_gain;
         for (x, &d) in input.iter_mut().zip(self.dry[..].iter()) {
-            let wet = *x * self.output_gain;
+            let wet = *x * wet_gain;
             *x = self.mix.mul_add(wet - d, d);
         }
     }
@@ -176,6 +205,13 @@ pub struct NamConfig {
     pub mix: f32,
     #[serde(default)]
     pub bypassed: bool,
+    /// Level-match the model to [`NORMALIZE_TARGET_DBFS`] using its metadata loudness.
+    #[serde(default = "default_normalize")]
+    pub normalize: bool,
+}
+
+const fn default_normalize() -> bool {
+    true
 }
 
 impl Default for NamConfig {
@@ -186,18 +222,25 @@ impl Default for NamConfig {
             output_gain_db: 0.0,
             mix: 1.0,
             bypassed: false,
+            normalize: true,
         }
     }
 }
 
 impl NamConfig {
+    fn clamped_gains(&self) -> (f32, f32, f32) {
+        (
+            db_to_lin(self.input_gain_db.clamp(GAIN_DB_MIN, GAIN_DB_MAX)),
+            db_to_lin(self.output_gain_db.clamp(GAIN_DB_MIN, GAIN_DB_MAX)),
+            self.mix.clamp(0.0, 1.0),
+        )
+    }
+
     /// Build a runnable stage. Resolves the model from the global registry and
     /// allocates the model here (off the real-time thread). On any failure the
     /// stage falls back to passthrough with a warning.
     pub fn to_stage(&self, sample_rate: f32) -> NamStage {
-        let input_gain = db_to_lin(self.input_gain_db.clamp(GAIN_DB_MIN, GAIN_DB_MAX));
-        let output_gain = db_to_lin(self.output_gain_db.clamp(GAIN_DB_MIN, GAIN_DB_MAX));
-        let mix = self.mix.clamp(0.0, 1.0);
+        let (input_gain, output_gain, mix) = self.clamped_gains();
 
         let Some(name) = self.model_name.as_deref() else {
             return NamStage::passthrough(input_gain, output_gain, mix);
@@ -207,6 +250,12 @@ impl NamConfig {
             warn!("NAM model '{name}' not found in registry; using passthrough");
             return NamStage::passthrough(input_gain, output_gain, mix);
         };
+        self.build(name, &model, sample_rate)
+    }
+
+    /// Build a stage around an already-resolved model.
+    fn build(&self, name: &str, model: &NamModel, sample_rate: f32) -> NamStage {
+        let (input_gain, output_gain, mix) = self.clamped_gains();
 
         let native_sample_rate = model.expected_sample_rate() as f32;
         if (native_sample_rate - sample_rate).abs() > 1.0 {
@@ -224,11 +273,12 @@ impl NamConfig {
             );
         }
 
-        match Model::from_nam(&model) {
+        match Model::from_nam(model) {
             Ok(runtime) => NamStage {
                 model: Some(runtime),
                 input_gain,
                 output_gain,
+                normalization_gain: normalization_gain(self.normalize, model.loudness()),
                 mix,
                 native_sample_rate,
                 // Rates match (mismatch returned early above).
@@ -246,6 +296,7 @@ impl NamConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn passthrough_when_no_model() {
@@ -293,13 +344,141 @@ mod tests {
         assert!(stage.set_parameter("input_gain_db", f32::NAN).is_err());
     }
 
+    #[test]
+    fn normalization_gain_moves_loudness_to_target() {
+        let db = |g: f32| 20.0 * g.log10();
+        assert!((db(normalization_gain(true, Some(-10.0))) - -8.0).abs() < 1e-4);
+        assert!((db(normalization_gain(true, Some(-30.0))) - 12.0).abs() < 1e-4);
+        assert!((normalization_gain(true, Some(NORMALIZE_TARGET_DBFS)) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn normalization_gain_is_unity_when_off_or_without_metadata() {
+        assert!((normalization_gain(false, Some(-30.0)) - 1.0).abs() < f32::EPSILON);
+        assert!((normalization_gain(true, None) - 1.0).abs() < f32::EPSILON);
+        assert!((normalization_gain(true, Some(f32::NAN)) - 1.0).abs() < f32::EPSILON);
+        assert!((normalization_gain(true, Some(f32::INFINITY)) - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn normalization_offset_is_clamped_to_knob_range() {
+        assert_eq!(normalization_offset_db(Some(-80.0)), Some(GAIN_DB_MAX));
+        assert_eq!(normalization_offset_db(Some(-1000.0)), Some(GAIN_DB_MAX));
+        assert_eq!(normalization_offset_db(Some(30.0)), Some(GAIN_DB_MIN));
+        assert!(normalization_gain(true, Some(-1000.0)).is_finite());
+    }
+
+    #[test]
+    fn presets_without_normalize_field_load_with_it_on() {
+        let json = r#"{"model_name":"amp","input_gain_db":0.0,"output_gain_db":0.0,"mix":1.0}"#;
+        let cfg: NamConfig = serde_json::from_str(json).expect("old preset parses");
+        assert!(cfg.normalize);
+    }
+
+    /// The vendored fixture, with `metadata` replaced so the test controls `loudness`.
+    fn fixture_with_metadata(metadata: &serde_json::Value) -> NamModel {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reference_standard.nam");
+        let mut json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).expect("fixture readable"))
+                .expect("fixture is JSON");
+        json["metadata"] = metadata.clone();
+        NamModel::from_json_str(&json.to_string()).expect("fixture parses")
+    }
+
+    /// Normalization scales the wet signal only, identically in `process` and `process_block`.
+    #[test]
+    fn normalize_scales_wet_only_in_both_paths() {
+        let model = fixture_with_metadata(&serde_json::json!({ "loudness": -26.0 }));
+        let blended = NamConfig {
+            output_gain_db: -3.0,
+            mix: 0.5,
+            ..NamConfig::default()
+        };
+        let wet_only = NamConfig {
+            mix: 1.0,
+            normalize: false,
+            ..blended.clone()
+        };
+        let gain = db_to_lin(NORMALIZE_TARGET_DBFS - -26.0);
+
+        let input: Vec<f32> = (0..256).map(|i| 0.3 * (i as f32 * 0.05).sin()).collect();
+        let mut wet = input.clone();
+        wet_only
+            .build("fixture", &model, 48_000.0)
+            .process_block(&mut wet);
+        let mut block = input.clone();
+        blended
+            .build("fixture", &model, 48_000.0)
+            .process_block(&mut block);
+        let mut per_sample = blended.build("fixture", &model, 48_000.0);
+
+        for ((&x, &w), &b) in input.iter().zip(&wet).zip(&block) {
+            let expected = blended.mix.mul_add(gain.mul_add(w, -x), x);
+            let got = per_sample.process(x);
+            assert!((got - expected).abs() < 1e-4, "process {got} != {expected}");
+            assert!(
+                (b - expected).abs() < 1e-4,
+                "process_block {b} != {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalized_output_scales_by_metadata_gain() {
+        let loudness = -26.0;
+        let model = fixture_with_metadata(&serde_json::json!({ "loudness": loudness }));
+        let on = NamConfig {
+            output_gain_db: -3.0,
+            ..NamConfig::default()
+        };
+        let off = NamConfig {
+            normalize: false,
+            ..on.clone()
+        };
+        let mut normalized = on.build("fixture", &model, 48_000.0);
+        let mut raw = off.build("fixture", &model, 48_000.0);
+        assert!(normalized.is_active() && raw.is_active());
+        // The knob still reads back the user's setting, not the folded-in total.
+        assert!((normalized.get_parameter("output_gain_db").unwrap() - -3.0).abs() < 1e-4);
+
+        let input: Vec<f32> = (0..256).map(|i| 0.3 * (i as f32 * 0.05).sin()).collect();
+        let mut block_norm = input.clone();
+        let mut block_raw = input.clone();
+        normalized.process_block(&mut block_norm);
+        raw.process_block(&mut block_raw);
+
+        let expected = db_to_lin(NORMALIZE_TARGET_DBFS - loudness);
+        let mut checked = 0;
+        for (&n, &r) in block_norm.iter().zip(&block_raw) {
+            if r.abs() > 1e-4 {
+                assert!(
+                    (n / r - expected).abs() < 1e-3,
+                    "ratio {} != {expected}",
+                    n / r
+                );
+                checked += 1;
+            }
+        }
+        assert!(
+            checked > 100,
+            "fixture produced too little output to compare"
+        );
+
+        // Without metadata, normalize has nothing to act on.
+        let bare = fixture_with_metadata(&serde_json::Value::Null);
+        let mut unmeta = on.build("fixture", &bare, 48_000.0);
+        let mut block_bare = input;
+        unmeta.process_block(&mut block_bare);
+        assert_eq!(block_bare, block_raw);
+    }
+
     /// `process_block` (batched `process_buffer` + gain/mix wrapper) must match the
     /// per-sample `process` path bit-for-bit (within float tolerance). Uses the vendored
     /// MIT reference model in `tests/fixtures/`, so this runs in CI.
     #[test]
     fn block_matches_per_sample_with_real_model() {
         use crate::nam::{NamLoader, registry};
-        use std::path::Path;
 
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
         let Ok(loader) = NamLoader::new(&dir) else {
@@ -317,6 +496,7 @@ mod tests {
             output_gain_db: -3.0,
             mix: 0.5,
             bypassed: false,
+            normalize: true,
         };
 
         // Two stages from the same config evolve identical internal state given the
