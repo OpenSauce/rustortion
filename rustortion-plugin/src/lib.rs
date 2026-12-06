@@ -4,8 +4,9 @@ use nice_plug_iced::{IcedEditor, IcedEditorState};
 use rustortion_core::audio::engine::{Engine, EngineHandle};
 use rustortion_core::ir::cabinet::{DEFAULT_IR_GAIN, DEFAULT_MAX_IR_MS};
 use rustortion_core::ir::loader::IrLoader;
+use rustortion_core::preset::InputFilterConfig;
 use rustortion_core::preset::stage_config::StageConfig;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 mod backend;
@@ -44,6 +45,10 @@ enum PluginTask {
         factor: u32,
         preset_idx: Option<usize>,
     },
+    /// Install a pitch shifter for a host change of `pitch_shift` (built off the audio thread).
+    ApplyPitch(i32),
+    /// Rebuild the input filters for a host change of the HP/LP params.
+    ApplyInputFilters(InputFilterConfig),
     /// Report a problem detected on the audio thread. The audio thread only
     /// hands over a `&'static str` (no formatting, no allocation); the logging
     /// itself happens here, off the RT path, and each condition is reported at
@@ -86,6 +91,11 @@ pub(crate) struct SharedState {
     gui_stages: Mutex<Option<Vec<StageConfig>>>,
     /// `chain_state` generation last applied to an engine, written by [`restore_state`].
     applied_generation: AtomicU64,
+    /// Set by `process()` when it queues `ApplyPitch`, cleared once the task has run,
+    /// so an automation ramp keeps at most one in flight.
+    pitch_task_pending: AtomicBool,
+    /// The same latch for `ApplyInputFilters`.
+    filter_task_pending: AtomicBool,
 }
 
 impl Default for SharedState {
@@ -100,6 +110,8 @@ impl Default for SharedState {
             active_oversampling: AtomicU32::new(1),
             gui_stages: Mutex::new(None),
             applied_generation: AtomicU64::new(0),
+            pitch_task_pending: AtomicBool::new(false),
+            filter_task_pending: AtomicBool::new(false),
         }
     }
 }
@@ -120,6 +132,11 @@ impl SharedState {
 
     pub(crate) fn take_gui_stages(&self) -> Option<Vec<StageConfig>> {
         self.gui_stages.lock().ok()?.clone()
+    }
+
+    /// The running engine's handle, or `None` while deactivated.
+    fn engine_handle(&self) -> Option<EngineHandle> {
+        self.engine_handle.lock().ok()?.clone()
     }
 }
 
@@ -142,6 +159,10 @@ struct RustortionPlugin {
     /// activation" for "already applied to this engine" — the same hazard
     /// `last_ir_gain`'s `NEG_INFINITY` sentinel guards against.
     last_ir_bypass: Option<bool>,
+    /// Host `pitch_shift` last handed to the engine (or found at activation).
+    last_pitch: i32,
+    /// Host HP/LP params last handed to the engine (or found at activation).
+    last_input_filters: InputFilterConfig,
     active_oversampling: u32,
     input_buf: Vec<f32>,
     output_buf: Vec<f32>,
@@ -221,6 +242,8 @@ impl Default for RustortionPlugin {
             last_seen_generation: 0,
             last_ir_gain: DEFAULT_IR_GAIN,
             last_ir_bypass: None,
+            last_pitch: 0,
+            last_input_filters: InputFilterConfig::default(),
             active_oversampling: 1, // 1x (no oversampling)
             input_buf: Vec::new(),
             output_buf: Vec::new(),
@@ -329,36 +352,36 @@ fn load_ir_by_name(handle: &EngineHandle, loader: &IrLoader, ir_name: &str) {
     }
 }
 
-/// Push the host's input-filter parameters into a freshly built engine.
-///
-/// Only correct when restoring: on a fresh insert the params still hold their
-/// defaults while the preset's own filters have already been applied, so calling
-/// this unconditionally would overwrite them.
-fn apply_input_filters_from_params(
-    handle: &EngineHandle,
-    params: &RustortionParams,
-    sample_rate: f32,
-) {
+/// Build `config`'s input filters and send them to the engine. Allocates: never on the audio thread.
+fn apply_input_filters(handle: &EngineHandle, config: &InputFilterConfig, sample_rate: f32) {
     use rustortion_core::amp::stages::Stage;
     use rustortion_core::amp::stages::filter::{FilterStage, FilterType};
 
     // Input filters sit ahead of the upsampler, so they are built at the host
     // rate — not the oversampled rate the amp chain runs at.
-    let hp: Option<Box<dyn Stage>> = params.hp_enabled.value().then(|| {
+    let hp: Option<Box<dyn Stage>> = config.hp_enabled.then(|| {
         Box::new(FilterStage::new(
             FilterType::Highpass,
-            params.hp_cutoff.value(),
+            config.hp_cutoff,
             sample_rate,
         )) as Box<dyn Stage>
     });
-    let lp: Option<Box<dyn Stage>> = params.lp_enabled.value().then(|| {
+    let lp: Option<Box<dyn Stage>> = config.lp_enabled.then(|| {
         Box::new(FilterStage::new(
             FilterType::Lowpass,
-            params.lp_cutoff.value(),
+            config.lp_cutoff,
             sample_rate,
         )) as Box<dyn Stage>
     });
     handle.set_input_filters(hp, lp);
+}
+
+/// Exact equality, so any host move of an HP/LP param counts as a change.
+const fn same_filters(a: &InputFilterConfig, b: &InputFilterConfig) -> bool {
+    a.hp_enabled == b.hp_enabled
+        && a.lp_enabled == b.lp_enabled
+        && a.hp_cutoff.to_bits() == b.hp_cutoff.to_bits()
+        && a.lp_cutoff.to_bits() == b.lp_cutoff.to_bits()
 }
 
 fn do_load_preset(
@@ -418,31 +441,7 @@ fn do_load_preset(
     // Set IR gain
     handle.set_ir_gain(preset.ir_gain);
 
-    // Set input filters
-    let filters = &preset.input_filters;
-    let hp: Option<Box<dyn rustortion_core::amp::stages::Stage>> = if filters.hp_enabled {
-        Some(Box::new(
-            rustortion_core::amp::stages::filter::FilterStage::new(
-                rustortion_core::amp::stages::filter::FilterType::Highpass,
-                filters.hp_cutoff,
-                sample_rate,
-            ),
-        ))
-    } else {
-        None
-    };
-    let lp: Option<Box<dyn rustortion_core::amp::stages::Stage>> = if filters.lp_enabled {
-        Some(Box::new(
-            rustortion_core::amp::stages::filter::FilterStage::new(
-                rustortion_core::amp::stages::filter::FilterType::Lowpass,
-                filters.lp_cutoff,
-                sample_rate,
-            ),
-        ))
-    } else {
-        None
-    };
-    handle.set_input_filters(hp, lp);
+    apply_input_filters(handle, &preset.input_filters, sample_rate);
 }
 
 /// A persisted oversampling factor as a supported power of two in {1, 2, 4, 8, 16}.
@@ -510,7 +509,7 @@ fn restore_state(
         // A restored chain means the host params describe the saved sound. On a fresh
         // insert they hold defaults, and the preset's own pitch and filters apply.
         handle.set_pitch_shift(params.pitch_shift.value());
-        apply_input_filters_from_params(handle, params, sample_rate);
+        apply_input_filters(handle, &params.input_filters(), sample_rate);
         shared.store_gui_stages(stages);
     } else {
         if let Some(preset) = preset {
@@ -598,15 +597,17 @@ impl RustortionPlugin {
     ///
     /// The load costs one atomic load and a compare per block. Its own `preset_idx`
     /// must not also queue `LoadPreset`, which would reload the preset over it.
-    fn queue_state_tasks(&mut self, context: &impl ProcessContext<Self>) {
+    /// True when a host load was queued.
+    fn queue_state_tasks(&mut self, context: &impl ProcessContext<Self>) -> bool {
         let generation = self.params.chain_state.generation();
         let idx = self.params.preset_idx.value();
-        match block_action(
+        let action = block_action(
             generation,
             self.last_seen_generation,
             idx,
             self.last_preset_idx,
-        ) {
+        );
+        match action {
             BlockAction::RestoreHostState => {
                 context.execute_background(PluginTask::RestoreHostState);
             }
@@ -621,6 +622,36 @@ impl RustortionPlugin {
         }
         self.last_seen_generation = generation;
         self.last_preset_idx = idx;
+        matches!(action, BlockAction::RestoreHostState)
+    }
+
+    /// Queue host changes to pitch and the input filters, whose stages are built off the
+    /// audio thread. One task per kind in flight: a change meanwhile waits for a later block.
+    ///
+    /// A host load's restore applies these params (or, with no chain, the preset's), so
+    /// that block only records them.
+    fn queue_stage_param_tasks(&mut self, context: &impl ProcessContext<Self>, host_load: bool) {
+        if self.engine_handle.is_none() {
+            return;
+        }
+        let pitch = self.params.pitch_shift.value();
+        let filters = self.params.input_filters();
+        if host_load {
+            self.last_pitch = pitch;
+            self.last_input_filters = filters;
+            return;
+        }
+        if pitch != self.last_pitch && !self.shared.pitch_task_pending.swap(true, Ordering::AcqRel)
+        {
+            context.execute_background(PluginTask::ApplyPitch(pitch));
+            self.last_pitch = pitch;
+        }
+        if !same_filters(&filters, &self.last_input_filters)
+            && !self.shared.filter_task_pending.swap(true, Ordering::AcqRel)
+        {
+            context.execute_background(PluginTask::ApplyInputFilters(filters));
+            self.last_input_filters = filters;
+        }
     }
 
     /// Push changed host parameters into the engine, once per block.
@@ -632,8 +663,8 @@ impl RustortionPlugin {
     /// engine's own default after a disable/re-enable cycle.
     ///
     /// Only parameters whose engine message is allocation-free belong here.
-    /// Pitch shift and the input filters have to build stages, so they are
-    /// applied on the main thread in [`Plugin::activate`] instead.
+    /// Pitch shift and the input filters have to build stages, so
+    /// [`Self::queue_stage_param_tasks`] hands them to the background thread.
     ///
     /// "Allocation-free" covers the success path. `EngineHandle::send` formats a
     /// log line if the bounded channel is full, which would allocate here — the
@@ -752,6 +783,13 @@ impl RustortionPlugin {
         // engine below starts unbypassed regardless of what the host has
         // persisted, so the delta check must fire on the first block.
         self.last_ir_bypass = None;
+        // A task dropped by a full host queue must not block automation for good.
+        self.shared
+            .pitch_task_pending
+            .store(false, Ordering::Release);
+        self.shared
+            .filter_task_pending
+            .store(false, Ordering::Release);
         self.sample_rate = buffer_config.sample_rate;
         self.shared
             .sample_rate
@@ -866,6 +904,10 @@ impl RustortionPlugin {
         self.last_preset_idx = self.params.preset_idx.value();
         // Read before the restore, so a load landing during it is still queued.
         self.last_seen_generation = self.params.chain_state.generation();
+        // The restore owns pitch and filters: host values with a chain, the preset's on a
+        // fresh insert. Only a later host change may override them.
+        self.last_pitch = self.params.pitch_shift.value();
+        self.last_input_filters = self.params.input_filters();
         restore_state(
             self.engine_handle.as_ref(),
             &self.shared,
@@ -999,14 +1041,36 @@ impl Plugin for RustortionPlugin {
                     );
                     return;
                 }
+                // These clear their latch whether or not an engine is attached.
+                PluginTask::ApplyPitch(semitones) => {
+                    if let Some(handle) = shared.engine_handle() {
+                        handle.set_pitch_shift(semitones);
+                    }
+                    shared.pitch_task_pending.store(false, Ordering::Release);
+                    return;
+                }
+                PluginTask::ApplyInputFilters(config) => {
+                    let sample_rate = f32::from_bits(shared.sample_rate.load(Ordering::Relaxed));
+                    if let Some(handle) = shared.engine_handle()
+                        && sample_rate > 0.0
+                    {
+                        apply_input_filters(&handle, &config, sample_rate);
+                    }
+                    shared.filter_task_pending.store(false, Ordering::Release);
+                    return;
+                }
                 _ => {}
             }
 
-            let handle = shared.engine_handle.lock().ok().and_then(|g| g.clone());
-            let Some(handle) = handle else { return };
+            let Some(handle) = shared.engine_handle() else {
+                return;
+            };
 
             match task {
-                PluginTask::LogRuntimeIssue(_) | PluginTask::LogOversamplingMode { .. } => {
+                PluginTask::LogRuntimeIssue(_)
+                | PluginTask::LogOversamplingMode { .. }
+                | PluginTask::ApplyPitch(_)
+                | PluginTask::ApplyInputFilters(_) => {
                     unreachable!("handled above")
                 }
                 PluginTask::LoadPreset(idx) => load_preset_task(&handle, &shared, &params, idx),
@@ -1091,7 +1155,8 @@ impl Plugin for RustortionPlugin {
         _aux: &mut AuxiliaryBuffers,
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
-        self.queue_state_tasks(context);
+        let host_load = self.queue_state_tasks(context);
+        self.queue_stage_param_tasks(context, host_load);
 
         // Check for oversampling change (read from SharedState, written by GUI)
         let requested_os = self
@@ -1273,6 +1338,7 @@ mod tests {
     use nice_plug::prelude::{ParamPtr, PluginState};
     use nice_plug_iced::iced::Task;
     use rustortion_core::amp::stages::level::LevelConfig;
+    use rustortion_core::preset::InputFilterConfig;
     use rustortion_ui::app::{SharedApp, UpdateResult};
     use rustortion_ui::messages::Message;
     use std::alloc::{GlobalAlloc, Layout, System};
@@ -1823,6 +1889,161 @@ mod tests {
         assert_eq!(activate_at(&mut plugin, 512), engaged);
         assert!(engine_fifo_engaged(&plugin));
         assert_eq!(process_blocks(&mut plugin, 100, 2), Vec::<u32>::new());
+        plugin.deactivate();
+    }
+
+    // --- QF-3 item 3: host automation of pitch and the input filters ---
+
+    /// A fresh instance on preset 0 at 1x, activated and one block in.
+    fn running_plugin() -> (RustortionPlugin, Host) {
+        let mut plugin = plugin_with_params(0, 0);
+        activate_at(&mut plugin, 512);
+        let mut host = Host::new(512);
+        host.block(&mut plugin);
+        (plugin, host)
+    }
+
+    fn pitch_tasks(tasks: &[PluginTask]) -> Vec<i32> {
+        tasks
+            .iter()
+            .filter_map(|t| match t {
+                PluginTask::ApplyPitch(semitones) => Some(*semitones),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn filter_tasks(tasks: &[PluginTask]) -> Vec<InputFilterConfig> {
+        tasks
+            .iter()
+            .filter_map(|t| match t {
+                PluginTask::ApplyInputFilters(config) => Some(*config),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn activation_leaves_a_fresh_inserts_preset_pitch_and_filters_alone() {
+        // The host params hold defaults here; re-asserting them would undo the preset's pitch.
+        let idx = factory::load_factory_presets()
+            .iter()
+            .position(|p| p.pitch_shift_semitones != 0)
+            .expect("a factory preset with a pitch shift");
+        let mut plugin = plugin_with_params(0, i32::try_from(idx).unwrap());
+        activate_at(&mut plugin, 512);
+        let mut host = Host::new(512);
+        for _ in 0..3 {
+            host.block(&mut plugin);
+        }
+        let tasks = host.take_tasks();
+        assert!(pitch_tasks(&tasks).is_empty(), "{tasks:?}");
+        assert!(filter_tasks(&tasks).is_empty(), "{tasks:?}");
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn host_pitch_change_queues_one_task_with_the_new_value() {
+        let (mut plugin, mut host) = running_plugin();
+        assert!(pitch_tasks(&host.take_tasks()).is_empty());
+
+        host_sets(&plugin.params.pitch_shift, 5);
+        assert_eq!(host.block(&mut plugin), 0, "queueing allocated");
+        assert_eq!(pitch_tasks(&host.take_tasks()), [5]);
+
+        host.block(&mut plugin);
+        assert_eq!(pitch_tasks(&host.take_tasks()), Vec::<i32>::new());
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn pitch_ramp_while_a_task_is_pending_queues_only_the_latest_value() {
+        let (mut plugin, mut host) = running_plugin();
+        host_sets(&plugin.params.pitch_shift, 1);
+        host.block(&mut plugin);
+        assert_eq!(pitch_tasks(&host.take_tasks()), [1]);
+
+        for semitones in 2..=7 {
+            host_sets(&plugin.params.pitch_shift, semitones);
+            assert_eq!(host.block(&mut plugin), 0, "queueing allocated");
+        }
+        assert_eq!(pitch_tasks(&host.take_tasks()), Vec::<i32>::new());
+
+        plugin.task_executor()(PluginTask::ApplyPitch(1));
+        host.block(&mut plugin);
+        assert_eq!(pitch_tasks(&host.take_tasks()), [7]);
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn executed_pitch_task_reaches_the_engine_and_its_latency() {
+        let (mut plugin, mut host) = running_plugin();
+        assert_eq!(*host.probe.latencies.borrow(), Vec::<u32>::new());
+
+        host_sets(&plugin.params.pitch_shift, -3);
+        host.block(&mut plugin);
+        let executor = plugin.task_executor();
+        for task in host.take_tasks() {
+            executor(task);
+        }
+        assert!(!plugin.shared.pitch_task_pending.load(Ordering::Acquire));
+
+        host.block(&mut plugin);
+        assert_eq!(*host.probe.latencies.borrow(), [PITCH_LATENCY]);
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn host_filter_changes_queue_one_task_and_coalesce() {
+        let (mut plugin, mut host) = running_plugin();
+        host_sets(&plugin.params.lp_cutoff, 5000.0);
+        assert_eq!(host.block(&mut plugin), 0, "queueing allocated");
+        let queued = filter_tasks(&host.take_tasks());
+        assert_eq!(queued.len(), 1, "{queued:?}");
+        assert!((queued[0].lp_cutoff - 5000.0).abs() < 1e-3);
+        assert_eq!(queued[0].hp_enabled, plugin.params.hp_enabled.value());
+
+        for cutoff in [6000.0, 7000.0, 8000.0] {
+            host_sets(&plugin.params.lp_cutoff, cutoff);
+            host.block(&mut plugin);
+        }
+        host_sets(&plugin.params.hp_enabled, false);
+        host.block(&mut plugin);
+        assert!(filter_tasks(&host.take_tasks()).is_empty());
+
+        plugin.task_executor()(PluginTask::ApplyInputFilters(queued[0]));
+        assert!(!plugin.shared.filter_task_pending.load(Ordering::Acquire));
+        host.block(&mut plugin);
+        let queued = filter_tasks(&host.take_tasks());
+        assert_eq!(queued.len(), 1, "{queued:?}");
+        assert!((queued[0].lp_cutoff - 8000.0).abs() < 1e-3);
+        assert!(!queued[0].hp_enabled);
+
+        host.block(&mut plugin);
+        assert!(filter_tasks(&host.take_tasks()).is_empty());
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn a_host_load_leaves_pitch_and_filters_to_its_restore() {
+        let (mut plugin, mut host) = running_plugin();
+        host_load(&plugin.params, r#"[{"Level":{"gain":0.7}}]"#);
+        host_sets(&plugin.params.pitch_shift, 4);
+        host_sets(&plugin.params.lp_cutoff, 3000.0);
+
+        host.block(&mut plugin);
+        let tasks = host.take_tasks();
+        assert!(
+            tasks
+                .iter()
+                .any(|t| matches!(t, PluginTask::RestoreHostState)),
+            "{tasks:?}"
+        );
+        assert!(pitch_tasks(&tasks).is_empty(), "{tasks:?}");
+        assert!(filter_tasks(&tasks).is_empty(), "{tasks:?}");
+
+        host.block(&mut plugin);
+        assert!(host.take_tasks().is_empty());
         plugin.deactivate();
     }
 
