@@ -1,7 +1,7 @@
 #![allow(clippy::missing_errors_doc)]
 
 use anyhow::Result;
-use log::{info, warn};
+use log::{error, info};
 use rustortion::gui::start;
 use rustortion::settings::Settings;
 
@@ -19,7 +19,8 @@ pub fn main() -> Result<()> {
     env_logger::init();
 
     if let Some(e) = load_error {
-        warn!("Could not load settings, using defaults: {e:#}");
+        // error!, not warn!: env_logger shows only errors when RUST_LOG is unset.
+        error!("Could not load settings, using defaults: {e:#}");
     }
 
     info!(
