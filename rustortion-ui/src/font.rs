@@ -11,6 +11,13 @@ pub const EMBEDDED_FONT_BYTES: &[u8] = include_bytes!("../assets/Inter-Regular.t
 /// The [`iced::Font`] that references the embedded font by name.
 pub const EMBEDDED_FONT: iced::Font = iced::Font::with_name("Inter");
 
+/// Inter SemiBold for heads (stage titles, tabs, dialog titles): the embedded file is the
+/// variable font, and cosmic-text sets its `wght` axis from the requested weight.
+pub const HEAD_FONT: iced::Font = iced::Font {
+    weight: iced::font::Weight::Semibold,
+    ..EMBEDDED_FONT
+};
+
 /// Icon font bytes: the four glyphs Inter lacks, from Adwaita Mono Regular (SIL OFL 1.1).
 pub const ICON_FONT_BYTES: &[u8] = include_bytes!("../assets/RustortionIcons.ttf");
 

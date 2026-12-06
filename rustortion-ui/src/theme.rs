@@ -16,6 +16,9 @@ use iced::{Background, Border, Color, Theme, theme};
 pub const TYPE_META: f32 = 11.0;
 pub const TYPE_TITLE: f32 = 12.0;
 pub const TYPE_BODY: f32 = 13.0;
+/// Stage titles and section heads (SemiBold, natural case), and dialog titles.
+pub const TYPE_HEAD: f32 = 14.0;
+pub const TYPE_DIALOG_TITLE: f32 = 16.0;
 
 pub const SPACE_XXS: f32 = 2.0;
 pub const SPACE_XS: f32 = 4.0;
