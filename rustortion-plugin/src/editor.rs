@@ -38,9 +38,18 @@ pub fn editor_state() -> Arc<IcedEditorState> {
     IcedEditorState::from_size(EDITOR_SIZE, 1.0)
 }
 
-/// `size` raised to at least `EDITOR_SIZE`; a non-finite side falls back to the minimum.
+/// Largest logical side we restore to, so a stale or hand-edited state can't request a huge window.
+const MAX_EDITOR_SIDE: f32 = 8192.0;
+
+/// `size` held within `EDITOR_SIZE..=MAX_EDITOR_SIDE`; a non-finite side falls back to the minimum.
 fn clamp_editor_size((width, height): (f32, f32)) -> (f32, f32) {
-    let side = |v: f32, min: f32| if v.is_finite() { v.max(min) } else { min };
+    let side = |v: f32, min: f32| {
+        if v.is_finite() {
+            v.clamp(min, MAX_EDITOR_SIDE)
+        } else {
+            min
+        }
+    };
     (
         side(width, EDITOR_SIZE.width),
         side(height, EDITOR_SIZE.height),
@@ -62,6 +71,41 @@ fn size_to_store(current: (f32, f32), stored: Option<(f32, f32)>) -> Option<(f32
 fn resize_request(saved: Option<(f32, f32)>, current: (f32, f32)) -> Option<(f32, f32)> {
     let saved = clamp_editor_size(saved?);
     sizes_differ(saved, current).then_some(saved)
+}
+
+/// Sizes the open handshake can produce: the window's size at boot and the size boot requested.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RestorePhase {
+    boot: (f32, f32),
+    requested: Option<(f32, f32)>,
+}
+
+impl RestorePhase {
+    fn new(boot: (f32, f32), requested: Option<(f32, f32)>) -> Self {
+        Self {
+            boot: clamp_editor_size(boot),
+            requested: requested.map(clamp_editor_size),
+        }
+    }
+}
+
+/// Like `size_to_store`, but ignores handshake sizes until the first other size (a user drag) ends `phase`.
+/// A host refusal reverts to the boot size, so reaching the requested size must not end it.
+fn store_after_resize(
+    current: (f32, f32),
+    stored: Option<(f32, f32)>,
+    phase: &mut Option<RestorePhase>,
+) -> Option<(f32, f32)> {
+    if let Some(p) = *phase {
+        let clamped = clamp_editor_size(current);
+        let from_handshake = !sizes_differ(clamped, p.boot)
+            || p.requested.is_some_and(|r| !sizes_differ(clamped, r));
+        if from_handshake {
+            return None;
+        }
+        *phase = None;
+    }
+    size_to_store(current, stored)
 }
 
 /// What the editor needs from the plugin, handed to every window it opens.
@@ -109,6 +153,7 @@ struct PluginApp {
     shared: SharedApp<PluginBackend>,
     params: Arc<RustortionParams>,
     ctx: IcedNiceContext,
+    restore: Option<RestorePhase>,
 }
 
 fn boot(
@@ -125,9 +170,12 @@ fn boot(
 
     // First open after a project load: the shared state still holds the default size.
     let saved_size = params.editor_size.lock().ok().and_then(|s| *s);
-    if let Some((width, height)) = resize_request(saved_size, logical_window_size(&ctx)) {
+    let boot_size = logical_window_size(&ctx);
+    let requested = resize_request(saved_size, boot_size);
+    if let Some((width, height)) = requested {
         ctx.request_window_resize(LogicalSize::new(width, height));
     }
+    let restore = Some(RestorePhase::new(boot_size, requested));
 
     // NOTE: no engine state is captured here — not the engine handle, not
     // the IR loader, not the sample rate. All three are owned by the engine,
@@ -238,6 +286,7 @@ fn boot(
             shared,
             params,
             ctx,
+            restore,
         },
         init_task.map(EditorMessage::Ui),
     )
@@ -249,7 +298,8 @@ fn update(app: &mut PluginApp, message: EditorMessage) -> Task<EditorMessage> {
         EditorMessage::WindowResized => {
             app.ctx.sync_window_size();
             if let Ok(mut stored) = app.params.editor_size.lock()
-                && let Some(size) = size_to_store(logical_window_size(&app.ctx), *stored)
+                && let Some(size) =
+                    store_after_resize(logical_window_size(&app.ctx), *stored, &mut app.restore)
             {
                 *stored = Some(size);
             }
@@ -357,5 +407,76 @@ mod tests {
             Some(MIN)
         );
         assert_eq!(resize_request(Some((600.0, 400.0)), MIN), None);
+    }
+
+    #[test]
+    fn restored_size_is_capped_at_8192_per_side() {
+        assert_eq!(clamp_editor_size((10_000.0, 9_000.0)), (8192.0, 8192.0));
+        assert_eq!(
+            resize_request(Some((20_000.0, 900.0)), MIN),
+            Some((8192.0, 900.0))
+        );
+        assert_eq!(
+            resize_request(Some((1200.0, 1e9)), MIN),
+            Some((1200.0, 8192.0))
+        );
+    }
+
+    #[test]
+    fn no_saved_size_then_user_drag_stores_it() {
+        let mut phase = Some(RestorePhase::new(MIN, None));
+        assert_eq!(store_after_resize(MIN, None, &mut phase), None);
+        assert!(phase.is_some());
+        assert_eq!(
+            store_after_resize((1200.0, 900.0), None, &mut phase),
+            Some((1200.0, 900.0))
+        );
+        assert_eq!(phase, None);
+        // Phase over: dragging back to the minimum is a real change and is stored.
+        assert_eq!(
+            store_after_resize(MIN, Some((1200.0, 900.0)), &mut phase),
+            Some(MIN)
+        );
+    }
+
+    #[test]
+    fn host_applying_the_saved_size_stores_nothing_until_a_user_drag() {
+        let saved = Some((1200.0, 900.0));
+        let mut phase = Some(RestorePhase::new(MIN, saved));
+        assert_eq!(store_after_resize((1200.0, 900.0), saved, &mut phase), None);
+        assert!(
+            phase.is_some(),
+            "reaching the requested size must not end the phase"
+        );
+        assert_eq!(
+            store_after_resize((1300.0, 1000.0), saved, &mut phase),
+            Some((1300.0, 1000.0))
+        );
+        assert_eq!(phase, None);
+    }
+
+    #[test]
+    fn host_refusal_reverting_to_the_boot_size_keeps_the_saved_size() {
+        let saved = Some((1200.0, 900.0));
+        let mut phase = Some(RestorePhase::new(MIN, saved));
+        // baseview applies the request to the plugin window first, then reverts on refusal.
+        assert_eq!(store_after_resize((1200.0, 900.0), saved, &mut phase), None);
+        assert_eq!(store_after_resize(MIN, saved, &mut phase), None);
+        // A later host push of the default size is still ignored.
+        assert_eq!(store_after_resize(MIN, saved, &mut phase), None);
+        assert!(phase.is_some());
+    }
+
+    #[test]
+    fn sub_half_pixel_jitter_during_the_handshake_stores_nothing() {
+        let saved = Some((1200.0, 900.0));
+        let mut phase = Some(RestorePhase::new(MIN, saved));
+        assert_eq!(store_after_resize((900.4, 699.6), saved, &mut phase), None);
+        assert_eq!(store_after_resize((1200.3, 899.7), saved, &mut phase), None);
+        assert!(phase.is_some());
+
+        let mut phase = Some(RestorePhase::new(MIN, None));
+        assert_eq!(store_after_resize((900.4, 700.3), None, &mut phase), None);
+        assert!(phase.is_some());
     }
 }
