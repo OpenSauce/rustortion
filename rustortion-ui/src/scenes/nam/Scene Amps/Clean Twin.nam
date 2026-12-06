@@ -1,0 +1,6 @@
+{"version": "0.5.4", "architecture": "LSTM",
+ "config": {"input_size": 1, "hidden_size": 1, "num_layers": 1},
+ "weights": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+ "sample_rate": 48000,
+ "metadata": {"gear_make": "Fender", "gear_model": "Twin Reverb", "gear_type": "amp",
+              "tone_type": "clean", "modeled_by": "Scene Fixtures", "loudness": -21.4}}

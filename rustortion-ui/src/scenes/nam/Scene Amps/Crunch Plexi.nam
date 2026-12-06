@@ -1,0 +1,6 @@
+{"version": "0.5.4", "architecture": "LSTM",
+ "config": {"input_size": 1, "hidden_size": 1, "num_layers": 1},
+ "weights": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+ "sample_rate": 48000,
+ "metadata": {"gear_make": "Marshall", "gear_model": "1959 Super Lead", "gear_type": "amp",
+              "tone_type": "crunch", "modeled_by": "Scene Fixtures", "loudness": -15.2}}

@@ -1,0 +1,308 @@
+//! Headless rasteriser for [`Scene`]s, ported from SauceEQ's `scenes/render.rs`.
+//!
+//! Mechanism: build an `iced_runtime::UserInterface` from the scene's root element, draw it
+//! with the headless `iced::Renderer` and read the pixels back through `Headless::screenshot`.
+//! `iced_test::Simulator` is not used: its `snapshot()` hard-codes a scale factor of 2.0.
+//!
+//! Determinism choices:
+//! - backend forced to `tiny-skia` (CPU; `wgpu` output would depend on the GPU driver);
+//! - fonts ([`FontSet::Embedded`], the default): Inter is loaded, every face that came from
+//!   the system is removed and the generic sans-serif is Inter, so `Font::DEFAULT` (the
+//!   plugin's) and `Font::with_name("Inter")` (the standalone's) both draw Inter and a glyph
+//!   Inter lacks falls back only to the faces iced embeds (Fira Sans, Iced-Icons);
+//! - `UserInterface` built fresh per render, with one `RedrawRequested` pass before drawing;
+//! - the screenshot is taken while that `UserInterface` is alive: text reaches the renderer
+//!   as weak references to paragraphs owned by the widget tree, and tiny-skia skips any it
+//!   can no longer upgrade;
+//! - PNG written as 8-bit RGBA, no interlace, fixed filter and compression.
+//!
+//! The `RedrawRequested` event carries the wall clock: a widget that animates from it would
+//! make renders differ, which the double render in `render-scenes` reports.
+
+use std::borrow::Cow;
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::sync::{OnceLock, PoisonError};
+use std::time::Instant;
+
+use iced::advanced::clipboard;
+use iced::advanced::graphics::text::cosmic_text::fontdb;
+use iced::advanced::graphics::text::font_system;
+use iced::advanced::renderer::{Headless, Style};
+use iced::theme::Base;
+use iced::{Element, Event, Font, Pixels, Renderer, Size, Theme, mouse, window};
+use iced_test::runtime::UserInterface;
+use iced_test::runtime::user_interface::Cache;
+
+use super::Scene;
+use crate::font::EMBEDDED_FONT_BYTES;
+use crate::messages::Message;
+
+/// iced's default text size; widgets that set their own size are unaffected.
+const DEFAULT_TEXT_SIZE: Pixels = Pixels(16.0);
+/// The family name inside `assets/Inter-Regular.ttf`.
+const EMBEDDED_FAMILY: &str = "Inter";
+const BACKEND: &str = "tiny-skia";
+
+/// Which faces text may be drawn with. The font system is process-global, so the first
+/// render fixes the set for the whole process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FontSet {
+    /// Inter plus iced's embedded faces only: the same pixels on every machine.
+    Embedded,
+    /// Inter plus every installed face, as the real app sees them on this machine.
+    System,
+}
+
+/// A rendered scene: tightly packed 8-bit RGBA, row-major, `width × height` physical px.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rendered {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Why a render or a PNG write failed.
+#[derive(Debug)]
+pub enum Error {
+    /// The scene's NAM fixtures could not be loaded.
+    Fixtures(String),
+    /// This process already installed the other [`FontSet`].
+    FontSetMismatch {
+        installed: FontSet,
+    },
+    /// iced could not create the headless tiny-skia renderer.
+    NoRenderer,
+    /// The renderer returned a buffer of the wrong length.
+    BadBufferLength {
+        expected: usize,
+        got: usize,
+    },
+    Png(png::EncodingError),
+    Io(io::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fixtures(msg) => write!(f, "scene fixtures: {msg}"),
+            Self::FontSetMismatch { installed } => {
+                write!(f, "this process already installed font set {installed:?}")
+            }
+            Self::NoRenderer => write!(f, "could not create the headless `{BACKEND}` renderer"),
+            Self::BadBufferLength { expected, got } => {
+                write!(f, "renderer returned {got} bytes, expected {expected}")
+            }
+            Self::Png(e) => write!(f, "PNG encoding failed: {e}"),
+            Self::Io(e) => write!(f, "I/O error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<png::EncodingError> for Error {
+    fn from(e: png::EncodingError) -> Self {
+        Self::Png(e)
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+/// Rasterises `scene` at `size × scale` physical px with [`FontSet::Embedded`].
+pub fn render(scene: &Scene) -> Result<Rendered, Error> {
+    render_with(scene, FontSet::Embedded)
+}
+
+/// [`render`] with the given font set.
+pub fn render_with(scene: &Scene, fonts: FontSet) -> Result<Rendered, Error> {
+    install_fonts(fonts)?;
+    let models = super::install_nam_models().map_err(Error::Fixtures)?;
+    if models != super::SCENE_NAM_MODEL_COUNT {
+        return Err(Error::Fixtures(format!(
+            "{models} NAM models loaded, expected {}",
+            super::SCENE_NAM_MODEL_COUNT
+        )));
+    }
+    let app = scene.app();
+    rasterise(
+        scene.root(&app),
+        scene.size,
+        scene.scale,
+        scene.default_font(),
+        &scene.theme(),
+    )
+}
+
+/// Loads Inter into iced's global font system once; with [`FontSet::Embedded`] also drops
+/// every system face and points the generic sans-serif at Inter.
+pub fn install_fonts(fonts: FontSet) -> Result<(), Error> {
+    static INSTALLED: OnceLock<FontSet> = OnceLock::new();
+    let installed = *INSTALLED.get_or_init(|| {
+        let mut system = font_system()
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Bumps the font system version, so text laid out earlier is reshaped.
+        system.load_font(Cow::Borrowed(EMBEDDED_FONT_BYTES));
+        if fonts == FontSet::Embedded {
+            let db = system.raw().db_mut();
+            let from_system: Vec<fontdb::ID> = db
+                .faces()
+                .filter(|face| !matches!(face.source, fontdb::Source::Binary(_)))
+                .map(|face| face.id)
+                .collect();
+            for id in from_system {
+                db.remove_face(id);
+            }
+            db.set_sans_serif_family(EMBEDDED_FAMILY);
+        }
+        fonts
+    });
+    if installed == fonts {
+        Ok(())
+    } else {
+        Err(Error::FontSetMismatch { installed })
+    }
+}
+
+fn rasterise(
+    root: Element<'_, Message>,
+    size: Size,
+    scale: f32,
+    default_font: Font,
+    theme: &Theme,
+) -> Result<Rendered, Error> {
+    let mut renderer = iced::futures::executor::block_on(<Renderer as Headless>::new(
+        default_font,
+        DEFAULT_TEXT_SIZE,
+        Some(BACKEND),
+    ))
+    .filter(|renderer| renderer.name() == BACKEND)
+    .ok_or(Error::NoRenderer)?;
+
+    let base = theme.base();
+    let width = (size.width * scale).round() as u32;
+    let height = (size.height * scale).round() as u32;
+
+    let mut ui = UserInterface::build(root, size, Cache::default(), &mut renderer);
+    // One redraw pass before drawing, as `Simulator::snapshot` does, so widgets that lay out
+    // on redraw are current. Messages it produces are dropped.
+    let mut messages = Vec::new();
+    let cursor = mouse::Cursor::Unavailable;
+    let _ = ui.update(
+        &[Event::Window(
+            window::Event::RedrawRequested(Instant::now()),
+        )],
+        cursor,
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut messages,
+    );
+    ui.draw(
+        &mut renderer,
+        theme,
+        &Style {
+            text_color: base.text_color,
+        },
+        cursor,
+    );
+    // Screenshot while `ui` is alive (see the module docs).
+    let rgba = renderer.screenshot(Size::new(width, height), scale, base.background_color);
+    drop(ui);
+
+    let expected = width as usize * height as usize * 4;
+    if rgba.len() != expected {
+        return Err(Error::BadBufferLength {
+            expected,
+            got: rgba.len(),
+        });
+    }
+    Ok(Rendered {
+        width,
+        height,
+        rgba,
+    })
+}
+
+/// Encodes a [`Rendered`] image as PNG bytes (8-bit RGBA, no interlace).
+pub fn encode_png(image: &Rendered) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, image.width, image.height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Balanced);
+        encoder.set_filter(png::Filter::Adaptive);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&image.rgba)?;
+        writer.finish()?;
+    }
+    Ok(out)
+}
+
+/// Writes `png` to `path`, creating parent directories.
+pub fn write_png(path: &Path, png: &[u8]) -> Result<(), Error> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(path, png)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scenes::by_id;
+
+    #[test]
+    fn scenes_render_at_their_logical_size() {
+        // Sizes from the GR-1 spec: plugin editor 900×700, standalone minimum 800×600.
+        for (id, w, h) in [
+            ("plugin-amp-900x700", 900, 700),
+            ("standalone-amp-800x600", 800, 600),
+        ] {
+            let r = render(&by_id(id).expect("scene")).expect("render");
+            assert_eq!((r.width, r.height), (w, h), "{id}");
+            assert_eq!(r.rgba.len(), w as usize * h as usize * 4, "{id}");
+        }
+    }
+
+    #[test]
+    fn two_in_process_renders_are_byte_identical() {
+        let scene = by_id("plugin-nam-900x700").expect("scene");
+        let a = render(&scene).expect("render a");
+        let b = render(&scene).expect("render b");
+        assert_eq!(a, b);
+        assert_eq!(encode_png(&a).expect("png"), encode_png(&b).expect("png"));
+    }
+
+    #[test]
+    fn render_is_not_blank_and_paints_the_theme_background() {
+        let r = render(&by_id("plugin-amp-900x700").expect("scene")).expect("render");
+        let pixels = r.rgba.as_chunks::<4>().0;
+        let distinct: std::collections::HashSet<&[u8; 4]> = pixels.iter().collect();
+        assert!(distinct.len() > 16, "only {} colours", distinct.len());
+        // Tokyo Night's background, #1a1b26 (iced `theme::palette::TOKYO_NIGHT`).
+        assert!(
+            pixels.contains(&[0x1a, 0x1b, 0x26, 0xff]),
+            "no Tokyo Night background"
+        );
+    }
+
+    #[test]
+    fn embedded_font_set_is_the_one_installed_in_tests() {
+        install_fonts(FontSet::Embedded).expect("embedded");
+        assert!(matches!(
+            install_fonts(FontSet::System),
+            Err(Error::FontSetMismatch {
+                installed: FontSet::Embedded
+            })
+        ));
+    }
+}
