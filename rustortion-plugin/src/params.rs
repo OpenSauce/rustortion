@@ -249,12 +249,14 @@ mod tests {
         assert_eq!(fields["chain_state"], "null");
         assert_eq!(fields["editor_size"], "null");
 
-        params
-            .chain_state
-            .store_from_editor(&[StageConfig::Level(LevelConfig {
+        let revision = params.chain_state.revision();
+        assert!(params.chain_state.store_from_editor(
+            &[StageConfig::Level(LevelConfig {
                 gain: 0.5,
                 bypassed: false,
-            })]);
+            })],
+            revision
+        ));
         assert_eq!(
             params.serialize_fields()["chain_state"],
             r#"[{"Level":{"gain":0.5,"bypassed":false}}]"#

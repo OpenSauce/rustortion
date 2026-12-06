@@ -5,9 +5,8 @@ use rustortion_core::audio::engine::{Engine, EngineHandle, PreparedIr};
 use rustortion_core::ir::cabinet::{DEFAULT_IR_GAIN, DEFAULT_MAX_IR_MS};
 use rustortion_core::ir::loader::IrLoader;
 use rustortion_core::preset::InputFilterConfig;
-use rustortion_core::preset::stage_config::StageConfig;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 mod backend;
@@ -18,7 +17,7 @@ mod ir_helper;
 mod logging;
 pub mod params;
 
-use host_state::{BlockAction, activation_stages, block_action, host_load_pending};
+use host_state::{BlockAction, block_action, host_load_pending};
 use params::RustortionParams;
 
 /// Directory the plugin loads user-provided `.nam` models from:
@@ -124,6 +123,9 @@ struct IrRequests {
     pending: Option<String>,
 }
 
+/// `SharedState::gui_preset_echo` with no GUI write pending.
+const NO_PRESET_ECHO: i32 = i32::MIN;
+
 pub(crate) struct SharedState {
     engine: Mutex<Option<EngineSlot>>,
     /// Bumped by every activation; stage-param tasks carry the value they were queued under.
@@ -145,8 +147,11 @@ pub(crate) struct SharedState {
     /// `PluginBackend::effective_sample_rate()` so chain rebuilds match
     /// the actual sampler state.
     active_oversampling: AtomicU32,
-    /// GUI stage chain — survives editor close/reopen within the same session.
-    gui_stages: Mutex<Option<Vec<StageConfig>>>,
+    /// The `preset_idx` the GUI last wrote, so its echo does not reload the preset it
+    /// already applied. `NO_PRESET_ECHO` when none is pending.
+    gui_preset_echo: AtomicI32,
+    /// Wakes an open editor (`poll_events`); the one the editor handle also notifies.
+    editor_notifier: PollSubNotifier,
     /// `chain_state` generation last applied to an engine, written by [`restore_state`].
     applied_generation: AtomicU64,
     /// Set by `process()` when it queues `ApplyPitch`, cleared once the task has run,
@@ -173,7 +178,8 @@ impl Default for SharedState {
             max_buffer_size: AtomicU32::new(0),
             requested_oversampling: AtomicU32::new(1),
             active_oversampling: AtomicU32::new(1),
-            gui_stages: Mutex::new(None),
+            gui_preset_echo: AtomicI32::new(NO_PRESET_ECHO),
+            editor_notifier: PollSubNotifier::new(),
             applied_generation: AtomicU64::new(0),
             pitch_task_pending: AtomicBool::new(false),
             filter_task_pending: AtomicBool::new(false),
@@ -184,21 +190,27 @@ impl Default for SharedState {
 }
 
 impl SharedState {
-    pub(crate) fn store_gui_stages(&self, stages: &[StageConfig]) {
-        if let Ok(mut g) = self.gui_stages.lock() {
-            *g = Some(stages.to_vec());
-        }
+    /// Ask an open editor to re-read what plays. Call after the write it announces.
+    pub(crate) fn notify_editor(&self) {
+        self.editor_notifier.notify();
     }
 
-    /// Forget the session chain, so a later rebuild falls back to the preset.
-    pub(crate) fn clear_gui_stages(&self) {
-        if let Ok(mut g) = self.gui_stages.lock() {
-            *g = None;
-        }
+    /// Note that the GUI is writing `idx` to `preset_idx`.
+    pub(crate) fn arm_preset_echo(&self, idx: i32) {
+        self.gui_preset_echo.store(idx, Ordering::Release);
     }
 
-    pub(crate) fn take_gui_stages(&self) -> Option<Vec<StageConfig>> {
-        self.gui_stages.lock().ok()?.clone()
+    /// The index the GUI wrote whose change the audio thread has not seen yet.
+    pub(crate) fn preset_echo(&self) -> Option<i32> {
+        let echo = self.gui_preset_echo.load(Ordering::Acquire);
+        (echo != NO_PRESET_ECHO).then_some(echo)
+    }
+
+    /// The preset at `idx` in the plugin's list, if it has been loaded.
+    pub(crate) fn preset_at(&self, idx: i32) -> Option<rustortion_core::preset::Preset> {
+        let manager = self.preset_manager.lock().ok()?.clone()?;
+        let idx = usize::try_from(idx).ok()?;
+        manager.get_presets().get(idx).cloned()
     }
 
     /// The running engine's handle, or `None` while deactivated.
@@ -387,8 +399,6 @@ struct RustortionPlugin {
     /// activation instead of once per block.
     reported: ReportOnce,
     editor_state: Arc<IcedEditorState>,
-    /// Fired by the editor handle on host param/state changes (`poll_events`).
-    editor_notifier: PollSubNotifier,
 }
 
 /// What the engaged FIFO's latency depends on. Floats are compared as bits.
@@ -463,7 +473,6 @@ impl Default for RustortionPlugin {
             engaged_fifo: None,
             reported: ReportOnce::default(),
             editor_state: editor::editor_state(),
-            editor_notifier: PollSubNotifier::new(),
         }
     }
 }
@@ -710,7 +719,8 @@ fn restore_state(
         generation,
         shared.applied_generation.load(Ordering::Acquire),
     );
-    let stages = activation_stages(loaded, shared.take_gui_stages(), params.chain_state.get());
+    // After a load this is the loaded chain; otherwise the editor's last write.
+    let stages = params.chain_state.get();
 
     let epoch = shared.epoch.load(Ordering::Acquire);
     let preset_manager = shared.preset_manager.lock().ok().and_then(|g| g.clone());
@@ -743,7 +753,6 @@ fn restore_state(
         // insert they hold defaults, and the preset's own pitch and filters apply.
         shared.send_pitch(params.pitch_shift.value(), false);
         shared.send_filters(&params.input_filters(), sample_rate, false);
-        shared.store_gui_stages(stages);
     } else {
         if let Some(preset) = preset {
             do_load_preset(
@@ -762,8 +771,6 @@ fn restore_state(
         if shared.host_owns_filters.load(Ordering::Relaxed) {
             shared.send_filters(&params.input_filters(), sample_rate, false);
         }
-        // Else a later oversampling change or editor open resurrects the old chain.
-        shared.clear_gui_stages();
     }
 
     // The host's values, not the preset's: on the task path `process()`'s delta checks
@@ -773,6 +780,11 @@ fn restore_state(
     shared
         .applied_generation
         .store(generation, Ordering::Release);
+    if loaded {
+        // The restore may have rewritten the cabinet name; an open editor re-reads it.
+        params.chain_state.mark_changed();
+    }
+    shared.notify_editor();
 }
 
 /// The `LoadPreset` task. Yields to a pending host load, which owns `ir_name` and the
@@ -783,8 +795,9 @@ fn load_preset_task(
     params: &RustortionParams,
     preset_idx: usize,
 ) {
+    let generation = params.chain_state.generation();
     if host_load_pending(
-        params.chain_state.generation(),
+        generation,
         shared.applied_generation.load(Ordering::Acquire),
     ) {
         return;
@@ -798,6 +811,11 @@ fn load_preset_task(
     else {
         return;
     };
+    // The preset plays from now on. Cleared before its chain goes in, so an editor edit
+    // that reaches the new chain is refused and repaired (see `PluginBackend`).
+    if !params.chain_state.clear_for_preset(generation) {
+        return;
+    }
     let sample_rate = f32::from_bits(shared.sample_rate.load(Ordering::Relaxed));
     let os_factor = shared.active_oversampling.load(Ordering::Relaxed);
     do_load_preset(
@@ -811,6 +829,9 @@ fn load_preset_task(
     // The preset's pitch and filters now play, until the host moves them again.
     shared.host_owns_pitch.store(false, Ordering::Relaxed);
     shared.host_owns_filters.store(false, Ordering::Relaxed);
+    // Its cabinet name is written now, so an open editor re-reads it too.
+    params.chain_state.mark_changed();
+    shared.notify_editor();
 }
 
 /// The `ApplyPitch` task. Drops a task queued for a replaced engine and skips a value
@@ -821,6 +842,9 @@ fn apply_pitch_task(shared: &SharedState, semitones: i32, epoch: u32) -> bool {
         shared.send_pitch(semitones, true)
     };
     shared.pitch_task_pending.store(false, Ordering::Release);
+    if sent {
+        shared.notify_editor();
+    }
     sent
 }
 
@@ -832,6 +856,9 @@ fn apply_filters_task(shared: &SharedState, config: &InputFilterConfig, epoch: u
         shared.send_filters(config, sample_rate, true)
     };
     shared.filter_task_pending.store(false, Ordering::Release);
+    if sent {
+        shared.notify_editor();
+    }
     sent
 }
 
@@ -862,6 +889,14 @@ impl RustortionPlugin {
     fn queue_state_tasks(&mut self, context: &impl ProcessContext<Self>) {
         let generation = self.params.chain_state.generation();
         let idx = self.params.preset_idx.value();
+        // Every index change consumes the GUI's echo, in both branches, so it can never
+        // go stale. Two GUI picks inside one period still apply twice; the end state is right.
+        let gui_echo = idx != self.last_preset_idx
+            && self
+                .shared
+                .gui_preset_echo
+                .swap(NO_PRESET_ECHO, Ordering::AcqRel)
+                == idx;
         match block_action(
             generation,
             self.last_seen_generation,
@@ -871,6 +906,8 @@ impl RustortionPlugin {
             BlockAction::RestoreHostState => {
                 context.execute_background(PluginTask::RestoreHostState);
             }
+            // The GUI already applied the preset it picked.
+            BlockAction::LoadPreset if gui_echo => {}
             BlockAction::LoadPreset => {
                 if let Ok(i) = usize::try_from(idx)
                     && i < self.preset_names.len()
@@ -1046,6 +1083,10 @@ impl RustortionPlugin {
         // engine below starts unbypassed regardless of what the host has
         // persisted, so the delta check must fire on the first block.
         self.last_ir_bypass = None;
+        // The activation absorbs any pending `preset_idx` change.
+        self.shared
+            .gui_preset_echo
+            .store(NO_PRESET_ECHO, Ordering::Release);
         // A task dropped by a full host queue must not block automation for good.
         self.shared
             .pitch_task_pending
@@ -1375,12 +1416,11 @@ impl Plugin for RustortionPlugin {
                             // so effective_sample_rate() stays consistent.
                             shared.active_oversampling.store(factor, Ordering::Relaxed);
 
-                            // Rebuild the amp chain at the new effective rate.
-                            // Prefer gui_stages (in-session edits) over reloading
-                            // from disk, which would wipe user modifications.
+                            // Rebuild what plays at the new effective rate: the chain,
+                            // else the preset.
                             #[allow(clippy::cast_precision_loss)]
                             let effective_sr = sample_rate * factor as f32;
-                            let stages = shared.take_gui_stages().or_else(|| {
+                            let stages = params.chain_state.get().or_else(|| {
                                 shared.preset_manager.lock().ok().and_then(|g| {
                                     g.as_ref().and_then(|mgr| {
                                         preset_idx.and_then(|i| {
@@ -1400,8 +1440,6 @@ impl Plugin for RustortionPlugin {
                                     }
                                 }
                                 handle.set_amp_chain(chain);
-                                // Re-store gui_stages since take_gui_stages consumed them
-                                shared.store_gui_stages(stages);
                             }
                         }
                         Err(e) => nice_log!("Failed to create samplers: {e}"),
@@ -1418,7 +1456,7 @@ impl Plugin for RustortionPlugin {
             self.params.clone(),
             self.shared.clone(),
             self.editor_state.clone(),
-            self.editor_notifier.clone(),
+            self.shared.editor_notifier.clone(),
         )
     }
 
@@ -1616,6 +1654,7 @@ mod tests {
     use nice_plug::context::process::SendEventError;
     use nice_plug::prelude::{ParamPtr, PluginState};
     use rustortion_core::amp::stages::level::LevelConfig;
+    use rustortion_core::preset::stage_config::StageConfig;
     use rustortion_ui::backend::ParamBackend;
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::{Cell, RefCell};
@@ -1630,9 +1669,9 @@ mod tests {
         })
     }
 
-    /// The session chain's gains, or `None` if it is unset.
-    fn session_gains(shared: &SharedState) -> Option<Vec<f32>> {
-        let stages = shared.take_gui_stages()?;
+    /// The persisted chain's gains, or `None` if it is unset.
+    fn chain_gains(params: &RustortionParams) -> Option<Vec<f32>> {
+        let stages = params.chain_state.get()?;
         Some(
             stages
                 .iter()
@@ -1642,6 +1681,34 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    /// An editor write by an up-to-date editor.
+    fn editor_store(params: &RustortionParams, stages: &[StageConfig]) {
+        let revision = params.chain_state.revision();
+        assert!(params.chain_state.store_from_editor(stages, revision));
+    }
+
+    /// Params whose input filters are off, so an impulse reaches the chain unchanged.
+    fn unfiltered_params() -> RustortionParams {
+        let params = RustortionParams::default();
+        host_sets(&params.hp_enabled, false);
+        host_sets(&params.lp_enabled, false);
+        params
+    }
+
+    /// Peak of an impulse through `engine`: the chain's gain with filters, pitch and
+    /// cabinet out of the way.
+    fn impulse_gain(engine: &mut Engine) -> f32 {
+        let silence = [0.0_f32; 64];
+        let mut out = [0.0_f32; 64];
+        for _ in 0..4 {
+            engine.process(&silence, &mut out).unwrap();
+        }
+        let mut impulse = [0.0_f32; 64];
+        impulse[0] = 1.0;
+        engine.process(&impulse, &mut out).unwrap();
+        out.iter().fold(0.0_f32, |m, s| m.max(s.abs()))
     }
 
     /// What the framework does on a host state load, through the real derive.
@@ -1658,58 +1725,47 @@ mod tests {
     #[test]
     fn restore_without_an_engine_leaves_the_load_pending() {
         let (shared, params) = (SharedState::default(), RustortionParams::default());
-        shared.store_gui_stages(&[level(0.1)]);
+        editor_store(&params, &[level(0.1)]);
         host_load(&params, r#"[{"Level":{"gain":0.7}}]"#);
 
         restore_state(None, &shared, &params, SR, 1);
         assert_eq!(applied(&shared), 0);
-        assert_eq!(session_gains(&shared), Some(vec![0.1]));
+        assert_eq!(chain_gains(&params), Some(vec![0.7]));
     }
 
     #[test]
-    fn restore_applies_a_host_load_over_the_session_chain() {
-        let (shared, params) = (SharedState::default(), RustortionParams::default());
-        shared.store_gui_stages(&[level(0.1)]);
+    fn restore_applies_a_host_load_over_the_editors_chain() {
+        let (shared, params) = (SharedState::default(), unfiltered_params());
+        editor_store(&params, &[level(0.1)]);
         host_load(&params, r#"[{"Level":{"gain":0.7}}]"#);
-        let (_engine, handle, _rt_drop) = Engine::new_for_plugin(48_000, 64, None, 1.0).unwrap();
+        let (mut engine, handle, _rt_drop) = Engine::new_for_plugin(48_000, 64, None, 1.0).unwrap();
 
         restore_state(Some(&handle), &shared, &params, SR, 1);
         assert_eq!(applied(&shared), 1);
-        assert_eq!(session_gains(&shared), Some(vec![0.7]));
+        assert!((impulse_gain(&mut engine) - 0.7).abs() < 1e-6);
     }
 
     #[test]
-    fn restore_of_a_null_chain_clears_the_session_chain() {
+    fn restore_of_a_null_chain_leaves_no_chain() {
         let (shared, params) = (SharedState::default(), RustortionParams::default());
-        shared.store_gui_stages(&[level(0.1)]);
+        editor_store(&params, &[level(0.1)]);
         host_load(&params, "null");
         let (_engine, handle, _rt_drop) = Engine::new_for_plugin(48_000, 64, None, 1.0).unwrap();
 
         restore_state(Some(&handle), &shared, &params, SR, 1);
         assert_eq!(applied(&shared), 1);
-        assert_eq!(session_gains(&shared), None);
+        assert_eq!(chain_gains(&params), None);
     }
 
     #[test]
-    fn restore_without_a_load_keeps_the_session_chain() {
-        let (shared, params) = (SharedState::default(), RustortionParams::default());
-        params.chain_state.store_from_editor(&[level(0.3)]);
-        shared.store_gui_stages(&[level(0.1)]);
-        let (_engine, handle, _rt_drop) = Engine::new_for_plugin(48_000, 64, None, 1.0).unwrap();
+    fn restore_without_a_load_plays_the_editors_chain() {
+        let (shared, params) = (SharedState::default(), unfiltered_params());
+        editor_store(&params, &[level(0.3)]);
+        let (mut engine, handle, _rt_drop) = Engine::new_for_plugin(48_000, 64, None, 1.0).unwrap();
 
         restore_state(Some(&handle), &shared, &params, SR, 1);
         assert_eq!(applied(&shared), 0);
-        assert_eq!(session_gains(&shared), Some(vec![0.1]));
-    }
-
-    #[test]
-    fn restore_seeds_the_session_chain_from_the_persisted_one() {
-        let (shared, params) = (SharedState::default(), RustortionParams::default());
-        params.chain_state.store_from_editor(&[level(0.3)]);
-        let (_engine, handle, _rt_drop) = Engine::new_for_plugin(48_000, 64, None, 1.0).unwrap();
-
-        restore_state(Some(&handle), &shared, &params, SR, 1);
-        assert_eq!(session_gains(&shared), Some(vec![0.3]));
+        assert!((impulse_gain(&mut engine) - 0.3).abs() < 1e-6);
     }
 
     /// Shared state as `activate()` leaves it: host rate, 1x, factory presets.
@@ -1751,29 +1807,29 @@ mod tests {
 
     #[test]
     fn host_state_task_without_a_load_changes_nothing() {
-        let (shared, params) = (activated_shared(), RustortionParams::default());
-        let (_engine, handle, _rt_drop) = Engine::new_for_plugin(48_000, 64, None, 1.0).unwrap();
-        params.chain_state.store_from_editor(&[level(0.3)]);
+        let (shared, params) = (activated_shared(), unfiltered_params());
+        let (mut engine, handle, _rt_drop) = Engine::new_for_plugin(48_000, 64, None, 1.0).unwrap();
+        editor_store(&params, &[level(0.3)]);
         params.oversampling_factor.store(5, Ordering::Relaxed);
 
         restore_host_state(&handle, &shared, &params);
-        assert_eq!(session_gains(&shared), None);
+        assert!((impulse_gain(&mut engine) - 1.0).abs() < 1e-6, "chain sent");
         assert_eq!(shared.requested_oversampling.load(Ordering::Relaxed), 1);
         assert_eq!(applied(&shared), 0);
     }
 
     #[test]
     fn host_state_task_applies_the_load_and_requests_its_oversampling() {
-        let (shared, params) = (activated_shared(), RustortionParams::default());
-        let (_engine, handle, _rt_drop) = Engine::new_for_plugin(48_000, 64, None, 1.0).unwrap();
-        shared.store_gui_stages(&[level(0.1)]);
+        let (shared, params) = (activated_shared(), unfiltered_params());
+        let (mut engine, handle, _rt_drop) = Engine::new_for_plugin(48_000, 64, None, 1.0).unwrap();
+        editor_store(&params, &[level(0.1)]);
         params.oversampling_factor.store(5, Ordering::Relaxed);
         host_load(&params, r#"[{"Level":{"gain":0.7}}]"#);
 
         restore_host_state(&handle, &shared, &params);
         assert_eq!(shared.requested_oversampling.load(Ordering::Relaxed), 4);
         assert_eq!(applied(&shared), params.chain_state.generation());
-        assert_eq!(session_gains(&shared), Some(vec![0.7]));
+        assert!((impulse_gain(&mut engine) - 0.7).abs() < 1e-6);
     }
 
     #[test]
@@ -2060,7 +2116,7 @@ mod tests {
     /// A plugin whose restore takes the chain path (the host params apply).
     fn plugin_with_chain(oversampling: u32, pitch: i32) -> RustortionPlugin {
         let plugin = plugin_with_params(pitch, 0);
-        plugin.params.chain_state.store_from_editor(&[level(1.0)]);
+        editor_store(&plugin.params, &[level(1.0)]);
         plugin
             .params
             .oversampling_factor
@@ -2598,7 +2654,6 @@ mod tests {
             assert_eq!(host.writes.load(Ordering::Relaxed), 0);
             assert_eq!(plugin.params.chain_state.generation(), generation);
             assert!(plugin.params.chain_state.get().is_none());
-            assert!(plugin.shared.take_gui_stages().is_none());
             assert_eq!(
                 plugin.shared.applied_pitch(),
                 Some(preset.pitch_shift_semitones)

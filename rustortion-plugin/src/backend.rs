@@ -1,5 +1,6 @@
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use nice_plug::context::gui::GuiContext;
 use nice_plug::prelude::Param;
@@ -12,6 +13,62 @@ use rustortion_ui::backend::{Capabilities, ExternalEvent, ParamBackend};
 
 use crate::SharedState;
 use crate::params::RustortionParams;
+
+/// How long a GUI write may wait for the host's echo before host values win again.
+/// Writes are lost when CLAP's output queue is full or a host stops processing.
+pub const PENDING_WRITE_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// A value the GUI sent to a host parameter that the parameter does not hold yet.
+#[derive(Debug, Clone, Copy)]
+struct Pending<T> {
+    value: T,
+    since: Instant,
+}
+
+impl<T: Copy> Pending<T> {
+    fn new(value: T) -> Self {
+        Self {
+            value,
+            since: Instant::now(),
+        }
+    }
+
+    /// Whether `slot` still waits at `now`, given the param's `current` value. A write
+    /// ends when the param holds it or after [`PENDING_WRITE_TIMEOUT`].
+    fn waiting(
+        slot: &mut Option<Self>,
+        current: T,
+        now: Instant,
+        same: impl Fn(T, T) -> bool,
+    ) -> bool {
+        if let Some(p) = *slot
+            && !same(p.value, current)
+            && now.saturating_duration_since(p.since) < PENDING_WRITE_TIMEOUT
+        {
+            return true;
+        }
+        *slot = None;
+        false
+    }
+}
+
+/// The state load the editor last adopted, and its host writes not yet echoed.
+#[derive(Debug, Default)]
+struct EditorSync {
+    generation: u64,
+    ir_gain: Option<Pending<f32>>,
+    ir_bypass: Option<Pending<bool>>,
+    preset_idx: Option<Pending<i32>>,
+}
+
+/// Which host params still wait for the echo of a GUI write.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // one flag per param
+pub struct PendingWrites {
+    pub ir_gain: bool,
+    pub ir_bypass: bool,
+    pub preset_idx: bool,
+}
 
 /// GUI-side driver for the plugin's engine.
 ///
@@ -27,25 +84,129 @@ use crate::params::RustortionParams;
 /// editor window opened outlives every one of those transitions, and the editor
 /// window is not reopened in between — so a captured value is a value that goes
 /// quietly wrong while the UI keeps looking alive.
+///
+/// The editor's stages belong to one `chain_state` revision. Once something else
+/// changes what plays, chain edits are refused (their indices would hit another
+/// chain) until the editor has re-read it.
 pub struct PluginBackend {
     params: Arc<RustortionParams>,
     context: GuiContext,
     shared_state: Arc<SharedState>,
     capabilities: Capabilities,
+    /// The `chain_state` revision the editor's stages belong to.
+    seen_revision: AtomicU64,
+    sync: Mutex<EditorSync>,
 }
 
 impl PluginBackend {
-    pub const fn new(
+    pub fn new(
         params: Arc<RustortionParams>,
         context: GuiContext,
         shared_state: Arc<SharedState>,
     ) -> Self {
+        let seen_revision = AtomicU64::new(params.chain_state.revision());
+        let sync = Mutex::new(EditorSync {
+            generation: params.chain_state.generation(),
+            ..EditorSync::default()
+        });
         Self {
             params,
             context,
             shared_state,
             capabilities: Capabilities::plugin(),
+            seen_revision,
+            sync,
         }
+    }
+
+    pub(crate) const fn params(&self) -> &Arc<RustortionParams> {
+        &self.params
+    }
+
+    pub(crate) const fn shared_state(&self) -> &Arc<SharedState> {
+        &self.shared_state
+    }
+
+    fn lock_sync(&self) -> MutexGuard<'_, EditorSync> {
+        self.sync.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the plugin changed what plays since the editor last read it.
+    pub(crate) fn view_is_stale(&self, generation: u64, revision: u64) -> bool {
+        revision != self.seen_revision.load(Ordering::Acquire)
+            || generation != self.lock_sync().generation
+    }
+
+    /// The editor now shows the chain of `revision`. A newer state load also drops the
+    /// GUI writes still waiting for their echo: the loaded values win.
+    pub(crate) fn adopt_view(&self, generation: u64, revision: u64) {
+        self.seen_revision.store(revision, Ordering::Release);
+        let mut sync = self.lock_sync();
+        if sync.generation != generation {
+            *sync = EditorSync {
+                generation,
+                ..EditorSync::default()
+            };
+        }
+    }
+
+    /// Which params' host values the editor must not adopt yet at `now`.
+    pub(crate) fn pending_writes(&self, now: Instant) -> PendingWrites {
+        let gain = self.params.ir_gain.value();
+        let bypass = self.params.ir_bypass.value();
+        let preset = self.params.preset_idx.value();
+        let mut sync = self.lock_sync();
+        PendingWrites {
+            ir_gain: Pending::waiting(&mut sync.ir_gain, gain, now, gains_match),
+            ir_bypass: Pending::waiting(&mut sync.ir_bypass, bypass, now, |a, b| a == b),
+            preset_idx: Pending::waiting(&mut sync.preset_idx, preset, now, |a, b| a == b),
+        }
+    }
+
+    /// Whether any GUI write still waits for its echo (the editor re-checks on a timer).
+    pub(crate) fn has_pending_writes(&self) -> bool {
+        let sync = self.lock_sync();
+        sync.ir_gain.is_some() || sync.ir_bypass.is_some() || sync.preset_idx.is_some()
+    }
+
+    fn chain_is_current(&self) -> bool {
+        self.params.chain_state.revision() == self.seen_revision.load(Ordering::Acquire)
+    }
+
+    /// The engine for a chain edit, or `None` with the edit dropped. A stale editor's
+    /// edit is refused, and the editor woken to re-read what plays.
+    fn chain_engine(&self, what: &str) -> Option<EngineHandle> {
+        if !self.chain_is_current() {
+            log::debug!("GUI edit '{what}' refused: the chain changed under the editor");
+            self.shared_state.notify_editor();
+            return None;
+        }
+        let engine = self.engine();
+        if engine.is_none() {
+            Self::note_dropped_edit(what);
+        }
+        engine
+    }
+
+    /// After a chain edit: if the chain changed while it was sent, put back what plays.
+    fn repair_if_stale(&self) {
+        if !self.chain_is_current() {
+            self.repair_chain();
+        }
+    }
+
+    /// Send the engine what `chain_state` (or the preset) says plays, and wake the editor.
+    fn repair_chain(&self) {
+        let (chain, _) = self.params.chain_state.get_with_revision();
+        let stages = chain.or_else(|| {
+            self.shared_state
+                .preset_at(self.params.preset_idx.value())
+                .map(|p| p.stages)
+        });
+        if let (Some(stages), Some((engine, sr))) = (stages, self.engine_with_effective_rate()) {
+            engine.set_amp_chain(build_chain(&stages, sr));
+        }
+        self.shared_state.notify_editor();
     }
 
     /// The handle for the engine that is running *right now*, or `None` between
@@ -91,11 +252,6 @@ impl PluginBackend {
         log::debug!("GUI edit '{what}' dropped: no active engine");
     }
 
-    /// Read DAW-persisted chain state (the `chain_state` key).
-    pub fn persisted_chain_state(&self) -> Option<Vec<StageConfig>> {
-        self.params.chain_state.get()
-    }
-
     /// Effective sample rate using the *active* (applied) oversampling factor,
     /// not the requested one. This ensures chain rebuilds match the current
     /// sampler state.
@@ -116,10 +272,16 @@ impl PluginBackend {
     /// own current value is the nudge — it changes no audio but does mark the
     /// session dirty. `preset_idx` is the cheapest candidate: `non_automatable`,
     /// and `process()` only reacts to it when the value actually differs.
+    ///
+    /// While a GUI preset pick is still queued (CLAP and VST3 defer GUI writes) the
+    /// param holds the old index, and re-sending that would revert the pick.
     fn mark_state_dirty(&self) {
         let param = &self.params.preset_idx;
-        let current = param.modulated_normalized_value();
-        self.notify_host_param_changed(param.as_ptr(), current);
+        let value = self.shared_state.preset_echo().map_or_else(
+            || param.modulated_normalized_value(),
+            |idx| param.preview_normalized(idx),
+        );
+        self.notify_host_param_changed(param.as_ptr(), value);
     }
 
     /// Notify the host that a parameter value changed from the GUI.
@@ -137,70 +299,73 @@ impl PluginBackend {
 
 impl ParamBackend for PluginBackend {
     fn set_parameter(&self, stage_idx: usize, name: &'static str, value: f32) {
-        let Some(engine) = self.engine() else {
-            Self::note_dropped_edit("set_parameter");
+        let Some(engine) = self.chain_engine("set_parameter") else {
             return;
         };
         engine.set_parameter(stage_idx, name, value);
+        self.repair_if_stale();
     }
 
     fn rebuild_stage(&self, stage_idx: usize, config: &StageConfig) {
         // Resolve before building: with no engine the stage would be allocated
         // only to be dropped, and with no rate it would be built wrong.
-        let Some((engine, sr)) = self.engine_with_effective_rate() else {
+        let Some(engine) = self.chain_engine("rebuild_stage") else {
+            return;
+        };
+        let Some(sr) = self.effective_sample_rate() else {
             Self::note_dropped_edit("rebuild_stage");
             return;
         };
         engine.replace_stage(stage_idx, config.to_runtime(sr));
+        self.repair_if_stale();
     }
 
     fn set_amp_chain(&self, stages: &[StageConfig]) {
-        let Some((engine, sr)) = self.engine_with_effective_rate() else {
+        let Some(engine) = self.chain_engine("set_amp_chain") else {
+            return;
+        };
+        let Some(sr) = self.effective_sample_rate() else {
             Self::note_dropped_edit("set_amp_chain");
             return;
         };
-        let mut chain = AmplifierChain::new();
-        for cfg in stages {
-            chain.add_stage(cfg.to_runtime(sr));
-        }
-        for (i, cfg) in stages.iter().enumerate() {
-            if cfg.bypassed() {
-                chain.set_bypassed(i, true);
-            }
-        }
-        engine.set_amp_chain(chain);
+        engine.set_amp_chain(build_chain(stages, sr));
+        self.repair_if_stale();
     }
 
     fn set_bypass(&self, stage_idx: usize, bypassed: bool) {
-        let Some(engine) = self.engine() else {
-            Self::note_dropped_edit("set_bypass");
+        let Some(engine) = self.chain_engine("set_bypass") else {
             return;
         };
         engine.set_stage_bypassed(stage_idx, bypassed);
+        self.repair_if_stale();
     }
 
     fn add_stage(&self, idx: usize, config: &StageConfig) {
-        let Some((engine, sr)) = self.engine_with_effective_rate() else {
+        let Some(engine) = self.chain_engine("add_stage") else {
+            return;
+        };
+        let Some(sr) = self.effective_sample_rate() else {
             Self::note_dropped_edit("add_stage");
             return;
         };
         engine.add_stage(idx, config.to_runtime(sr));
+        self.repair_if_stale();
     }
 
     fn remove_stage(&self, idx: usize) {
-        let Some(engine) = self.engine() else {
-            Self::note_dropped_edit("remove_stage");
+        let Some(engine) = self.chain_engine("remove_stage") else {
             return;
         };
         engine.remove_stage(idx);
+        self.repair_if_stale();
     }
 
     fn swap_stages(&self, a: usize, b: usize) {
-        let Some(engine) = self.engine() else {
-            Self::note_dropped_edit("swap_stages");
+        let Some(engine) = self.chain_engine("swap_stages") else {
             return;
         };
         engine.swap_stages(a, b);
+        self.repair_if_stale();
     }
 
     fn set_ir(&self, name: &str) {
@@ -224,6 +389,7 @@ impl ParamBackend for PluginBackend {
     }
 
     fn set_ir_bypass(&self, bypassed: bool) {
+        self.lock_sync().ir_bypass = Some(Pending::new(bypassed));
         if let Some(engine) = self.engine() {
             engine.set_ir_bypass(bypassed);
         } else {
@@ -234,6 +400,7 @@ impl ParamBackend for PluginBackend {
     }
 
     fn set_ir_gain(&self, gain: f32) {
+        self.lock_sync().ir_gain = Some(Pending::new(gain));
         if let Some(engine) = self.engine() {
             engine.set_ir_gain(gain);
         } else {
@@ -285,6 +452,9 @@ impl ParamBackend for PluginBackend {
         let param = &self.params.preset_idx;
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let idx = index as i32;
+        // On every write, so the echo always stands for the latest pick.
+        self.shared_state.arm_preset_echo(idx);
+        self.lock_sync().preset_idx = Some(Pending::new(idx));
         self.notify_host_param_changed(param.as_ptr(), param.preview_normalized(idx));
     }
 
@@ -349,11 +519,32 @@ impl ParamBackend for PluginBackend {
     }
 
     fn persist_chain_state(&self, stages: &[StageConfig]) {
-        // Store in SharedState for editor close/reopen within same session
-        self.shared_state.store_gui_stages(stages);
-        // Store in nice-plug persist field for DAW project save/restore
-        // Not a host load, so this must not bump the chain generation.
-        self.params.chain_state.store_from_editor(stages);
+        // A stale editor must not write its old chain back over what plays.
+        let seen = self.seen_revision.load(Ordering::Acquire);
+        if !self.params.chain_state.store_from_editor(stages, seen) {
+            log::debug!("GUI chain write refused: the chain changed under the editor");
+            self.repair_chain();
+            return;
+        }
         self.mark_state_dirty();
     }
+}
+
+/// `stages` as an engine chain at `sample_rate`, bypass flags included.
+fn build_chain(stages: &[StageConfig], sample_rate: f32) -> AmplifierChain {
+    let mut chain = AmplifierChain::new();
+    for cfg in stages {
+        chain.add_stage(cfg.to_runtime(sample_rate));
+    }
+    for (i, cfg) in stages.iter().enumerate() {
+        if cfg.bypassed() {
+            chain.set_bypassed(i, true);
+        }
+    }
+    chain
+}
+
+/// IR gains equal after the normalised round trip through the host.
+pub fn gains_match(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 1e-4 * a.abs().max(b.abs()).max(1.0)
 }

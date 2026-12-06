@@ -10,14 +10,18 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 /// Persist key of the stage chain. Unchanged since chain persistence shipped.
 pub const CHAIN_STATE_KEY: &str = "chain_state";
 
-/// The persisted stage chain, plus a counter bumped by every host state load.
+/// The chain that plays: `Some` stages, or `None` for the preset at `preset_idx`.
 ///
 /// Nested into `RustortionParams` so the derive calls `deserialize_fields` after
 /// every `#[persist]` field of the load is written; the bump therefore follows them.
+/// The mutex is a leaf lock: nothing else is ever locked while it is held.
 #[derive(Default)]
 pub struct PersistedChain {
     stages: Mutex<Option<Vec<StageConfig>>>,
+    /// Host state loads so far.
     generation: AtomicU64,
+    /// Changes not made by the editor (loads included). Bumped under `stages`' lock.
+    revision: AtomicU64,
 }
 
 impl PersistedChain {
@@ -30,19 +34,61 @@ impl PersistedChain {
         self.generation.load(Ordering::Acquire)
     }
 
+    /// Number of changes the editor did not make. One atomic load.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
     /// The chain as last loaded by the host or written by the editor.
     pub fn get(&self) -> Option<Vec<StageConfig>> {
         self.lock().clone()
     }
 
-    /// Editor write: persists the chain without counting as a host load.
-    pub fn store_from_editor(&self, stages: &[StageConfig]) {
-        *self.lock() = Some(stages.to_vec());
+    /// The chain and the revision it belongs to, read under one lock.
+    pub fn get_with_revision(&self) -> (Option<Vec<StageConfig>>, u64) {
+        let guard = self.lock();
+        (guard.clone(), self.revision())
+    }
+
+    /// Editor write, made only if nothing else changed the chain since the editor saw
+    /// `seen_revision`. Not a host load. True if written.
+    pub fn store_from_editor(&self, stages: &[StageConfig], seen_revision: u64) -> bool {
+        let stages = Some(stages.to_vec());
+        let mut guard = self.lock();
+        if self.revision() != seen_revision {
+            return false;
+        }
+        *guard = stages;
+        true
+    }
+
+    /// A host preset change: the preset at `preset_idx` plays from now on. Yields (false)
+    /// to a host load that landed after `generation` was read; its restore follows.
+    pub fn clear_for_preset(&self, generation: u64) -> bool {
+        let mut guard = self.lock();
+        if self.generation() != generation {
+            return false;
+        }
+        *guard = None;
+        // Bumped before the guard drops, so a snapshot never pairs the old chain with it.
+        self.revision.fetch_add(1, Ordering::AcqRel);
+        drop(guard);
+        true
+    }
+
+    /// Record a change the editor did not make to what plays around the chain (cabinet,
+    /// pitch, filters), so an open editor re-reads it.
+    pub fn mark_changed(&self) {
+        let _guard = self.lock();
+        self.revision.fetch_add(1, Ordering::AcqRel);
     }
 
     fn load_from_host(&self, stages: Option<Vec<StageConfig>>) {
-        *self.lock() = stages;
-        self.generation.fetch_add(1, Ordering::Release);
+        let mut guard = self.lock();
+        *guard = stages;
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.revision.fetch_add(1, Ordering::AcqRel);
+        drop(guard);
     }
 }
 
@@ -90,18 +136,6 @@ unsafe impl Params for PersistedChain {
 #[must_use]
 pub const fn host_load_pending(generation: u64, applied: u64) -> bool {
     generation != applied
-}
-
-/// The chain an activation restores; `None` means load the preset at `preset_idx`.
-///
-/// After a host load the loaded chain wins, even when it is `None`. Otherwise the
-/// editor's in-session chain wins over the persisted one.
-pub fn activation_stages<T>(loaded: bool, session: Option<T>, persisted: Option<T>) -> Option<T> {
-    if loaded {
-        persisted
-    } else {
-        session.or(persisted)
-    }
 }
 
 /// What `process()` must queue this block.
@@ -158,6 +192,11 @@ mod tests {
             .collect()
     }
 
+    /// An editor write made by an editor that is up to date.
+    fn editor_store(chain: &PersistedChain, stages: &[StageConfig]) {
+        assert!(chain.store_from_editor(stages, chain.revision()));
+    }
+
     fn levels(stages: &[StageConfig]) -> Vec<(f32, bool)> {
         stages
             .iter()
@@ -173,7 +212,7 @@ mod tests {
         let chain = PersistedChain::default();
         assert_eq!(chain.generation(), 0);
 
-        chain.store_from_editor(&two_stages());
+        editor_store(&chain, &two_stages());
         assert_eq!(chain.generation(), 0);
         assert_eq!(levels(&chain.get().unwrap()), [(0.5, false), (2.0, true)]);
 
@@ -181,7 +220,7 @@ mod tests {
         assert_eq!(chain.generation(), 1);
         assert_eq!(chain.get().map(|s| s.len()), Some(0));
 
-        chain.store_from_editor(&two_stages());
+        editor_store(&chain, &two_stages());
         assert_eq!(chain.generation(), 1);
     }
 
@@ -190,10 +229,10 @@ mod tests {
         let chain = PersistedChain::default();
         assert_eq!(chain.serialize_fields(), fields(Some("null")));
 
-        chain.store_from_editor(&[]);
+        editor_store(&chain, &[]);
         assert_eq!(chain.serialize_fields(), fields(Some("[]")));
 
-        chain.store_from_editor(&two_stages());
+        editor_store(&chain, &two_stages());
         assert_eq!(chain.serialize_fields(), fields(Some(TWO_STAGES_JSON)));
     }
 
@@ -215,7 +254,7 @@ mod tests {
     #[test]
     fn absent_key_loads_none_and_still_bumps() {
         let chain = PersistedChain::default();
-        chain.store_from_editor(&two_stages());
+        editor_store(&chain, &two_stages());
         chain.deserialize_fields(&fields(None));
         assert!(chain.get().is_none());
         assert_eq!(chain.generation(), 1);
@@ -227,33 +266,84 @@ mod tests {
     }
 
     #[test]
-    fn activation_prefers_the_loaded_chain_after_a_host_load() {
-        assert_eq!(
-            activation_stages(true, Some("session"), Some("loaded")),
-            Some("loaded")
-        );
-        // A loaded null chain must not resurrect the session chain.
-        assert_eq!(activation_stages(true, Some("session"), None), None);
+    fn an_editor_write_is_refused_after_a_change_it_did_not_see() {
+        let chain = PersistedChain::default();
+        let seen = chain.revision();
+        chain.deserialize_fields(&fields(Some(r#"[{"Level":{"gain":0.25}}]"#)));
+        assert!(!chain.store_from_editor(&two_stages(), seen));
+        assert_eq!(levels(&chain.get().unwrap()), [(0.25, false)]);
+
+        let seen = chain.revision();
+        assert!(chain.clear_for_preset(chain.generation()));
+        assert!(!chain.store_from_editor(&two_stages(), seen));
+        assert!(chain.get().is_none());
+
+        let seen = chain.revision();
+        chain.mark_changed();
+        assert!(!chain.store_from_editor(&two_stages(), seen));
+        assert!(chain.store_from_editor(&two_stages(), chain.revision()));
+        assert_eq!(levels(&chain.get().unwrap()), [(0.5, false), (2.0, true)]);
     }
 
     #[test]
-    fn activation_prefers_the_session_chain_otherwise() {
-        assert_eq!(
-            activation_stages(false, Some("session"), Some("persisted")),
-            Some("session")
-        );
-        assert_eq!(
-            activation_stages(false, None, Some("persisted")),
-            Some("persisted")
-        );
+    fn a_preset_clear_yields_to_a_host_load_that_landed_meanwhile() {
+        let chain = PersistedChain::default();
+        editor_store(&chain, &two_stages());
+        let generation = chain.generation();
+        chain.deserialize_fields(&fields(Some(r#"[{"Level":{"gain":0.25}}]"#)));
+        assert!(!chain.clear_for_preset(generation));
+        assert_eq!(levels(&chain.get().unwrap()), [(0.25, false)]);
     }
 
     #[test]
-    fn activation_falls_back_to_the_preset_with_no_chain() {
-        assert_eq!(activation_stages::<&str>(false, None, None), None);
-        assert_eq!(activation_stages::<&str>(true, None, None), None);
+    fn a_preset_clear_bumps_the_revision_and_not_the_generation() {
+        let chain = PersistedChain::default();
+        editor_store(&chain, &two_stages());
+        let (generation, revision) = (chain.generation(), chain.revision());
+        assert!(chain.clear_for_preset(generation));
+        assert!(chain.get().is_none());
+        assert_eq!(
+            chain.generation(),
+            generation,
+            "a bump would queue RestoreHostState"
+        );
+        assert_eq!(chain.revision(), revision + 1);
+        // Serialised as a chainless state, exactly as before.
+        assert_eq!(chain.serialize_fields(), fields(Some("null")));
     }
 
+    #[test]
+    fn a_snapshot_never_pairs_a_chain_with_another_revision() {
+        // Load k stores gain k and is revision k, so a torn read shows up as a mismatch.
+        const LOADS: u16 = 3000;
+        let chain = std::sync::Arc::new(PersistedChain::default());
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let (chain, done) = (chain.clone(), done.clone());
+            std::thread::spawn(move || {
+                let mut torn = 0_u32;
+                while !done.load(Ordering::Acquire) {
+                    if let (Some(stages), revision) = chain.get_with_revision() {
+                        let gain = levels(&stages)[0].0;
+                        torn += u32::from(
+                            gain.to_bits() != f32::from(u16::try_from(revision).unwrap()).to_bits(),
+                        );
+                    }
+                }
+                torn
+            })
+        };
+        for k in 1..=LOADS {
+            let json = format!(r#"[{{"Level":{{"gain":{k}}}}}]"#);
+            chain.deserialize_fields(&fields(Some(&json)));
+        }
+        done.store(true, Ordering::Release);
+        assert_eq!(
+            reader.join().unwrap(),
+            0,
+            "snapshots paired a chain with another revision"
+        );
+    }
     #[test]
     fn a_new_generation_restores_and_swallows_a_preset_change() {
         assert_eq!(block_action(2, 1, 5, 3), BlockAction::RestoreHostState);
