@@ -18,73 +18,67 @@ impl std::fmt::Display for FilterType {
     }
 }
 
+/// First-order TPT (zero-delay-feedback) one-pole: the bilinear transform of
+/// an analog RC with `g = tan(π·fc/fs)` prewarping, so −3 dB lands exactly on `cutoff`.
 pub struct FilterStage {
     filter_type: FilterType,
     cutoff: f32,
-    alpha: f32,
-    prev_input: f32,
-    prev_output: f32,
+    /// `g / (1 + g)`, the TPT integrator gain.
+    coeff: f32,
+    /// Trapezoidal integrator state.
+    state: f32,
     sample_rate: f32,
 }
 
 impl FilterStage {
-    /// Minimum cutoff frequency to avoid division-by-zero in the RC calculation.
-    /// 0.1 Hz makes a highpass effectively a passthrough.
+    /// Minimum cutoff frequency; 0.1 Hz makes a highpass effectively a passthrough.
     const MIN_CUTOFF_HZ: f32 = 0.1;
+    /// Highest cutoff as a fraction of the rate; `tan` diverges at Nyquist.
+    const MAX_CUTOFF_RATIO: f32 = 0.49;
 
-    fn compute_alpha(filter_type: FilterType, cutoff: f32, sample_rate: f32) -> f32 {
-        let rc = 1.0 / (2.0 * PI * cutoff.max(Self::MIN_CUTOFF_HZ));
-        let dt = 1.0 / sample_rate;
-        match filter_type {
-            FilterType::Highpass => rc / (rc + dt),
-            FilterType::Lowpass => dt / (rc + dt),
+    fn compute_coeff(cutoff: f32, sample_rate: f32) -> f32 {
+        // A non-positive or non-finite rate would make `tan` NaN; a zero gain
+        // keeps the output finite instead (LP silent, HP passthrough).
+        if !(sample_rate.is_finite() && sample_rate > 0.0) {
+            return 0.0;
         }
+        let fc = cutoff
+            .min(Self::MAX_CUTOFF_RATIO * sample_rate)
+            .max(Self::MIN_CUTOFF_HZ);
+        let g = (PI * fc / sample_rate).tan();
+        g / (1.0 + g)
     }
 
     pub fn new(filter_type: FilterType, cutoff: f32, sample_rate: f32) -> Self {
-        let alpha = Self::compute_alpha(filter_type, cutoff, sample_rate);
-
         Self {
             filter_type,
             cutoff,
-            alpha,
-            prev_input: 0.0,
-            prev_output: 0.0,
+            coeff: Self::compute_coeff(cutoff, sample_rate),
+            state: 0.0,
             sample_rate,
         }
     }
 
-    // This recalculates alpha when cutoff changes
     fn update_coefficients(&mut self) {
-        self.alpha = Self::compute_alpha(self.filter_type, self.cutoff, self.sample_rate);
+        self.coeff = Self::compute_coeff(self.cutoff, self.sample_rate);
     }
 }
 
 impl Stage for FilterStage {
+    #[inline]
     fn process(&mut self, input: f32) -> f32 {
+        let v = (input - self.state) * self.coeff;
+        let lowpass = v + self.state;
+        self.state = lowpass + v;
         match self.filter_type {
-            FilterType::Highpass => {
-                // First-order highpass filter
-                let output = self.alpha * (self.prev_output + input - self.prev_input);
-                self.prev_input = input;
-                self.prev_output = output;
-                output
-            }
-            FilterType::Lowpass => {
-                // First-order lowpass filter
-                let output = self
-                    .alpha
-                    .mul_add(input - self.prev_output, self.prev_output);
-                self.prev_output = output;
-                output
-            }
+            FilterType::Lowpass => lowpass,
+            FilterType::Highpass => input - lowpass,
         }
     }
 
-    /// Clears the one-sample input/output memory of the first-order section.
+    /// Clears the integrator state of the first-order section.
     fn reset(&mut self) {
-        self.prev_input = 0.0;
-        self.prev_output = 0.0;
+        self.state = 0.0;
     }
 
     fn set_parameter(&mut self, name: &str, value: f32) -> Result<(), &'static str> {
@@ -189,6 +183,89 @@ mod tests {
 
             // Cutoff is a parameter, not state.
             assert!((used.get_parameter("cutoff").unwrap() - 1_000.0).abs() < 1e-6);
+        }
+    }
+
+    /// |H(f)| of a filter, from the DFT of its measured impulse response.
+    fn measured_magnitude(impulse_response: &[f32], freq: f64, sr: f64) -> f64 {
+        let w = 2.0 * std::f64::consts::PI * freq / sr;
+        let (mut re, mut im) = (0.0_f64, 0.0_f64);
+        for (n, &h) in impulse_response.iter().enumerate() {
+            let phase = w * n as f64;
+            re += f64::from(h) * phase.cos();
+            im -= f64::from(h) * phase.sin();
+        }
+        re.hypot(im)
+    }
+
+    /// Frequency where the measured response crosses −3 dB (1/√2), by bisection.
+    fn measured_minus_3db_hz(filter_type: FilterType, cutoff: f32, sr: f32) -> f64 {
+        let mut filter = FilterStage::new(filter_type, cutoff, sr);
+        let ir: Vec<f32> = (0..65_536)
+            .map(|n| filter.process(if n == 0 { 1.0 } else { 0.0 }))
+            .collect();
+        let sr = f64::from(sr);
+        let target = std::f64::consts::FRAC_1_SQRT_2;
+        // Magnitude falls with frequency for LP and rises for HP.
+        let above = |f: f64| match filter_type {
+            FilterType::Lowpass => measured_magnitude(&ir, f, sr) > target,
+            FilterType::Highpass => measured_magnitude(&ir, f, sr) < target,
+        };
+        let (mut lo, mut hi) = (1.0_f64, sr * 0.499);
+        for _ in 0..50 {
+            let mid = 0.5 * (lo + hi);
+            if above(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    }
+
+    /// A27: the −3 dB point must land on the dialled cutoff at every common rate.
+    #[test]
+    fn minus_3db_point_matches_cutoff() {
+        let mut failures = Vec::new();
+        for sr in [44_100.0_f32, 48_000.0, 96_000.0] {
+            for fc in [100.0_f32, 1_000.0, 8_000.0, 15_000.0] {
+                if fc >= 0.45 * sr {
+                    continue;
+                }
+                for filter_type in [FilterType::Lowpass, FilterType::Highpass] {
+                    let measured = measured_minus_3db_hz(filter_type, fc, sr);
+                    let err = measured / f64::from(fc) - 1.0;
+                    let line = format!(
+                        "{filter_type:?} fc={fc} sr={sr}: −3 dB at {measured:.1} Hz ({:+.2}%)",
+                        err * 100.0
+                    );
+                    println!("{line}");
+                    if err.abs() > 0.03 {
+                        failures.push(line);
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// 20 kHz is above 0.49·fs at 32 kHz, so it clamps there instead of nearing `tan`'s pole.
+    #[test]
+    fn cutoff_above_clamp_lands_on_clamp() {
+        let sr = 32_000.0_f32;
+        let measured = measured_minus_3db_hz(FilterType::Lowpass, 20_000.0, sr);
+        let clamp = f64::from(0.49 * sr);
+        assert!(
+            (measured / clamp - 1.0).abs() < 0.01,
+            "expected −3 dB at {clamp:.1} Hz, measured {measured:.1} Hz"
+        );
+    }
+
+    #[test]
+    fn zero_sample_rate_stays_finite() {
+        for filter_type in [FilterType::Lowpass, FilterType::Highpass] {
+            let mut filter = FilterStage::new(filter_type, 8_000.0, 0.0);
+            assert!(filter.process(1.0).is_finite(), "{filter_type:?} at 0 Hz");
         }
     }
 
