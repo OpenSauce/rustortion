@@ -82,7 +82,8 @@ impl IrCabinetControl {
             .on_toggle(Message::IrBypassed);
 
         // Shown in dB over the same range as the plugin's host parameter; 0 dB is unity.
-        let gain_db = (20.0 * self.gain.log10()).clamp(IR_GAIN_MIN_DB, IR_GAIN_MAX_DB);
+        // `max(0.0)`: a negative gain from a hand-edited preset would otherwise show as NaN.
+        let gain_db = (20.0 * self.gain.max(0.0).log10()).clamp(IR_GAIN_MIN_DB, IR_GAIN_MAX_DB);
         let gain_label = format!("{}:", tr!(level));
         let gain_control = row![
             text(gain_label).width(Length::Fixed(80.0)),

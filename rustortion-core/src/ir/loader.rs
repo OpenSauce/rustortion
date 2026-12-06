@@ -21,6 +21,11 @@ const UNITY_BAND_HZ: (f32, f32) = (80.0, 5000.0);
 /// Samples below this fraction of the IR's peak count as silence when trimming.
 const SILENCE_RATIO: f32 = 1e-6;
 
+/// An IR whose in-band RMS response is below this share of its full-band RMS response is
+/// not a cab (a tone, a click), and level-matching it would apply a huge make-up gain.
+/// Real cab IRs sit well above 1.0.
+const MIN_BAND_SHARE: f32 = 0.25;
+
 /// Shortest FFT used to measure an IR's response; keeps the band well resolved for short IRs.
 const MIN_RESPONSE_FFT_LEN: usize = 16_384;
 
@@ -201,12 +206,18 @@ fn prepare_ir(samples: &[f32], sample_rate: usize) -> Result<Vec<f32>> {
         ir.pop();
     }
 
-    // An IR with nothing in the band would otherwise get an enormous make-up gain.
-    let energy = ir.iter().map(|x| x * x).sum::<f32>().sqrt();
+    // Measure at peak 1.0: squaring the samples of a very quiet file underflows f32.
+    let peak = peak_of(&ir);
+    for sample in &mut ir {
+        *sample /= peak;
+    }
+
+    // By Parseval this is the RMS response over the whole spectrum.
+    let full_band_gain = ir.iter().map(|x| x * x).sum::<f32>().sqrt();
     let band_gain = band_rms_gain(&ir, sample_rate)?;
-    if !band_gain.is_finite() || band_gain < energy * 1e-3 {
+    if !band_gain.is_finite() || band_gain < full_band_gain * MIN_BAND_SHARE {
         return Err(anyhow!(
-            "IR has no usable response between {} Hz and {} Hz",
+            "IR has too little response between {} Hz and {} Hz to be a cabinet",
             UNITY_BAND_HZ.0,
             UNITY_BAND_HZ.1
         ));
@@ -225,9 +236,13 @@ fn peak_of(samples: &[f32]) -> f32 {
 
 /// Drop the samples ahead of the first one above `SILENCE_RATIO` of the peak.
 fn skip_leading_silence(samples: &[f32]) -> Result<&[f32]> {
+    // Checked per sample: `f32::max` skips NaN, so the peak alone would miss it.
+    if samples.iter().any(|x| !x.is_finite()) {
+        return Err(anyhow!("IR contains invalid (non-finite) samples"));
+    }
     let peak = peak_of(samples);
-    if !peak.is_finite() || peak <= 0.0 {
-        return Err(anyhow!("IR is silent or contains invalid samples"));
+    if peak <= 0.0 {
+        return Err(anyhow!("IR is silent"));
     }
 
     let threshold = peak * SILENCE_RATIO;
@@ -487,24 +502,25 @@ mod tests {
     /// Resampling must not shift the IR later (latency) or drop its tail.
     #[test]
     fn resample_keeps_timing_and_length() -> anyhow::Result<()> {
-        let mut input = vec![0.0_f32; 1000];
+        // Longer than `RESAMPLE_CHUNK`, so the multi-chunk path real IRs take is covered.
+        let mut input = vec![0.0_f32; 5000];
         input[100] = 1.0;
+        input[3000] = -1.0;
         let output = resample(&input, 44_100, 48_000)?;
 
-        let peak_at = output
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
-            .map(|(i, _)| i)
-            .unwrap();
-        // 100 * 48000 / 44100 = 108.8
+        let peak_near = |centre: usize| {
+            (centre - 20..centre + 20)
+                .max_by(|&a, &b| output[a].abs().total_cmp(&output[b].abs()))
+                .unwrap()
+        };
+        // 100 * 48000 / 44100 = 108.8 and 3000 * 48000 / 44100 = 3265.3
+        let (first, second) = (peak_near(109), peak_near(3265));
+        assert!((108..=110).contains(&first), "impulse moved to {first}");
+        assert!((3264..=3266).contains(&second), "impulse moved to {second}");
+        assert!(output[second] < 0.0, "polarity lost");
+        // 5000 * 48000 / 44100 = 5442.2
         assert!(
-            (108..=110).contains(&peak_at),
-            "impulse moved to sample {peak_at}"
-        );
-        // 1000 * 48000 / 44100 = 1088.4
-        assert!(
-            (1088..=1089).contains(&output.len()),
+            (5442..=5443).contains(&output.len()),
             "length {}",
             output.len()
         );
@@ -581,6 +597,59 @@ mod tests {
         let loader = IrLoader::new(tmp.path(), 48_000)?;
         assert_eq!(loader.available_ir_names(), vec!["loud.WAV"]);
         Ok(())
+    }
+
+    /// Squaring the samples of a very quiet file underflows f32; measured at
+    /// that scale the response read as zero and the IR came out as `inf`.
+    #[test]
+    fn very_quiet_ir_loads_at_unity() {
+        let (_tmp, loader) = loader_at(48_000);
+        let quiet: Vec<f32> = cab_ir(48_000).iter().map(|s| s * 1e-25).collect();
+        let ir = loader
+            .load_ir_from_bytes(&wav_bytes(&quiet, 48_000))
+            .unwrap();
+
+        assert!(ir.iter().all(|s| s.is_finite()), "non-finite coefficients");
+        let gain_db = db(band_rms_gain(&ir, 48_000));
+        assert!(gain_db.abs() < 0.2, "in-band gain {gain_db:+.2} dB");
+    }
+
+    /// Not a cab: level-matching this would put ~+40 dB on its 10 kHz ring.
+    #[test]
+    fn out_of_band_file_is_rejected() {
+        let (_tmp, loader) = loader_at(48_000);
+        let tone: Vec<f32> = (0..2400)
+            .map(|n| {
+                let t = n as f32 / 48_000.0;
+                (-t / 0.005).exp() * (std::f32::consts::TAU * 10_000.0 * t).cos()
+            })
+            .collect();
+        assert!(
+            loader
+                .load_ir_from_bytes(&wav_bytes(&tone, 48_000))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn single_sample_ir_is_a_unity_passthrough() {
+        let (_tmp, loader) = loader_at(48_000);
+        let ir = loader
+            .load_ir_from_bytes(&wav_bytes(&[0.0, 0.5, 0.0, 0.0], 48_000))
+            .unwrap();
+        assert_eq!(ir.len(), 1);
+        assert!((ir[0] - 1.0).abs() < 1e-4, "got {}", ir[0]);
+    }
+
+    #[test]
+    fn non_finite_samples_are_rejected_as_invalid() {
+        let (_tmp, loader) = loader_at(48_000);
+        let mut samples = cab_ir(48_000);
+        samples[10] = f32::NAN;
+        let err = loader
+            .load_ir_from_bytes(&wav_bytes(&samples, 48_000))
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid"), "{err}");
     }
 
     #[test]

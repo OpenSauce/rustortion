@@ -173,6 +173,22 @@ mod tests {
         assert!((config.lp_cutoff - expected.lp_cutoff).abs() < f32::EPSILON);
     }
 
+    /// The id must not be `ir_gain`: hosts would restore old make-up values onto it.
+    #[test]
+    fn cab_level_is_a_fresh_param_at_unity() {
+        let params = RustortionParams::default();
+        let ids: Vec<String> = params.param_map().into_iter().map(|(id, ..)| id).collect();
+        assert!(ids.iter().any(|id| id == "ir_level"), "{ids:?}");
+        assert!(!ids.iter().any(|id| id == "ir_gain"), "{ids:?}");
+        assert!((params.ir_gain.value() - 1.0).abs() < f32::EPSILON);
+        assert!(
+            (params.ir_gain.preview_plain(1.0) - util::db_to_gain(IR_GAIN_MAX_DB)).abs() < 1e-4
+        );
+        assert!(
+            (params.ir_gain.preview_plain(0.0) - util::db_to_gain(IR_GAIN_MIN_DB)).abs() < 1e-4
+        );
+    }
+
     #[test]
     fn saved_ir_takes_precedence_over_the_preset() {
         let params = RustortionParams::default();
