@@ -2447,4 +2447,115 @@ mod tests {
             plugin.deactivate();
         }
     }
+
+    // --- PS-2 benches: `--release --ignored --exact`, with XDG_CONFIG_HOME under the build slot ---
+
+    fn bench_config(sample_rate: f32) -> BufferConfig {
+        BufferConfig {
+            sample_rate,
+            min_buffer_size: None,
+            max_buffer_size: 512,
+            process_mode: ProcessMode::Realtime,
+        }
+    }
+
+    /// A 5 s decaying-noise IR as a 32-bit float WAV (the loader's length limit).
+    fn write_float_wav(path: &std::path::Path, sample_rate: u32, channels: u16) {
+        let frames = sample_rate * 5;
+        let mut data = Vec::with_capacity(frames as usize * usize::from(channels) * 4);
+        let mut seed: u32 = 0x1234_5678;
+        #[allow(clippy::cast_precision_loss)]
+        for i in 0..frames {
+            let decay = (-(i as f32) / (sample_rate as f32 * 0.05)).exp();
+            for _ in 0..channels {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = (seed >> 8) as f32 / (1 << 24) as f32 - 0.5;
+                data.extend_from_slice(&(noise * decay).to_le_bytes());
+            }
+        }
+        let block_align = channels * 4;
+        let mut wav = Vec::with_capacity(44 + data.len());
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + u32::try_from(data.len()).unwrap()).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&3_u16.to_le_bytes()); // IEEE float
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * u32::from(block_align)).to_le_bytes());
+        wav.extend_from_slice(&block_align.to_le_bytes());
+        wav.extend_from_slice(&32_u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&u32::try_from(data.len()).unwrap().to_le_bytes());
+        wav.extend_from_slice(&data);
+        std::fs::write(path, wav).unwrap();
+    }
+
+    fn median(mut times: Vec<std::time::Duration>) -> std::time::Duration {
+        times.sort();
+        times[times.len() / 2]
+    }
+
+    #[test]
+    #[ignore = "benchmark: run alone, --release --exact, XDG_CONFIG_HOME set"]
+    fn bench_activation_nam_folder() {
+        let mut plugin = RustortionPlugin::default();
+        let probe = ActivateProbe::default();
+        let mut times = Vec::new();
+        for _ in 0..6 {
+            let start = std::time::Instant::now();
+            assert!(plugin.activate_with(
+                &bench_config(SR),
+                &probe,
+                RustortionPlugin::load_resources
+            ));
+            times.push(start.elapsed());
+            plugin.deactivate();
+        }
+        println!(
+            "PS2-BENCH activation: {} NAM model(s); activation 1 = {:?}; activations 2-6 = {:?}",
+            rustortion_core::nam::registry::available_names().len(),
+            times[0],
+            &times[1..]
+        );
+    }
+
+    #[test]
+    #[ignore = "benchmark: --release, XDG_CONFIG_HOME set"]
+    fn bench_ir_pick_gui_time() {
+        let ir_dir = dirs::config_dir()
+            .unwrap()
+            .join("rustortion")
+            .join("impulse_responses");
+        std::fs::create_dir_all(&ir_dir).unwrap();
+        write_float_wav(&ir_dir.join("ps2_worst_192k.wav"), 192_000, 2);
+        write_float_wav(&ir_dir.join("ps2_worst_44k.wav"), 44_100, 2);
+        let cases = [
+            (48_000.0, "Science Amplification/Bass/2x15/15PR400/SM57.wav"),
+            (48_000.0, "ps2_worst_192k.wav"),
+            (192_000.0, "ps2_worst_44k.wav"),
+        ];
+        for (rate, name) in cases {
+            let mut plugin = plugin_with_params(0, 0);
+            let probe = ActivateProbe::default();
+            let dir = ir_dir.clone();
+            assert!(plugin.activate_with(&bench_config(rate), &probe, move |p| {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let loader = IrLoader::new(&dir, rate as usize).unwrap();
+                *p.shared.ir_loader.lock().unwrap() = Some(Arc::new(loader));
+            }));
+            let backend = gui_backend(&plugin);
+            let mut gui = Vec::new();
+            for _ in 0..5 {
+                let start = std::time::Instant::now();
+                backend.set_ir(name);
+                gui.push(start.elapsed());
+            }
+            println!(
+                "PS2-BENCH ir pick @ {rate} Hz host, {name}: GUI thread median {:?}",
+                median(gui)
+            );
+            plugin.deactivate();
+        }
+    }
 }
