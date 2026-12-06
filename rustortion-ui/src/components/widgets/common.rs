@@ -1,9 +1,15 @@
+use std::sync::LazyLock;
+
+use crate::font::{Icon, icon};
 use crate::messages::Message;
 use crate::tr;
+use iced::theme::{Palette, palette};
+use iced::widget::text::Wrapping;
 use iced::widget::{
-    Space, button, column, container, pick_list, row, rule, slider, text, tooltip, vertical_slider,
+    Space, button, column, container, pick_list, row, rule, slider, text, themer, tooltip,
+    vertical_slider,
 };
-use iced::{Alignment, Color, Element, Length};
+use iced::{Alignment, Color, Element, Length, Theme};
 
 // ── Text sizes ──────────────────────────────────────────────────────────────
 pub const TEXT_SIZE_SECTION_TITLE: f32 = 18.0;
@@ -83,7 +89,7 @@ pub fn labeled_vertical_slider<'a, F: 'a + Fn(f32) -> Message>(
 pub fn icon_button(
     icon: &str,
     message: Option<Message>,
-    style: fn(&iced::Theme, button::Status) -> iced::widget::button::Style,
+    style: fn(&Theme, button::Status) -> button::Style,
 ) -> Element<'_, Message> {
     let btn = button(text(icon))
         .width(Length::Fixed(ICON_BUTTON_WIDTH))
@@ -106,80 +112,228 @@ pub struct StageViewState {
     pub bypassed: bool,
 }
 
-fn stage_header<'a>(
-    stage_name: &'a str,
+// ── Card surface and bypass dimming (Design A K-1, K-5) ─────────────────────
+
+/// Share of a colour kept when dimmed; the rest is the card surface (K-5).
+const DIM_CONTENT_SHARE: f32 = 0.45;
+
+/// The card fill (K-1): `background.weaker`.
+fn card_surface(theme: &Theme) -> Color {
+    theme.extended_palette().background.weaker.color
+}
+
+/// The card border colour (K-1): `background.strong`.
+fn card_border(theme: &Theme) -> Color {
+    theme.extended_palette().background.strong.color
+}
+
+/// K-1 surface shared by stage cards, link rows and section containers.
+fn card_style(theme: &Theme) -> container::Style {
+    container::Style::default()
+        .background(card_surface(theme))
+        .border(
+            iced::Border::default()
+                .color(card_border(theme))
+                .width(1.0)
+                .rounded(BORDER_RADIUS_CARD),
+        )
+}
+
+/// `color` drawn at 45 % over the card surface, alpha kept.
+fn dim_color(color: Color, surface: Color) -> Color {
+    let mix = |c: f32, s: f32| c.mul_add(DIM_CONTENT_SHARE, s * (1.0 - DIM_CONTENT_SHARE));
+    Color {
+        r: mix(color.r, surface.r),
+        g: mix(color.g, surface.g),
+        b: mix(color.b, surface.b),
+        a: color.a,
+    }
+}
+
+/// `base` with every palette colour dimmed towards its card surface (K-5).
+///
+/// The extended palette is the base's, dimmed pair by pair: regenerating it from the dimmed
+/// palette would push pair texts (pick lists, button labels) back to full contrast.
+pub fn dim_theme(base: &Theme) -> Theme {
+    let surface = card_surface(base);
+    let dim = |c: Color| dim_color(c, surface);
+    let p = base.palette();
+    let ext = *base.extended_palette();
+    Theme::custom_with_fn(
+        format!("{base} (bypassed)"),
+        Palette {
+            background: dim(p.background),
+            text: dim(p.text),
+            primary: dim(p.primary),
+            success: dim(p.success),
+            warning: dim(p.warning),
+            danger: dim(p.danger),
+        },
+        move |_| dim_extended(&ext, surface),
+    )
+}
+
+fn dim_extended(e: &palette::Extended, surface: Color) -> palette::Extended {
+    let pair = |p: palette::Pair| palette::Pair {
+        color: dim_color(p.color, surface),
+        text: dim_color(p.text, surface),
+    };
+    let b = &e.background;
+    // Primary, Secondary, Success, Warning and Danger share the base/weak/strong shape.
+    macro_rules! trio {
+        ($ty:ident, $field:ident) => {
+            palette::$ty {
+                base: pair(e.$field.base),
+                weak: pair(e.$field.weak),
+                strong: pair(e.$field.strong),
+            }
+        };
+    }
+    palette::Extended {
+        background: palette::Background {
+            base: pair(b.base),
+            weakest: pair(b.weakest),
+            weaker: pair(b.weaker),
+            weak: pair(b.weak),
+            neutral: pair(b.neutral),
+            strong: pair(b.strong),
+            stronger: pair(b.stronger),
+            strongest: pair(b.strongest),
+        },
+        primary: trio!(Primary, primary),
+        secondary: trio!(Secondary, secondary),
+        success: trio!(Success, success),
+        warning: trio!(Warning, warning),
+        danger: trio!(Danger, danger),
+        is_dark: e.is_dark,
+    }
+}
+
+/// Both hosts use Tokyo Night (F-4), so the dim theme is built once.
+static DIM_THEME: LazyLock<Theme> = LazyLock::new(|| dim_theme(&Theme::TokyoNight));
+
+/// `content` drawn through the dim theme; it stays interactive. The `text_color` makes
+/// unstyled labels dim too, which `Themer` would otherwise inherit from the parent.
+pub fn dimmed<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    themer(Some(DIM_THEME.clone()), content)
+        .text_color(|t| t.palette().text)
+        .into()
+}
+
+fn dimmed_if<'a>(dim: bool, content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    if dim { dimmed(content) } else { content.into() }
+}
+
+// ── Shared stage header (Design A K-2, K-3) ─────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeaderSlot {
+    Collapse,
+    Bypass,
+    Title,
+    MoveUp,
+    MoveDown,
+    Remove,
+}
+
+/// K-2: [▼/▶] [⏻] title · [↑] [↓] [×]. K-3 (NAM pane) drops the collapse button.
+const fn header_slots(collapsible: bool) -> &'static [HeaderSlot] {
+    use HeaderSlot::{Bypass, Collapse, MoveDown, MoveUp, Remove, Title};
+    if collapsible {
+        &[Collapse, Bypass, Title, MoveUp, MoveDown, Remove]
+    } else {
+        &[Bypass, Title, MoveUp, MoveDown, Remove]
+    }
+}
+
+/// iced's default relative line height.
+const DEFAULT_LINE_HEIGHT: f32 = 1.3;
+const POWER_GLYPH_SIZE: f32 = 24.0;
+
+fn bypass_button<'a>(idx: usize, bypassed: bool) -> Element<'a, Message> {
+    let style = if bypassed {
+        button::secondary
+    } else {
+        button::success
+    };
+    // Adwaita Mono's ⏻ is small at 16 px; enlarge it but keep the 16 px line box,
+    // so the button stays as tall as the other icon buttons.
+    let glyph = icon(Icon::Power)
+        .size(POWER_GLYPH_SIZE)
+        .line_height(text::LineHeight::Absolute(
+            (TEXT_SIZE_LABEL * DEFAULT_LINE_HEIGHT).into(),
+        ))
+        .width(Length::Fill)
+        .align_x(Alignment::Center);
+    tooltip(
+        button(glyph)
+            .width(Length::Fixed(ICON_BUTTON_WIDTH))
+            .padding([PADDING_SMALL, 0.0])
+            .style(style)
+            .on_press(Message::ToggleStageBypass(idx)),
+        tr!(stage_bypass_tooltip),
+        tooltip::Position::Bottom,
+    )
+    .into()
+}
+
+/// ↑/↓ are primary when the move is allowed, else secondary with no message.
+fn move_button(glyph: &str, message: Option<Message>) -> Element<'_, Message> {
+    match message {
+        Some(msg) => icon_button(glyph, Some(msg), button::primary),
+        None => icon_button(glyph, None, button::secondary),
+    }
+}
+
+fn header_slot<'a>(
+    slot: HeaderSlot,
+    title: &str,
     idx: usize,
     state: &StageViewState,
 ) -> Element<'a, Message> {
-    let header_text = format!("{} {}", stage_name, idx + 1);
+    match slot {
+        HeaderSlot::Collapse => icon_button(
+            if state.is_collapsed { "▶" } else { "▼" },
+            Some(Message::ToggleStageCollapse(idx)),
+            button::secondary,
+        ),
+        HeaderSlot::Bypass => bypass_button(idx, state.bypassed),
+        HeaderSlot::Title => dimmed_if(
+            state.bypassed,
+            text(title.to_owned())
+                .size(TEXT_SIZE_SECTION_TITLE)
+                .width(Length::Fill)
+                .wrapping(Wrapping::WordOrGlyph),
+        ),
+        HeaderSlot::MoveUp => {
+            move_button("↑", state.can_move_up.then_some(Message::MoveStageUp(idx)))
+        }
+        HeaderSlot::MoveDown => move_button(
+            "↓",
+            state.can_move_down.then_some(Message::MoveStageDown(idx)),
+        ),
+        HeaderSlot::Remove => icon_button("×", Some(Message::RemoveStage(idx)), button::danger),
+    }
+}
 
-    let collapse_icon = if state.is_collapsed { "▶" } else { "▼" };
-    let collapse_btn = icon_button(
-        collapse_icon,
-        Some(Message::ToggleStageCollapse(idx)),
-        iced::widget::button::secondary,
-    );
-
-    row![
-        collapse_btn,
-        stage_action_buttons(idx, state),
-        text(header_text)
-    ]
+/// The shared stage header: K-2 with `collapsible`, the K-3 NAM pane header without.
+/// Only the title dims when bypassed; the controls keep full contrast (K-5).
+pub fn stage_header<'a>(
+    title: &str,
+    idx: usize,
+    state: &StageViewState,
+    collapsible: bool,
+) -> Element<'a, Message> {
+    row(header_slots(collapsible)
+        .iter()
+        .map(|&slot| header_slot(slot, title, idx, state)))
     .spacing(SPACING_TIGHT)
     .align_y(Alignment::Center)
     .into()
 }
 
-/// The move up, move down, remove and bypass buttons shared by every stage row.
-fn stage_action_buttons<'a>(idx: usize, state: &StageViewState) -> Element<'a, Message> {
-    let move_up_btn = if state.can_move_up {
-        icon_button(
-            "↑",
-            Some(Message::MoveStageUp(idx)),
-            iced::widget::button::primary,
-        )
-    } else {
-        icon_button("↑", None, iced::widget::button::secondary)
-    };
-
-    let move_down_btn = if state.can_move_down {
-        icon_button(
-            "↓",
-            Some(Message::MoveStageDown(idx)),
-            iced::widget::button::primary,
-        )
-    } else {
-        icon_button("↓", None, iced::widget::button::secondary)
-    };
-
-    let remove_btn = icon_button(
-        "×",
-        Some(Message::RemoveStage(idx)),
-        iced::widget::button::danger,
-    );
-
-    let bypass_btn = tooltip(
-        icon_button(
-            "⏻",
-            Some(Message::ToggleStageBypass(idx)),
-            if state.bypassed {
-                iced::widget::button::secondary
-            } else {
-                iced::widget::button::success
-            },
-        ),
-        tr!(stage_bypass_tooltip),
-        iced::widget::tooltip::Position::Bottom,
-    );
-
-    row![move_up_btn, move_down_btn, remove_btn, bypass_btn]
-        .spacing(SPACING_TIGHT)
-        .align_y(Alignment::Center)
-        .into()
-}
-
-/// A stage drawn as one row with no body: the usual move/remove/bypass buttons, a label,
-/// and a button that opens its editor elsewhere.
+/// A stage drawn as one row with no body: [⏻] label [Open] [↑] [↓] [×], indented by
+/// the collapse button's width so it lines up with the card headers.
 pub fn stage_link_row<'a>(
     label: String,
     idx: usize,
@@ -189,43 +343,43 @@ pub fn stage_link_row<'a>(
 ) -> Element<'a, Message> {
     let content = row![
         Space::new().width(ICON_BUTTON_WIDTH),
-        stage_action_buttons(idx, state),
-        text(label)
-            .width(Length::Fill)
-            .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+        bypass_button(idx, state.bypassed),
+        dimmed_if(
+            state.bypassed,
+            text(label)
+                .width(Length::Fill)
+                .wrapping(Wrapping::WordOrGlyph),
+        ),
         button(text(open_label))
             .on_press(on_open)
-            .style(iced::widget::button::secondary),
+            .style(button::secondary),
+        header_slot(HeaderSlot::MoveUp, "", idx, state),
+        header_slot(HeaderSlot::MoveDown, "", idx, state),
+        header_slot(HeaderSlot::Remove, "", idx, state),
     ]
     .spacing(SPACING_TIGHT)
     .align_y(Alignment::Center)
     .padding(PADDING_SMALL);
 
-    let opacity = if state.bypassed { 0.5 } else { 1.0 };
-
     container(content)
         .width(Length::Fill)
-        .style(move |theme: &iced::Theme| {
-            let bg = theme.palette().background;
-            container::Style::default()
-                .background(iced::Color::from_rgba(bg.r, bg.g, bg.b, opacity))
-                .border(iced::Border::default().rounded(BORDER_RADIUS_CARD))
-        })
+        .style(card_style)
         .into()
 }
 
+/// A stage card: the K-2 header, then the body unless collapsed (K-4). A bypassed
+/// card draws its body through the dim theme (K-5).
 pub fn stage_card<'a>(
     stage_name: &'a str,
     idx: usize,
     state: StageViewState,
     body: impl FnOnce() -> Element<'a, Message>,
 ) -> Element<'a, Message> {
-    let header = stage_header(stage_name, idx, &state);
-
-    let mut content = column![header].spacing(SPACING_TIGHT);
+    let title = format!("{} {}", stage_name, idx + 1);
+    let mut content = column![stage_header(&title, idx, &state, true)].spacing(SPACING_TIGHT);
 
     if !state.is_collapsed {
-        content = content.push(body());
+        content = content.push(dimmed_if(state.bypassed, body()));
     }
 
     let padding = if state.is_collapsed {
@@ -234,16 +388,9 @@ pub fn stage_card<'a>(
         PADDING_NORMAL
     };
 
-    let opacity = if state.bypassed { 0.5 } else { 1.0 };
-
     container(content.padding(padding))
         .width(Length::Fill)
-        .style(move |theme: &iced::Theme| {
-            let bg = theme.palette().background;
-            container::Style::default()
-                .background(iced::Color::from_rgba(bg.r, bg.g, bg.b, opacity))
-                .border(iced::Border::default().rounded(BORDER_RADIUS_CARD))
-        })
+        .style(card_style)
         .into()
 }
 
@@ -264,16 +411,12 @@ pub fn section_title(label: &str) -> Element<'_, Message> {
     .into()
 }
 
-/// Standard card container with themed background, rounded border, and padding.
+/// Standard card container: the K-1 card surface, with padding.
 pub fn section_container(content: Element<'_, Message>) -> Element<'_, Message> {
     container(content)
         .width(Length::Fill)
         .padding(PADDING_NORMAL)
-        .style(|theme: &iced::Theme| {
-            container::Style::default()
-                .background(theme.palette().background)
-                .border(iced::Border::default().rounded(BORDER_RADIUS_CARD))
-        })
+        .style(card_style)
         .into()
 }
 
@@ -295,4 +438,112 @@ where
     .spacing(SPACING_NORMAL)
     .align_y(Alignment::Center)
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(rgb: u32) -> Color {
+        let [_, r, g, b] = rgb.to_be_bytes();
+        Color::from_rgb8(r, g, b)
+    }
+
+    /// Within 1.5/255 per channel: the spec's hex values are rounded.
+    fn assert_close(actual: Color, expected: u32, what: &str) {
+        let e = hex(expected);
+        for (a, b) in [(actual.r, e.r), (actual.g, e.g), (actual.b, e.b)] {
+            assert!(
+                (a - b).abs() <= 1.5 / 255.0,
+                "{what}: {actual:?} is not #{expected:06x}"
+            );
+        }
+        assert!((actual.a - 1.0).abs() < f32::EPSILON, "{what}: alpha");
+    }
+
+    #[test]
+    fn tokyo_night_card_surface_and_border_are_the_k1_colours() {
+        // DESIGN.md K-1: surface #292b3e, border #3c3e5b.
+        assert_close(card_surface(&Theme::TokyoNight), 0x0029_2b3e, "surface");
+        assert_close(card_border(&Theme::TokyoNight), 0x003c_3e5b, "border");
+    }
+
+    #[test]
+    fn dim_theme_is_tokyo_night_at_45_percent_over_the_card_surface() {
+        // 0.45 × iced `Palette::TOKYO_NIGHT` + 0.55 × #292b3e, worked out by hand.
+        let p = DIM_THEME.palette();
+        assert_close(p.background, 0x0022_2433, "background");
+        assert_close(p.text, 0x005c_627f, "text");
+        assert_close(p.primary, 0x0029_6f86, "primary");
+        assert_close(p.success, 0x005e_7452, "success");
+        assert_close(p.warning, 0x007b_6651, "warning");
+        assert_close(p.danger, 0x0086_4d62, "danger");
+    }
+
+    #[test]
+    fn dim_theme_follows_its_base_theme() {
+        // Another base gives another palette, each colour 45 % of the way from its surface.
+        let base = Theme::Light;
+        let surface = card_surface(&base);
+        let (orig, dim) = (base.palette(), dim_theme(&base).palette());
+        assert_ne!(dim.text, DIM_THEME.palette().text);
+        for (o, d) in [(orig.text, dim.text), (orig.primary, dim.primary)] {
+            for (o, d, s) in [
+                (o.r, d.r, surface.r),
+                (o.g, d.g, surface.g),
+                (o.b, d.b, surface.b),
+            ] {
+                if (o - s).abs() > 0.05 {
+                    let share = (d - s) / (o - s);
+                    assert!((share - 0.45).abs() < 1e-3, "share {share}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dim_theme_dims_the_extended_pairs_too() {
+        // Pick list text and primary button labels come from extended pairs; they must dim
+        // like plain labels instead of being regenerated at full contrast.
+        let surface = hex(0x0029_2b3e);
+        let (orig, dim) = (
+            Theme::TokyoNight.extended_palette(),
+            DIM_THEME.extended_palette(),
+        );
+        for (o, d) in [
+            (orig.background.weak.text, dim.background.weak.text),
+            (orig.background.weak.color, dim.background.weak.color),
+            (orig.primary.base.text, dim.primary.base.text),
+            (orig.secondary.base.color, dim.secondary.base.color),
+        ] {
+            for (o, d, s) in [
+                (o.r, d.r, surface.r),
+                (o.g, d.g, surface.g),
+                (o.b, d.b, surface.b),
+            ] {
+                let expected = 0.45f32.mul_add(o, 0.55 * s);
+                assert!((d - expected).abs() <= 1.5 / 255.0, "{d} != {expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn card_header_is_collapse_bypass_title_then_move_and_remove() {
+        use HeaderSlot::{Bypass, Collapse, MoveDown, MoveUp, Remove, Title};
+        // K-2.
+        assert_eq!(
+            header_slots(true),
+            [Collapse, Bypass, Title, MoveUp, MoveDown, Remove]
+        );
+    }
+
+    #[test]
+    fn nam_pane_header_is_the_card_header_without_collapse() {
+        use HeaderSlot::{Bypass, MoveDown, MoveUp, Remove, Title};
+        // K-3: ⏻ left of the title, × right-most.
+        assert_eq!(
+            header_slots(false),
+            [Bypass, Title, MoveUp, MoveDown, Remove]
+        );
+    }
 }

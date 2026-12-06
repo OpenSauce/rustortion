@@ -24,10 +24,13 @@ PR (intended). On failure the fresh render of every scene is kept in `target/sce
 and the message names those paths with the expected and actual hashes. The HASHES were made on
 x86_64; whether aarch64 (tiny-skia's NEON path) gives the same bytes is unverified.
 
-Fonts: renders use the embedded Inter and iced's embedded faces only, so they are the same on
-every machine. A glyph Inter lacks (`⏻`, `▾`, `▸`) shows as a box here even where the real app
-finds it in a system font. The plugin editor installs no font, so plugin scenes show Inter where
-the shipped plugin shows the system sans-serif. To see what this machine's fonts give, write elsewhere:
+Fonts: renders use the embedded Inter, the embedded icon font (`assets/RustortionIcons.ttf`,
+family "Rustortion Icons": `⚙ ⏻ ▾ ▸`) and iced's embedded faces only, so they are the same on
+every machine. Glyphs drawn through `font::icon()` use the icon font; a bare `⏻ ▾ ▸` string set in
+Inter also falls back to it here, which a system without those glyphs may not do. The standalone
+loads both fonts. The plugin editor installs no font yet (T12b), so plugin scenes show Inter and the
+icons where the shipped plugin shows the system sans-serif and whatever icon glyphs the system has.
+To see what this machine's fonts give, write elsewhere:
 `render-scenes --system-fonts --out-dir target/scenes-system --all`.
 
 Known renderer difference: tiny-skia does not clip text that straddles the edge of a scrollable
