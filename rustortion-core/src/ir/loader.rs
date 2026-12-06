@@ -31,6 +31,10 @@ const MIN_RESPONSE_FFT_LEN: usize = 16_384;
 
 const RESAMPLE_CHUNK: usize = 1024;
 
+/// Source samples of resampler pre-ring kept ahead of the IR. Cutting it all off at the
+/// first sample bends the response by several dB; 8 samples is under 0.2 ms of latency.
+const RESAMPLE_PRE_RING: usize = 8;
+
 pub struct IrLoader {
     available_ir_paths: Vec<(String, PathBuf)>,
     ir_directory: PathBuf,
@@ -130,7 +134,10 @@ impl IrLoader {
                 "Resampling IR from {} Hz to {} Hz",
                 spec.sample_rate, self.target_sample_rate
             );
-            resample(mono, spec.sample_rate, self.target_sample_rate as u32)?
+            // Zeros ahead of the IR give the resampler room for its pre-ring.
+            let mut padded = vec![0.0; RESAMPLE_PRE_RING];
+            padded.extend_from_slice(mono);
+            resample(&padded, spec.sample_rate, self.target_sample_rate as u32)?
         } else {
             mono.to_vec()
         };
@@ -546,6 +553,30 @@ mod tests {
         assert_eq!(ir.len(), 48_000 * DEFAULT_MAX_IR_MS / 1000);
     }
 
+    /// Resampling must not change the cab. Cutting the resampler's pre-ring off
+    /// right at the IR's first sample cost several dB at some frequencies.
+    #[test]
+    fn resampled_ir_keeps_its_response() {
+        for (from, to) in [(48_000, 96_000), (44_100, 48_000), (96_000, 48_000)] {
+            let file = wav_bytes(&cab_ir(from), from);
+            let (_a, native_loader) = loader_at(from as usize);
+            let (_b, resampling_loader) = loader_at(to);
+            let native = native_loader.load_ir_from_bytes(&file).unwrap();
+            let resampled = resampling_loader.load_ir_from_bytes(&file).unwrap();
+
+            let worst_db = (0..=246)
+                .map(|i| 20.0_f64.mul_add(f64::from(i), 80.0))
+                .map(|hz| {
+                    db(gain_at(&resampled, hz, to) / gain_at(&native, hz, from as usize)).abs()
+                })
+                .fold(0.0, f64::max);
+            assert!(
+                worst_db < 0.3,
+                "{from} -> {to} Hz: response off by {worst_db:.2} dB"
+            );
+        }
+    }
+
     /// Silence ahead of the impulse is latency. Trimming it after resampling left
     /// most of it in, because the resampler's pre-ring is not silent.
     #[test]
@@ -559,9 +590,11 @@ mod tests {
             let ir = loader.load_ir_from_bytes(&file).unwrap();
             let peak = ir.iter().fold(0.0_f32, |m, x| m.max(x.abs()));
             let onset = ir.iter().position(|x| x.abs() > 0.1 * peak).unwrap();
+            // Nothing but the resampler's short pre-ring may precede the IR.
+            let onset_ms = onset as f32 * 1000.0 / sample_rate as f32;
             assert!(
-                onset <= 2,
-                "{sample_rate} Hz: IR starts {onset} samples late"
+                onset_ms < 0.25,
+                "{sample_rate} Hz: IR starts {onset_ms:.2} ms late"
             );
         }
     }
@@ -624,11 +657,10 @@ mod tests {
                 (-t / 0.005).exp() * (std::f32::consts::TAU * 10_000.0 * t).cos()
             })
             .collect();
-        assert!(
-            loader
-                .load_ir_from_bytes(&wav_bytes(&tone, 48_000))
-                .is_err()
-        );
+        let err = loader
+            .load_ir_from_bytes(&wav_bytes(&tone, 48_000))
+            .unwrap_err();
+        assert!(err.to_string().contains("cabinet"), "{err}");
     }
 
     #[test]
