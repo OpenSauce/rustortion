@@ -504,6 +504,25 @@ mod tests {
         whole.process_block(&mut reference);
         assert!(reference.iter().any(|&y| y.abs() > 1e-3), "model is silent");
 
+        // The pre-chunking path: one `process_buffer` call over the whole input.
+        let mut bare = config.build("fixture", &model, 48_000.0);
+        let wet_gain = bare.output_gain * bare.normalization_gain;
+        let mut unchunked: Vec<f32> = input.iter().map(|x| x * bare.input_gain).collect();
+        bare.model
+            .as_mut()
+            .expect("model")
+            .process_buffer(&mut unchunked);
+        for (x, &d) in unchunked.iter_mut().zip(&input) {
+            let wet = *x * wet_gain;
+            *x = bare.mix.mul_add(wet - d, d);
+        }
+        for (i, (r, u)) in reference.iter().zip(&unchunked).enumerate() {
+            assert!(
+                r.to_bits() == u.to_bits(),
+                "sample {i}: chunked {r} != single process_buffer {u}"
+            );
+        }
+
         for block in [1, 64, 511, 512, 513] {
             let mut stage = config.build("fixture", &model, 48_000.0);
             let mut got = input.clone();
