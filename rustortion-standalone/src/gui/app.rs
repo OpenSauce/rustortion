@@ -155,6 +155,7 @@ impl AmplifierApp {
             oversampling_factor,
             is_recording: false,
             nam_browser: NamBrowser::default(),
+            theme: rustortion_ui::theme::ColorTheme::default(),
         };
 
         Ok(Self {
@@ -186,8 +187,8 @@ impl AmplifierApp {
         }
     }
 
-    pub const fn theme(&self) -> Theme {
-        Theme::TokyoNight
+    pub fn theme(&self) -> Theme {
+        self.shared.iced_theme()
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
@@ -535,6 +536,7 @@ mod tests {
             oversampling_factor: 1,
             is_recording: false,
             nam_browser: NamBrowser::default(),
+            theme: rustortion_ui::theme::ColorTheme::default(),
         }
     }
 

@@ -1,15 +1,36 @@
 use iced::widget::{container, row, space, text};
-use iced::{Color, Element, Length};
+use iced::{Color, Element, Length, Theme};
 
-use crate::components::widgets::common::{
-    COLOR_ERROR, COLOR_INACTIVE, SPACING_NORMAL, TEXT_SIZE_INFO,
-};
+use crate::components::widgets::common::{SPACING_NORMAL, TEXT_SIZE_INFO};
 use crate::messages::Message;
+use crate::theme::{self, Palette, TYPE_META};
 use crate::tr;
 use rustortion_core::audio::peak_meter::PeakMeterInfo;
 
 const METER_WIDTH: f32 = 200.0;
-const METER_HEIGHT: f32 = 20.0;
+/// DS-1 §0: 4–6 px bars, no border.
+const METER_HEIGHT: f32 = 4.0;
+
+/// Which semantic colour a reading takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Level {
+    Quiet,
+    Normal,
+    Hot,
+    Over,
+}
+
+impl Level {
+    fn color(self, theme: &Theme) -> Color {
+        let p = Palette::of(theme);
+        match self {
+            Self::Quiet => p.meta,
+            Self::Normal => p.success,
+            Self::Hot => p.warning,
+            Self::Over => p.danger,
+        }
+    }
+}
 
 pub struct PeakMeterDisplay {
     info: PeakMeterInfo,
@@ -42,14 +63,12 @@ impl PeakMeterDisplay {
         let level_pct = ((self.info.peak_db + 60.0) / 60.0).clamp(0.0, 1.0);
         let level_width = METER_WIDTH * level_pct;
 
-        let color = if self.info.is_clipping {
-            Color::from_rgb(1.0, 0.0, 0.0) // bright red clip
+        let level = if self.info.is_clipping {
+            Level::Over
         } else if self.info.peak_db > -6.0 {
-            Color::from_rgb(1.0, 0.7, 0.0) // orange-yellow warning
-        } else if self.info.peak_db > -20.0 {
-            Color::from_rgb(0.0, 1.0, 0.0) // bright green
+            Level::Hot
         } else {
-            Color::from_rgb(0.0, 0.5, 0.0) // dim green
+            Level::Normal
         };
 
         let db_text = if self.info.peak_db > -100.0 {
@@ -59,39 +78,33 @@ impl PeakMeterDisplay {
         };
 
         let status_text = if self.info.is_clipping {
-            text("CLIP!")
-                .size(TEXT_SIZE_INFO)
-                .style(move |_: &iced::Theme| iced::widget::text::Style {
-                    color: Some(Color::from_rgb(1.0, 0.0, 0.0)),
-                })
+            text("CLIP!").size(TEXT_SIZE_INFO).style(theme::text_danger)
         } else {
-            text("")
-                .size(TEXT_SIZE_INFO)
-                .style(|theme: &iced::Theme| iced::widget::text::Style {
-                    color: Some(theme.palette().text),
-                })
+            text("").size(TEXT_SIZE_INFO)
         };
 
         let meter = container(
             container(space().width(level_width).height(METER_HEIGHT))
-                .style(move |_| container::Style::default().background(color)),
+                .style(move |t| container::Style::default().background(level.color(t))),
         )
         .width(Length::Fixed(METER_WIDTH))
         .height(Length::Fixed(METER_HEIGHT))
-        .style(|_| {
-            container::Style::default()
-                .background(Color::from_rgb(0.2, 0.2, 0.2))
-                .border(iced::Border::default().width(1).rounded(3))
-        });
+        .style(theme::track);
 
         row![
-            text(tr!(output)).width(Length::Fixed(75.0)),
+            text(tr!(output)).width(Length::Fixed(50.0)),
             meter,
             text(db_text)
-                .size(TEXT_SIZE_INFO)
-                .width(Length::Fixed(80.0))
-                .style(move |_: &iced::Theme| iced::widget::text::Style { color: Some(color) }),
-            status_text.width(Length::Fixed(50.0)),
+                .size(TYPE_META)
+                .width(Length::Fixed(60.0))
+                .style(move |t: &Theme| iced::widget::text::Style {
+                    color: Some(if level == Level::Normal {
+                        Palette::of(t).meta
+                    } else {
+                        level.color(t)
+                    }),
+                }),
+            status_text,
         ]
         .spacing(SPACING_NORMAL)
         .align_y(iced::Alignment::Center)
@@ -99,18 +112,18 @@ impl PeakMeterDisplay {
     }
 
     pub fn view_status(&self) -> Element<'_, Message> {
-        let xrun_color = if self.xrun_count > 0 {
-            COLOR_ERROR
+        let xrun_level = if self.xrun_count > 0 {
+            Level::Over
         } else {
-            COLOR_INACTIVE
+            Level::Quiet
         };
 
-        let cpu_color = if self.cpu_load > 80.0 {
-            Color::from_rgb(1.0, 0.0, 0.0)
+        let cpu_level = if self.cpu_load > 80.0 {
+            Level::Over
         } else if self.cpu_load > 50.0 {
-            Color::from_rgb(1.0, 0.7, 0.0)
+            Level::Hot
         } else {
-            COLOR_INACTIVE
+            Level::Quiet
         };
 
         let xrun_count = self.xrun_count;
@@ -118,14 +131,14 @@ impl PeakMeterDisplay {
 
         row![
             text(format!("{} {xrun_count}", tr!(xruns)))
-                .size(11)
-                .style(move |_: &iced::Theme| iced::widget::text::Style {
-                    color: Some(xrun_color),
+                .size(TYPE_META)
+                .style(move |t: &Theme| iced::widget::text::Style {
+                    color: Some(xrun_level.color(t)),
                 }),
             text(format!("{} {cpu_load:.0}%", tr!(cpu)))
-                .size(11)
-                .style(move |_: &iced::Theme| iced::widget::text::Style {
-                    color: Some(cpu_color),
+                .size(TYPE_META)
+                .style(move |t: &Theme| iced::widget::text::Style {
+                    color: Some(cpu_level.color(t)),
                 }),
         ]
         .spacing(SPACING_NORMAL)

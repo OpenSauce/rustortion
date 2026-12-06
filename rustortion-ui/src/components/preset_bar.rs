@@ -1,11 +1,20 @@
-use iced::widget::{button, container, pick_list, row, space, text, text_input};
+use iced::widget::{Button, button, container, row, space, text, text_input};
 use iced::{Alignment, Element, Length, Task};
 
 use crate::components::widgets::common::{
-    BORDER_RADIUS_CARD, PADDING_NORMAL, SPACING_NORMAL, SPACING_TIGHT,
+    BORDER_RADIUS_CARD, PADDING_NORMAL, SPACING_NORMAL, SPACING_TIGHT, TEXT_BUTTON_PADDING,
+    styled_pick_list,
 };
 use crate::messages::{Message, PresetGuiMessage, PresetMessage};
+use crate::theme;
 use crate::tr;
+
+/// A word button with no background at rest.
+fn word(label: &'static str) -> Button<'static, Message> {
+    button(text(label))
+        .padding(TEXT_BUTTON_PADDING)
+        .style(theme::text_button)
+}
 
 pub struct PresetBar {
     preset_name_input: String,
@@ -91,7 +100,7 @@ impl PresetBar {
     ) -> Element<'static, Message> {
         let preset_selector = row![
             text(tr!(preset)).width(Length::Fixed(80.0)),
-            pick_list(available_presets, selected_preset.clone(), |p| {
+            styled_pick_list(available_presets, selected_preset.clone(), |p| {
                 PresetMessage::Select(p).into()
             })
             .width(Length::Fixed(200.0)),
@@ -122,9 +131,9 @@ impl PresetBar {
                     tr!(overwrite_preset),
                     self.overwrite_target
                 )),
-                button(tr!(yes))
+                word(tr!(yes))
                     .on_press(PresetMessage::Gui(PresetGuiMessage::ConfirmOverwrite).into()),
-                button(tr!(no))
+                word(tr!(no))
                     .on_press(PresetMessage::Gui(PresetGuiMessage::CancelOverwrite).into()),
             ]
             .spacing(SPACING_TIGHT)
@@ -149,27 +158,26 @@ impl PresetBar {
             row![
                 text_input(tr!(preset_name_placeholder), &self.preset_name_input)
                     .on_input(|p| PresetMessage::Gui(PresetGuiMessage::NameChanged(p)).into())
+                    .style(theme::text_input)
                     .width(Length::Fixed(150.0)),
-                button(tr!(save))
+                word(tr!(save))
                     .on_press(PresetMessage::Save(self.preset_name_input.clone()).into()),
-                button(tr!(cancel))
-                    .on_press(PresetMessage::Gui(PresetGuiMessage::CancelSave).into()),
+                word(tr!(cancel)).on_press(PresetMessage::Gui(PresetGuiMessage::CancelSave).into()),
             ]
             .spacing(SPACING_TIGHT)
             .align_y(Alignment::Center)
         } else {
             let mut controls = row![
-                button(tr!(save_as))
-                    .on_press(PresetMessage::Gui(PresetGuiMessage::ShowSave).into()),
+                word(tr!(save_as)).on_press(PresetMessage::Gui(PresetGuiMessage::ShowSave).into()),
             ];
 
             if let Some(ref preset_name) = selected_preset {
                 controls = controls
-                    .push(button(tr!(update)).on_press(PresetMessage::Update.into()))
+                    .push(word(tr!(update)).on_press(PresetMessage::Update.into()))
                     .push(
-                        button(tr!(delete))
+                        word(tr!(delete))
                             .on_press(PresetMessage::Delete(preset_name.clone()).into())
-                            .style(iced::widget::button::danger),
+                            .style(theme::danger_button),
                     );
             }
 

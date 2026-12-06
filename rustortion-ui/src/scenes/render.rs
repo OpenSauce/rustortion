@@ -40,8 +40,8 @@ use super::Scene;
 use crate::font::{EMBEDDED_FONT_BYTES, ICON_FONT_BYTES};
 use crate::messages::Message;
 
-/// iced's default text size; widgets that set their own size are unaffected.
-const DEFAULT_TEXT_SIZE: Pixels = Pixels(16.0);
+/// The shells' default text size (the body size); widgets that set their own are unaffected.
+const DEFAULT_TEXT_SIZE: Pixels = Pixels(crate::theme::TYPE_BODY);
 /// The family name inside `assets/Inter-Regular.ttf`.
 const EMBEDDED_FAMILY: &str = "Inter";
 const BACKEND: &str = "tiny-skia";

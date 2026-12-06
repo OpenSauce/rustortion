@@ -16,12 +16,13 @@ use super::selection::{PaneState, nam_stage_indices, pane_state};
 use super::tree::{ListRow, leaf_label, model_tree, visible_rows};
 use crate::app::{tab_button_active, tab_button_inactive};
 use crate::components::widgets::common::{
-    BORDER_RADIUS_CARD, COLOR_MUTED, COLOR_SUBTLE, COLOR_WARNING, PADDING_NORMAL, PADDING_SMALL,
-    SPACING_NORMAL, SPACING_TIGHT, TEXT_SIZE_LABEL, TEXT_SIZE_SECTION_TITLE, TEXT_SIZE_SMALL,
-    icon_button, labeled_slider, section_container,
+    BORDER_RADIUS_CARD, PADDING_NORMAL, PADDING_SMALL, SPACING_NORMAL, SPACING_TIGHT,
+    TEXT_BUTTON_PADDING, TEXT_SIZE_LABEL, TEXT_SIZE_SECTION_TITLE, TEXT_SIZE_SMALL, icon_button,
+    labeled_slider, section_container,
 };
 use crate::messages::{Message, NamTabMessage};
 use crate::stages::{NamMessage, StageConfig, StageMessage};
+use crate::theme::{self, Palette};
 use crate::tr;
 
 /// Extra left padding per folder level in the model list.
@@ -68,6 +69,7 @@ impl NamBrowser {
 
         let input = text_input(tr!(nam_filter_placeholder), &self.filter)
             .on_input(|f| Message::Nam(NamTabMessage::FilterChanged(f)))
+            .style(theme::text_input)
             // A no-op resend: without `on_submit` the field lets Enter through to the hotkeys.
             .on_submit(Message::Nam(NamTabMessage::FilterChanged(
                 self.filter.clone(),
@@ -77,7 +79,7 @@ impl NamBrowser {
             icon_button(
                 "×",
                 Some(Message::Nam(NamTabMessage::FilterChanged(String::new()))),
-                button::secondary,
+                theme::remove_button,
             )
         });
         // Always a row, so the input keeps its focus when the button appears.
@@ -100,7 +102,8 @@ impl NamBrowser {
             .into_iter()
             .map(|r| list_row(r, loaded, ctx.engine_sample_rate(), models_clickable));
             scrollable(column(rows).spacing(ROW_SPACING).width(Length::Fill))
-                .spacing(SPACING_TIGHT)
+                .direction(theme::scrollbar(SPACING_TIGHT))
+                .style(theme::scrollable)
                 .height(Length::Fill)
                 .into()
         };
@@ -133,10 +136,6 @@ fn loaded_key(pane: &PaneState) -> Option<&str> {
     }
 }
 
-fn text_color(color: Color) -> impl Fn(&iced::Theme) -> text::Style {
-    move |_| text::Style { color: Some(color) }
-}
-
 // --- Left pane ---
 
 fn empty_folder_hint<'a>(dir: Option<&str>) -> Element<'a, Message> {
@@ -155,7 +154,8 @@ fn list_footer<'a>(dir: Option<&str>, count: usize) -> Element<'a, Message> {
     let summary = format!("{} · {count} {}", dir.unwrap_or("—"), tr!(nam_models_count));
     // With no directory there is nothing to open, so the button renders disabled.
     let open_folder = button(text(tr!(nam_open_folder)))
-        .style(button::secondary)
+        .padding(TEXT_BUTTON_PADDING)
+        .style(theme::text_button)
         .on_press_maybe(
             dir.is_some()
                 .then_some(Message::Nam(NamTabMessage::OpenFolder)),
@@ -164,13 +164,14 @@ fn list_footer<'a>(dir: Option<&str>, count: usize) -> Element<'a, Message> {
     column![
         text(summary)
             .size(TEXT_SIZE_SMALL)
-            .style(text_color(COLOR_SUBTLE))
+            .style(theme::text_meta)
             .wrapping(Wrapping::WordOrGlyph)
             .width(Length::Fill),
         row![
             open_folder,
             button(text(tr!(nam_rescan_models)))
-                .style(button::secondary)
+                .padding(TEXT_BUTTON_PADDING)
+                .style(theme::text_button)
                 .on_press(Message::Nam(NamTabMessage::Rescan)),
         ]
         .spacing(SPACING_TIGHT),
@@ -249,15 +250,15 @@ fn model_row<'a>(
         name = name.push(
             text(folder)
                 .size(TEXT_SIZE_SMALL)
-                .style(text_color(COLOR_SUBTLE))
+                .style(theme::text_meta)
                 .wrapping(Wrapping::WordOrGlyph),
         );
     }
     name = name.push(
         text(label)
             .wrapping(Wrapping::WordOrGlyph)
-            .style(move |_| text::Style {
-                color: rate_mismatch.then_some(COLOR_MUTED),
+            .style(move |t| text::Style {
+                color: rate_mismatch.then(|| Palette::of(t).meta),
             }),
     );
 
@@ -266,10 +267,10 @@ fn model_row<'a>(
         .align_y(Alignment::Center);
     if rate_mismatch {
         content = content.push(tooltip(
-            text(format_khz(rate_hz)).style(text_color(COLOR_WARNING)),
+            text(format_khz(rate_hz)).style(theme::text_warning),
             container(text(tr!(nam_rate_mismatch_tooltip)).size(TEXT_SIZE_SMALL))
                 .padding(PADDING_SMALL)
-                .style(container::bordered_box),
+                .style(theme::panel),
             tooltip::Position::Left,
         ));
     }
@@ -364,7 +365,7 @@ fn stage_pane<'a>(ctx: &NamViewContext<'a>, pane: &PaneState) -> Element<'a, Mes
     }
     content = content.push(stage_header(idx, title, stage.bypassed()));
     if matches!(pane, PaneState::Missing { .. }) {
-        content = content.push(text(tr!(nam_model_not_found)).style(text_color(COLOR_WARNING)));
+        content = content.push(text(tr!(nam_model_not_found)).style(theme::text_warning));
     }
     if let Some(native) = native_rate
         && native.abs_diff(ctx.engine_sample_rate()) > 1
@@ -393,7 +394,8 @@ fn stage_pane<'a>(ctx: &NamViewContext<'a>, pane: &PaneState) -> Element<'a, Mes
     }
 
     scrollable(content)
-        .spacing(SPACING_TIGHT)
+        .direction(theme::scrollbar(SPACING_TIGHT))
+        .style(theme::scrollable)
         .height(Length::Fill)
         .into()
 }
@@ -419,30 +421,26 @@ fn rate_mismatch_callout<'a>(
         column![
             text(tr!(nam_rate_mismatch_title))
                 .size(TEXT_SIZE_LABEL)
-                .style(text_color(COLOR_WARNING)),
+                .style(theme::text_warning),
             line(tr!(nam_rate_model), format_khz(native)),
             line(tr!(nam_rate_engine), engine),
             text(tr!(nam_rate_mismatch_explain))
                 .size(TEXT_SIZE_SMALL)
-                .style(text_color(COLOR_SUBTLE)),
+                .style(theme::text_meta),
             text(rate_fix(native, device_rate, oversampling)).size(TEXT_SIZE_SMALL),
         ]
         .spacing(SPACING_TIGHT),
     )
     .width(Length::Fill)
     .padding(PADDING_NORMAL)
-    .style(|_| {
+    .style(|t| {
+        let warning = Palette::of(t).warning;
         container::Style::default()
             .background(Color {
                 a: CALLOUT_TINT_ALPHA,
-                ..COLOR_WARNING
+                ..warning
             })
-            .border(
-                Border::default()
-                    .color(COLOR_WARNING)
-                    .width(1.0)
-                    .rounded(BORDER_RADIUS_CARD),
-            )
+            .border(Border::default().rounded(BORDER_RADIUS_CARD))
     })
     .into()
 }
@@ -472,7 +470,7 @@ fn no_stage_message<'a>(chain_full: bool) -> Element<'a, Message> {
         column![
             text(tr!(nam_no_model_loaded)).size(TEXT_SIZE_SECTION_TITLE),
             text(hint)
-                .style(text_color(COLOR_SUBTLE))
+                .style(theme::text_meta)
                 .align_x(Alignment::Center),
         ]
         .spacing(SPACING_TIGHT)
@@ -517,9 +515,9 @@ fn stage_header<'a>(idx: usize, title: String, bypassed: bool) -> Element<'a, Me
             "⏻",
             Some(Message::ToggleStageBypass(idx)),
             if bypassed {
-                button::secondary
+                theme::bypass_off_button
             } else {
-                button::success
+                theme::bypass_on_button
             },
         ),
         tr!(stage_bypass_tooltip),
@@ -531,7 +529,7 @@ fn stage_header<'a>(idx: usize, title: String, bypassed: bool) -> Element<'a, Me
             .size(TEXT_SIZE_SECTION_TITLE)
             .wrapping(Wrapping::WordOrGlyph)
             .width(Length::Fill),
-        icon_button("×", Some(Message::RemoveStage(idx)), button::danger),
+        icon_button("×", Some(Message::RemoveStage(idx)), theme::remove_button),
     ]
     .spacing(SPACING_NORMAL)
     .align_y(Alignment::Center)
@@ -581,11 +579,11 @@ fn cab_line<'a>(info: Option<&ModelInfo>, ir_bypassed: bool) -> Element<'a, Mess
 
     row![
         text(cab_text)
-            .style(text_color(if needs_attention {
-                COLOR_WARNING
+            .style(if needs_attention {
+                theme::text_warning
             } else {
-                COLOR_SUBTLE
-            }))
+                theme::text_meta
+            })
             .width(Length::Fill),
         // The IR bypass is never changed automatically; this button is the only
         // NAM control that touches it, so the write is always a real user
@@ -595,6 +593,8 @@ fn cab_line<'a>(info: Option<&ModelInfo>, ir_bypassed: bool) -> Element<'a, Mess
         } else {
             tr!(nam_bypass_ir)
         }))
+        .padding(TEXT_BUTTON_PADDING)
+        .style(theme::text_button)
         .on_press(Message::IrBypassed(!ir_bypassed)),
     ]
     .spacing(SPACING_NORMAL)
@@ -641,7 +641,9 @@ fn normalize_row<'a>(
     offset_db: Option<f32>,
     model_loaded: bool,
 ) -> Element<'a, Message> {
-    let mut toggle = checkbox(normalize).label(tr!(nam_normalize));
+    let mut toggle = checkbox(normalize)
+        .label(tr!(nam_normalize))
+        .style(theme::checkbox);
     if offset_db.is_some() {
         toggle = toggle.on_toggle(move |on| {
             Message::Stage(idx, StageMessage::Nam(NamMessage::NormalizeToggled(on)))
@@ -651,11 +653,7 @@ fn normalize_row<'a>(
         .spacing(SPACING_NORMAL)
         .align_y(Alignment::Center);
     if let Some(note) = normalize_note(normalize, offset_db, model_loaded) {
-        content = content.push(
-            text(note)
-                .size(TEXT_SIZE_SMALL)
-                .style(text_color(COLOR_SUBTLE)),
-        );
+        content = content.push(text(note).size(TEXT_SIZE_SMALL).style(theme::text_meta));
     }
     content.into()
 }
@@ -692,7 +690,7 @@ fn detail_rows<'a>(info: Option<&ModelInfo>, native_rate: u32) -> Element<'a, Me
         row![
             text(label)
                 .size(TEXT_SIZE_SMALL)
-                .style(text_color(COLOR_SUBTLE))
+                .style(theme::text_meta)
                 .width(Length::FillPortion(3)),
             text(value)
                 .size(TEXT_SIZE_SMALL)

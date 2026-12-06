@@ -33,6 +33,7 @@ use crate::i18n::{self, Language};
 use crate::messages::Message;
 use crate::stages::{StageConfig, StageType};
 use crate::tabs::Tab;
+use crate::theme::ColorTheme;
 use backend::SceneBackend;
 
 /// The model the scene chain's NAM stage loads (a file under `src/scenes/nam/`).
@@ -61,6 +62,8 @@ pub struct Scene {
     pub scale: f32,
     /// Sent through `SharedApp::update`, in order, before drawing.
     pub messages: fn() -> Vec<Message>,
+    /// The palette the app is set to.
+    pub theme: ColorTheme,
 }
 
 impl Scene {
@@ -76,7 +79,13 @@ impl Scene {
             size: Size::new(width, height),
             scale: 1.0,
             messages,
+            theme: ColorTheme::Rail,
         }
+    }
+
+    const fn with_theme(mut self, theme: ColorTheme) -> Self {
+        self.theme = theme;
+        self
     }
 
     /// The app this scene draws. A standalone app first takes one peak-meter poll, as its
@@ -88,6 +97,7 @@ impl Scene {
             Shell::Standalone => SceneBackend::standalone(),
         };
         let mut app = scene_app(backend);
+        app.theme = self.theme;
         if self.shell == Shell::Standalone {
             let _ = app.update(Message::PeakMeterUpdate);
         }
@@ -117,9 +127,9 @@ impl Scene {
         }
     }
 
-    /// Both shells' `theme()` return this.
-    pub const fn theme(&self) -> Theme {
-        Theme::TokyoNight
+    /// What both shells' `theme()` return for this scene's app.
+    pub fn theme(&self) -> Theme {
+        self.theme.theme()
     }
 }
 
@@ -167,6 +177,21 @@ pub fn all() -> Vec<Scene> {
                 ]
             },
         ),
+        // The same state in the other palette, to prove the switch.
+        Scene::new(
+            "standalone-amp-tokyo-night-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || {
+                vec![
+                    Message::TabSelected(Tab::Amp),
+                    Message::ToggleStageCollapse(0),
+                    Message::ToggleStageBypass(1),
+                    Message::ToggleStageBypass(2),
+                ]
+            },
+        )
+        .with_theme(ColorTheme::TokyoNight),
     ]
 }
 
@@ -242,6 +267,7 @@ fn scene_app(backend: SceneBackend) -> SharedApp<SceneBackend> {
         input_filter_config: InputFilterConfig::default(),
         is_recording: false,
         nam_browser: NamBrowser::default(),
+        theme: ColorTheme::default(),
     }
 }
 
@@ -290,6 +316,19 @@ mod tests {
             standalone.preset_handler.selected_preset_name(),
             Some(SCENE_PRESET)
         );
+    }
+
+    #[test]
+    fn scenes_draw_rail_except_the_tokyo_night_one() {
+        for s in all() {
+            let expected = if s.id.contains("tokyo-night") {
+                ColorTheme::TokyoNight
+            } else {
+                ColorTheme::Rail
+            };
+            assert_eq!(s.theme, expected, "{}", s.id);
+            assert_eq!(s.app().theme, expected, "{}", s.id);
+        }
     }
 
     #[test]

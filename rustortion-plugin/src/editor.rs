@@ -116,6 +116,7 @@ fn iced_settings() -> iced::Settings {
     iced::Settings {
         fonts: vec![EMBEDDED_FONT_BYTES.into(), ICON_FONT_BYTES.into()],
         default_font: EMBEDDED_FONT,
+        default_text_size: rustortion_ui::theme::TYPE_BODY.into(),
         ..iced::Settings::default()
     }
 }
@@ -305,6 +306,7 @@ pub fn startup(
         oversampling_factor,
         is_recording: false,
         nam_browser: NamBrowser::default(),
+        theme: rustortion_ui::theme::ColorTheme::default(),
     }
 }
 
@@ -425,8 +427,8 @@ fn view(app: &PluginApp) -> iced::Element<'_, EditorMessage> {
     app.shared.view().map(EditorMessage::Ui)
 }
 
-const fn theme(_app: &PluginApp) -> Theme {
-    Theme::TokyoNight
+fn theme(app: &PluginApp) -> Theme {
+    app.shared.iced_theme()
 }
 
 fn subscription(app: &PluginApp) -> Subscription<EditorMessage> {

@@ -27,6 +27,11 @@ pub fn start(settings: Settings) -> Result<()> {
         AmplifierApp::view,
     )
     .subscription(AmplifierApp::subscription)
+    // First: `settings` replaces the whole struct, fonts included.
+    .settings(iced::Settings {
+        default_text_size: rustortion_ui::theme::TYPE_BODY.into(),
+        ..iced::Settings::default()
+    })
     .window(iced::window::Settings {
         maximized: true,
         min_size: Some(iced::Size::new(800.0, 600.0)),

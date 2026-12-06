@@ -9,7 +9,9 @@ Headless renders of the shared GUI (`SharedApp::view`) from the scene library in
 A scene is fixed data (`SceneBackend`: four presets, a seven-stage chain with one NAM stage, five
 IRs, 48 kHz, a −12.5 dB meter reading), plugin or standalone capabilities, a logical size at scale
 1.0, and the messages sent through `update` before drawing (the tab). The NAM catalog comes from
-the tiny models in `src/scenes/nam/`.
+the tiny models in `src/scenes/nam/`. Every scene draws the default Rail palette except
+`standalone-amp-tokyo-night-800x600`, which draws the bypassed-amp state in Tokyo Night to show
+the palette switch (`crate::theme::ColorTheme`).
 
 List: `cargo run -p rustortion-ui --features render --bin render-scenes -- --list`
 
@@ -27,9 +29,8 @@ x86_64; whether aarch64 (tiny-skia's NEON path) gives the same bytes is unverifi
 Fonts: renders use the embedded Inter, the embedded icon font (`assets/RustortionIcons.ttf`,
 family "Rustortion Icons": `⚙ ⏻ ▾ ▸`) and iced's embedded faces only, so they are the same on
 every machine. Glyphs drawn through `font::icon()` use the icon font; a bare `⏻ ▾ ▸` string set in
-Inter also falls back to it here, which a system without those glyphs may not do. The standalone
-loads both fonts. The plugin editor installs no font yet (T12b), so plugin scenes show Inter and the
-icons where the shipped plugin shows the system sans-serif and whatever icon glyphs the system has.
+Inter also falls back to it here, which a system without those glyphs may not do. Both shells
+load both fonts (the plugin editor since T12b), and both set the 13 px body size the renders use.
 To see what this machine's fonts give, write elsewhere:
 `render-scenes --system-fonts --out-dir target/scenes-system --all`.
 

@@ -1,5 +1,5 @@
 use iced::widget::{button, column, pick_list, row, rule, scrollable, space, text};
-use iced::{Alignment, Color, Element, Length};
+use iced::{Alignment, Element, Length};
 
 use crate::midi::{MidiInputEvent, MidiManager, MidiMapping};
 use crate::tr;
@@ -9,10 +9,10 @@ use rustortion_ui::components::dialogs::common::{
 };
 use rustortion_ui::components::dialogs::{DIALOG_CONTENT_PADDING, DIALOG_CONTENT_SPACING};
 use rustortion_ui::components::widgets::common::{
-    COLOR_SUBTLE, COLOR_SUCCESS, SPACING_NORMAL, TEXT_SIZE_INFO, TEXT_SIZE_SECTION_TITLE,
-    TEXT_SIZE_SMALL,
+    SPACING_NORMAL, TEXT_SIZE_INFO, TEXT_SIZE_SECTION_TITLE, TEXT_SIZE_SMALL,
 };
 use rustortion_ui::messages::MidiMessage;
+use rustortion_ui::theme;
 
 const MAX_DEBUG_MESSAGES: usize = 20;
 
@@ -206,25 +206,18 @@ impl MidiDialog {
     }
 
     fn controller_section_view(&self) -> Element<'_, MidiMessage> {
-        let header =
-            text(tr!(controller))
-                .size(TEXT_SIZE_SECTION_TITLE)
-                .style(|theme: &iced::Theme| iced::widget::text::Style {
-                    color: Some(theme.palette().text),
-                });
+        let header = text(tr!(controller))
+            .size(TEXT_SIZE_SECTION_TITLE)
+            .style(theme::text_title);
 
         let status_text = if self.selected_controller.is_some() {
             text(tr!(connected))
                 .size(TEXT_SIZE_INFO)
-                .style(|_: &iced::Theme| iced::widget::text::Style {
-                    color: Some(COLOR_SUCCESS),
-                })
+                .style(theme::text_success)
         } else {
             text(tr!(not_connected))
                 .size(TEXT_SIZE_INFO)
-                .style(|_: &iced::Theme| iced::widget::text::Style {
-                    color: Some(COLOR_SUBTLE),
-                })
+                .style(theme::text_meta)
         };
 
         let controller_picker = row![
@@ -243,9 +236,9 @@ impl MidiDialog {
         let disconnect_button = if self.selected_controller.is_some() {
             button(tr!(disconnect))
                 .on_press(MidiMessage::Disconnect)
-                .style(iced::widget::button::danger)
+                .style(theme::danger_button)
         } else {
-            button(tr!(disconnect)).style(iced::widget::button::secondary)
+            button(tr!(disconnect)).style(theme::text_button)
         };
 
         dialog_section_container(
@@ -263,18 +256,16 @@ impl MidiDialog {
     fn mappings_section_view(&self) -> Element<'_, MidiMessage> {
         let header = text(tr!(input_mappings))
             .size(TEXT_SIZE_SECTION_TITLE)
-            .style(|theme: &iced::Theme| iced::widget::text::Style {
-                color: Some(theme.palette().text),
-            });
+            .style(theme::text_title);
 
         let add_button = if self.learning_state == LearningState::Idle {
             button(tr!(add_mapping))
                 .on_press(MidiMessage::StartLearning)
-                .style(iced::widget::button::success)
+                .style(theme::text_button)
         } else {
             button(tr!(cancel))
                 .on_press(MidiMessage::CancelLearning)
-                .style(iced::widget::button::danger)
+                .style(theme::danger_button)
         };
 
         let learning_content: Element<'_, MidiMessage> = match &self.learning_state {
@@ -312,12 +303,9 @@ impl MidiDialog {
     }
 
     fn debug_section_view(&self) -> Element<'_, MidiMessage> {
-        let header =
-            text(tr!(debug_log))
-                .size(TEXT_SIZE_SECTION_TITLE)
-                .style(|theme: &iced::Theme| iced::widget::text::Style {
-                    color: Some(theme.palette().text),
-                });
+        let header = text(tr!(debug_log))
+            .size(TEXT_SIZE_SECTION_TITLE)
+            .style(theme::text_title);
 
         let debug_content: Element<'_, MidiMessage> = if self.debug_messages.is_empty() {
             muted_text(tr!(no_midi_messages))
@@ -327,11 +315,7 @@ impl MidiDialog {
             let mut col = column![].spacing(2);
 
             for msg in &self.debug_messages {
-                col = col.push(text(msg).size(TEXT_SIZE_SMALL).style(|_: &iced::Theme| {
-                    iced::widget::text::Style {
-                        color: Some(Color::from_rgb(0.7, 0.9, 0.7)),
-                    }
-                }));
+                col = col.push(text(msg).size(TEXT_SIZE_SMALL).style(theme::text_meta));
             }
 
             scrollable(col).height(Length::Fixed(100.0)).into()
