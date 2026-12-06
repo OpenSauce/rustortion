@@ -17,6 +17,7 @@ pub enum NamMessage {
     InputGainChanged(f32),
     OutputGainChanged(f32),
     MixChanged(f32),
+    NormalizeToggled(bool),
 }
 
 pub fn apply(cfg: &mut NamConfig, msg: NamMessage) -> Option<ParamUpdate> {
@@ -37,6 +38,11 @@ pub fn apply(cfg: &mut NamConfig, msg: NamMessage) -> Option<ParamUpdate> {
         NamMessage::MixChanged(v) => {
             cfg.mix = v;
             Some(ParamUpdate::Changed("mix", v))
+        }
+        NamMessage::NormalizeToggled(on) => {
+            cfg.normalize = on;
+            // The gain is resolved from metadata at build time.
+            Some(ParamUpdate::NeedsStageRebuild)
         }
     }
 }
@@ -87,6 +93,14 @@ mod tests {
         let mut cfg = NamConfig::default();
         let update = apply(&mut cfg, NamMessage::ModelSelected("a".into()));
         assert_eq!(cfg.model_name.as_deref(), Some("a"));
+        assert!(matches!(update, Some(ParamUpdate::NeedsStageRebuild)));
+    }
+
+    #[test]
+    fn toggling_normalize_rebuilds_the_stage() {
+        let mut cfg = NamConfig::default();
+        let update = apply(&mut cfg, NamMessage::NormalizeToggled(false));
+        assert!(!cfg.normalize);
         assert!(matches!(update, Some(ParamUpdate::NeedsStageRebuild)));
     }
 }

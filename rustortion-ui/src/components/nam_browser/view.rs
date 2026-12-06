@@ -3,10 +3,12 @@
 use std::path::PathBuf;
 
 use iced::widget::text::Wrapping;
-use iced::widget::{button, column, container, row, rule, scrollable, text, text_input, tooltip};
+use iced::widget::{
+    button, checkbox, column, container, row, rule, scrollable, text, text_input, tooltip,
+};
 use iced::{Alignment, Border, Color, Element, Length, Padding};
 
-use rustortion_core::amp::stages::nam::NamConfig;
+use rustortion_core::amp::stages::nam::{NORMALIZE_TARGET_DBFS, NamConfig};
 use rustortion_core::nam::{ModelInfo, registry};
 
 use super::NamBrowser;
@@ -377,7 +379,13 @@ fn stage_pane<'a>(ctx: &NamViewContext<'a>, pane: &PaneState) -> Element<'a, Mes
         .push(rule::horizontal(1))
         .push(cab_line(info.as_deref(), ctx.ir_bypassed))
         .push(rule::horizontal(1))
-        .push(gain_sliders(idx, cfg));
+        .push(gain_sliders(idx, cfg))
+        .push(normalize_row(
+            idx,
+            cfg.normalize,
+            info.as_ref().and_then(|info| info.loudness_dbfs),
+            native_rate.is_some(),
+        ));
     if let Some(native) = native_rate {
         content = content
             .push(rule::horizontal(1))
@@ -626,6 +634,41 @@ fn gain_sliders<'a>(idx: usize, cfg: &NamConfig) -> Element<'a, Message> {
     .into()
 }
 
+/// The Normalize toggle; disabled when the model records no loudness to act on.
+fn normalize_row<'a>(
+    idx: usize,
+    normalize: bool,
+    loudness: Option<f32>,
+    model_loaded: bool,
+) -> Element<'a, Message> {
+    let mut toggle = checkbox(normalize).label(tr!(nam_normalize));
+    if loudness.is_some() {
+        toggle = toggle.on_toggle(move |on| {
+            Message::Stage(idx, StageMessage::Nam(NamMessage::NormalizeToggled(on)))
+        });
+    }
+    let mut content = row![toggle]
+        .spacing(SPACING_NORMAL)
+        .align_y(Alignment::Center);
+    if let Some(note) = normalize_note(normalize, loudness, model_loaded) {
+        content = content.push(
+            text(note)
+                .size(TEXT_SIZE_SMALL)
+                .style(text_color(COLOR_SUBTLE)),
+        );
+    }
+    content.into()
+}
+
+/// The applied offset when normalizing, or why the toggle is inert.
+fn normalize_note(normalize: bool, loudness: Option<f32>, model_loaded: bool) -> Option<String> {
+    match loudness {
+        Some(dbfs) if normalize => Some(format!("{:+.1} dB", NORMALIZE_TARGET_DBFS - dbfs)),
+        Some(_) => None,
+        None => model_loaded.then(|| tr!(nam_normalize_unavailable).to_owned()),
+    }
+}
+
 /// What the file says about itself. A field it lacks gets no row.
 fn detail_rows<'a>(info: Option<&ModelInfo>, native_rate: u32) -> Element<'a, Message> {
     let mut rows: Vec<(&str, String)> = Vec::new();
@@ -680,6 +723,24 @@ mod tests {
         // Both are wrong.
         let both = fix(44_100, 48_000, 2);
         assert!(both.contains("44.1 kHz") && both.contains(tr!(nam_rate_fix_oversampling)));
+    }
+
+    #[test]
+    fn normalize_note_shows_the_offset_or_why_it_is_inert() {
+        assert_eq!(
+            normalize_note(true, Some(-10.0), true).as_deref(),
+            Some("-8.0 dB")
+        );
+        assert_eq!(
+            normalize_note(true, Some(-30.0), true).as_deref(),
+            Some("+12.0 dB")
+        );
+        assert_eq!(normalize_note(false, Some(-10.0), true), None);
+        assert_eq!(
+            normalize_note(true, None, true).as_deref(),
+            Some(tr!(nam_normalize_unavailable))
+        );
+        assert_eq!(normalize_note(true, None, false), None);
     }
 
     #[test]

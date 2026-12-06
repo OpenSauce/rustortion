@@ -308,6 +308,7 @@ mod tests {
                 output_gain_db: -2.0,
                 mix: 0.75,
                 bypassed: true,
+                normalize: false,
             }),
             // A passthrough NAM stage (no model) must round-trip as `None`, not "".
             StageConfig::Nam(NamConfig::default()),
@@ -329,6 +330,7 @@ mod tests {
         assert!((cfg.output_gain_db - (-2.0)).abs() < TOL);
         assert!((cfg.mix - 0.75).abs() < TOL);
         assert!(cfg.bypassed);
+        assert!(!cfg.normalize);
 
         let StageConfig::Nam(cfg) = &restored[1] else {
             panic!("expected a NAM stage at index 1");
