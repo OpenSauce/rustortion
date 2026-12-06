@@ -39,3 +39,7 @@ harness = false
 [[bench]]
 name = "samplers"
 harness = false
+
+[[bench]]
+name = "pitch_shifter"
+harness = false
