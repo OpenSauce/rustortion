@@ -45,16 +45,30 @@ impl PresetHandler {
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // one argument per piece of live rig state a save writes
     pub fn handle(
         &mut self,
         message: crate::messages::PresetMessage,
         stages: Vec<StageConfig>,
         ir_name: Option<String>,
         ir_gain: f32,
+        ir_bypassed: bool,
         pitch_shift_semitones: i32,
         input_filters: InputFilterConfig,
     ) -> Task<Message> {
         use crate::messages::PresetMessage;
+
+        let snapshot = move |name: &str| {
+            rig_snapshot(
+                name,
+                stages,
+                ir_name,
+                ir_gain,
+                ir_bypassed,
+                pitch_shift_semitones,
+                input_filters,
+            )
+        };
 
         match message {
             PresetMessage::Gui(msg) => return self.preset_bar.handle(msg),
@@ -76,40 +90,19 @@ impl PresetHandler {
                     if self.preset_manager.preset_exists(&name) {
                         self.preset_bar.show_overwrite_confirmation(name);
                     } else {
-                        self.save_preset_named(
-                            &name,
-                            stages,
-                            ir_name,
-                            ir_gain,
-                            pitch_shift_semitones,
-                            input_filters,
-                        );
+                        self.save_preset(&snapshot(&name));
                     }
                 }
             }
             PresetMessage::SaveConfirmed(name) => {
                 debug!("Overwriting preset... {name}");
                 if !name.trim().is_empty() {
-                    self.save_preset_named(
-                        &name,
-                        stages,
-                        ir_name,
-                        ir_gain,
-                        pitch_shift_semitones,
-                        input_filters,
-                    );
+                    self.save_preset(&snapshot(&name));
                 }
             }
             PresetMessage::Update => {
                 if let Some(name) = self.selected_preset.clone() {
-                    self.save_preset_named(
-                        &name,
-                        stages,
-                        ir_name,
-                        ir_gain,
-                        pitch_shift_semitones,
-                        input_filters,
-                    );
+                    self.save_preset(&snapshot(&name));
                 }
             }
             PresetMessage::Delete(preset_name) => {
@@ -193,27 +186,12 @@ impl PresetHandler {
         }
     }
 
-    fn save_preset_named(
-        &mut self,
-        name: &str,
-        stages: Vec<StageConfig>,
-        ir_name: Option<String>,
-        ir_gain: f32,
-        pitch_shift_semitones: i32,
-        input_filters: InputFilterConfig,
-    ) {
-        let preset = Preset::new(
-            name.to_owned(),
-            stages,
-            ir_name,
-            ir_gain,
-            pitch_shift_semitones,
-            input_filters,
-        );
-        match self.preset_manager.save_preset(&preset) {
+    fn save_preset(&mut self, preset: &Preset) {
+        let name = &preset.name;
+        match self.preset_manager.save_preset(preset) {
             Ok(()) => {
                 debug!("Saved preset: {name}");
-                self.selected_preset = Some(name.to_owned());
+                self.selected_preset = Some(name.clone());
                 self.preset_bar.show_save_input(false);
 
                 self.available_presets = preset_names(&self.preset_manager);
@@ -231,21 +209,166 @@ fn preset_names(manager: &Manager) -> Vec<String> {
         .collect()
 }
 
-fn build_preset_load_tasks(preset: Preset) -> Task<Message> {
-    let set_stage_task = Task::done(Message::SetStages(preset.stages));
-    let set_ir_task = match preset.ir_name {
-        Some(ir_name) => Task::done(Message::IrSelected(ir_name)),
-        None => Task::none(),
-    };
-    let set_ir_gain_task = Task::done(Message::IrGainChanged(preset.ir_gain));
-    let set_pitch_shift_task = Task::done(Message::PitchShiftChanged(preset.pitch_shift_semitones));
-    let set_input_filters_task = Task::done(Message::SetInputFilters(preset.input_filters));
+/// The live rig as a preset named `name`. Every save stores the IR switch (BC-1.1).
+fn rig_snapshot(
+    name: &str,
+    stages: Vec<StageConfig>,
+    ir_name: Option<String>,
+    ir_gain: f32,
+    ir_bypassed: bool,
+    pitch_shift_semitones: i32,
+    input_filters: InputFilterConfig,
+) -> Preset {
+    Preset::new(
+        name.to_owned(),
+        stages,
+        ir_name,
+        ir_gain,
+        pitch_shift_semitones,
+        input_filters,
+    )
+    .with_ir_enabled(!ir_bypassed)
+}
 
-    Task::batch(vec![
-        set_stage_task,
-        set_ir_task,
-        set_ir_gain_task,
-        set_pitch_shift_task,
-        set_input_filters_task,
-    ])
+fn build_preset_load_tasks(preset: Preset) -> Task<Message> {
+    Task::batch(preset_load_messages(preset).into_iter().map(Task::done))
+}
+
+/// What loading `preset` sends. A preset without `ir_enabled` leaves the IR switch alone.
+fn preset_load_messages(preset: Preset) -> Vec<Message> {
+    let mut messages = vec![Message::SetStages(preset.stages)];
+    if let Some(ir_name) = preset.ir_name {
+        messages.push(Message::IrSelected(ir_name));
+    }
+    if let Some(enabled) = preset.ir_enabled {
+        messages.push(Message::IrBypassed(!enabled));
+    }
+    messages.push(Message::IrGainChanged(preset.ir_gain));
+    messages.push(Message::PitchShiftChanged(preset.pitch_shift_semitones));
+    messages.push(Message::SetInputFilters(preset.input_filters));
+    messages
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::messages::PresetMessage;
+
+    fn preset(ir_name: Option<&str>, ir_enabled: Option<bool>) -> Preset {
+        Preset {
+            name: "P".to_owned(),
+            ir_name: ir_name.map(str::to_owned),
+            ir_enabled,
+            ..Preset::default()
+        }
+    }
+
+    /// The `IrBypassed` values a load sends.
+    fn bypass_messages(preset: Preset) -> Vec<bool> {
+        preset_load_messages(preset)
+            .into_iter()
+            .filter_map(|m| match m {
+                Message::IrBypassed(b) => Some(b),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn selects_ir(preset: Preset) -> bool {
+        preset_load_messages(preset)
+            .iter()
+            .any(|m| matches!(m, Message::IrSelected(_)))
+    }
+
+    #[test]
+    fn loading_ir_enabled_turns_the_ir_on() {
+        assert_eq!(
+            bypass_messages(preset(Some("cab.wav"), Some(true))),
+            [false]
+        );
+    }
+
+    #[test]
+    fn loading_ir_disabled_bypasses_the_ir() {
+        assert_eq!(
+            bypass_messages(preset(Some("cab.wav"), Some(false))),
+            [true]
+        );
+    }
+
+    /// BC-1.3: presets written before the field leave the IR switch as it is.
+    #[test]
+    fn loading_a_legacy_preset_leaves_the_ir_switch_alone() {
+        assert!(bypass_messages(preset(Some("cab.wav"), None)).is_empty());
+        assert!(bypass_messages(preset(None, None)).is_empty());
+    }
+
+    /// BC-1.4: a "no IR" preset turns the IR off and does not pick a cab.
+    #[test]
+    fn loading_a_no_ir_preset_with_ir_off_bypasses_the_ir() {
+        let no_ir = preset(None, Some(false));
+        assert_eq!(bypass_messages(no_ir.clone()), [true]);
+        assert!(!selects_ir(no_ir));
+    }
+
+    /// A preset directory beside the test binary (on disk, not tmpfs), removed on drop.
+    struct ScratchDir(std::path::PathBuf);
+
+    impl ScratchDir {
+        fn new(tag: &str) -> Self {
+            let exe = std::env::current_exe().unwrap();
+            let dir = exe
+                .parent()
+                .unwrap()
+                .join(format!("preset-handler-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            Self(dir)
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn save(handler: &mut PresetHandler, message: PresetMessage, ir_bypassed: bool) {
+        let _ = handler.handle(
+            message,
+            Vec::new(),
+            Some("cab.wav".to_owned()),
+            1.0,
+            ir_bypassed,
+            0,
+            InputFilterConfig::default(),
+        );
+    }
+
+    fn stored_ir_enabled(dir: &ScratchDir, name: &str) -> Option<bool> {
+        Manager::new(&dir.0)
+            .unwrap()
+            .get_preset_by_name(name)
+            .unwrap()
+            .ir_enabled
+    }
+
+    /// BC-1.1: Save As, overwrite and Update all write `Some(!ir_bypassed)`.
+    #[test]
+    fn every_save_path_writes_the_ir_switch() {
+        let dir = ScratchDir::new("saves");
+        let mut handler = PresetHandler::new(&dir.0).unwrap();
+
+        save(&mut handler, PresetMessage::Save("Rig".to_owned()), true);
+        assert_eq!(stored_ir_enabled(&dir, "Rig"), Some(false));
+
+        save(
+            &mut handler,
+            PresetMessage::SaveConfirmed("Rig".to_owned()),
+            false,
+        );
+        assert_eq!(stored_ir_enabled(&dir, "Rig"), Some(true));
+
+        save(&mut handler, PresetMessage::Update, true);
+        assert_eq!(stored_ir_enabled(&dir, "Rig"), Some(false));
+    }
 }

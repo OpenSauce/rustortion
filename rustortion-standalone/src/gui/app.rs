@@ -57,12 +57,13 @@ impl AmplifierApp {
 
         let settings_handler = SettingsHandler::new(&settings.audio);
 
-        let mut ir_cabinet_control = IrCabinetControl::new(settings.ir_bypassed, preset.ir_gain);
+        let ir_bypassed = startup_ir_bypassed(preset.ir_enabled, settings.ir_bypassed);
+        let mut ir_cabinet_control = IrCabinetControl::new(ir_bypassed, preset.ir_gain);
         ir_cabinet_control.set_available_irs(audio_manager.get_available_irs());
 
         let pitch_shift_control = PitchShiftControl::new(preset.pitch_shift_semitones);
 
-        if settings.ir_bypassed {
+        if ir_bypassed {
             audio_manager.engine().set_ir_bypass(true);
         }
 
@@ -117,6 +118,8 @@ impl AmplifierApp {
         // Sync settings with the actually loaded preset so collapse keys stay consistent
         let mut settings = settings;
         settings.selected_preset = Some(preset.name.clone());
+        // Keep the "last IR state" in step with what is playing; saved with the next settings write.
+        settings.ir_bypassed = ir_bypassed;
 
         let collapsed_stages = Self::restore_collapsed(
             &settings.collapsed_stages,
@@ -440,6 +443,15 @@ const fn key_press_blocked(other_dialog_visible: bool, hotkeys: &HotkeyHandler) 
     other_dialog_visible || (hotkeys.is_visible() && !hotkeys.is_learning())
 }
 
+/// BC-1.5: the selected preset's stored IR switch wins at start-up; presets without one
+/// keep the persisted state.
+const fn startup_ir_bypassed(preset_ir_enabled: Option<bool>, persisted_bypassed: bool) -> bool {
+    match preset_ir_enabled {
+        Some(enabled) => !enabled,
+        None => persisted_bypassed,
+    }
+}
+
 const fn needs_collapse_persist(message: &Message) -> bool {
     matches!(
         message,
@@ -547,6 +559,18 @@ mod tests {
 
     fn hotkey(app: &mut SharedApp<NullBackend>, msg: HotkeyMessage) {
         let _ = app.update(Message::Hotkey(msg));
+    }
+
+    #[test]
+    fn startup_uses_the_presets_ir_switch_when_it_has_one() {
+        assert!(!startup_ir_bypassed(Some(true), true));
+        assert!(startup_ir_bypassed(Some(false), false));
+    }
+
+    #[test]
+    fn startup_falls_back_to_the_persisted_ir_switch() {
+        assert!(startup_ir_bypassed(None, true));
+        assert!(!startup_ir_bypassed(None, false));
     }
 
     #[test]
