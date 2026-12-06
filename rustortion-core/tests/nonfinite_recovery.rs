@@ -424,28 +424,42 @@ fn every_stage_parameter_ignores_nonfinite_values() {
     ];
     assert_eq!(params.len(), StageType::ALL.len(), "a stage is missing");
 
-    for &(kind, names) in params {
-        let mut stage = StageConfig::from(kind).to_runtime(SR_F32);
+    let stages = params
+        .iter()
+        .map(|&(kind, names)| {
+            (
+                format!("{kind:?}"),
+                StageConfig::from(kind).to_runtime(SR_F32),
+                names,
+            )
+        })
+        // The input filters are not chain stages; the host automates their cutoff.
+        .chain([FilterType::Highpass, FilterType::Lowpass].map(|ft| {
+            let stage: Box<dyn Stage> = Box::new(FilterStage::new(ft, 1_000.0, SR_F32));
+            (format!("{ft:?}"), stage, &["cutoff"][..])
+        }));
+
+    for (kind, mut stage, names) in stages {
         for &name in names {
             let before = stage
                 .get_parameter(name)
-                .unwrap_or_else(|e| panic!("{kind:?}.{name}: {e}"));
+                .unwrap_or_else(|e| panic!("{kind}.{name}: {e}"));
             for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
                 assert!(
                     stage.set_parameter(name, bad).is_err(),
-                    "{kind:?}.{name} accepted {bad}"
+                    "{kind}.{name} accepted {bad}"
                 );
                 let after = stage.get_parameter(name).unwrap();
                 assert!(
                     after == before,
-                    "{kind:?}.{name} = {bad} changed it from {before} to {after}"
+                    "{kind}.{name} = {bad} changed it from {before} to {after}"
                 );
             }
             let mut block = sine_block(0);
             stage.process_block(&mut block);
             assert!(
                 block.iter().all(|s| s.is_finite()),
-                "{kind:?} went non-finite after {name} was set non-finite"
+                "{kind} went non-finite after {name} was set non-finite"
             );
         }
     }
