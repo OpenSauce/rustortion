@@ -1173,6 +1173,14 @@ mod message_arms {
         // Only this test installs a logger; it counts per thread, so parallel tests can't leak in.
         let _ = log::set_logger(&LOG_COUNTER);
         log::set_max_level(log::LevelFilter::Trace);
+        // If another logger got in first, every count would read 0 and the guard would pass blind.
+        LOG_RECORDS.with(|n| n.set(0));
+        log::trace!("probe");
+        assert_eq!(
+            LOG_RECORDS.with(std::cell::Cell::get),
+            1,
+            "counting logger not installed"
+        );
         LOG_RECORDS.with(|n| n.set(0));
         body();
         LOG_RECORDS.with(std::cell::Cell::get)

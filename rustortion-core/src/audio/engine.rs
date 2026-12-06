@@ -96,10 +96,7 @@ pub const fn newly_rejected(last_seen: u32, now: u32) -> Option<u32> {
 /// The warning both shells log, off the audio thread, when [`newly_rejected`] returns `count`.
 #[must_use]
 pub fn rejected_messages_warning(count: u32) -> String {
-    format!(
-        "engine refused {count} message(s): an out-of-range or non-finite parameter, \
-         or a stage index that does not exist"
-    )
+    format!("engine refused {count} message(s): a parameter or stage change it could not apply")
 }
 
 pub struct PreparedIr {
@@ -470,12 +467,12 @@ impl Engine {
         self.fast_path_event.take()
     }
 
-    /// RT-safe: one relaxed atomic add, no formatting or I/O.
     /// Same counter as [`EngineHandle::rejected_messages`]; an atomic load, safe on the audio thread.
     pub fn rejected_messages(&self) -> u32 {
         self.rejected_messages.load(Ordering::Relaxed)
     }
 
+    /// RT-safe: one relaxed atomic add, no formatting or I/O.
     fn reject_message(&self) {
         self.rejected_messages.fetch_add(1, Ordering::Relaxed);
     }
