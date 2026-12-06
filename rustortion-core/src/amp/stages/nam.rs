@@ -14,14 +14,20 @@ const GAIN_DB_MAX: f32 = 24.0;
 /// `NeuralAmpModeler.cpp` (`_SetOutputGain`).
 pub const NORMALIZE_TARGET_DBFS: f32 = -18.0;
 
-/// Gain that brings a model's metadata `loudness` to [`NORMALIZE_TARGET_DBFS`];
-/// unity when disabled or when the model doesn't record one.
+/// Offset in dB that brings a model's metadata `loudness` to [`NORMALIZE_TARGET_DBFS`],
+/// clamped to the knob range so bogus metadata can't blow up the gain.
+#[must_use]
+pub fn normalization_offset_db(loudness_dbfs: Option<f32>) -> Option<f32> {
+    loudness_dbfs
+        .filter(|l| l.is_finite())
+        .map(|l| (NORMALIZE_TARGET_DBFS - l).clamp(GAIN_DB_MIN, GAIN_DB_MAX))
+}
+
+/// Linear normalization gain; unity when disabled or the model records no loudness.
 #[must_use]
 pub fn normalization_gain(normalize: bool, loudness_dbfs: Option<f32>) -> f32 {
-    match loudness_dbfs {
-        Some(loudness) if normalize && loudness.is_finite() => {
-            db_to_lin(NORMALIZE_TARGET_DBFS - loudness)
-        }
+    match normalization_offset_db(loudness_dbfs) {
+        Some(offset) if normalize => db_to_lin(offset),
         _ => 1.0,
     }
 }
@@ -351,6 +357,15 @@ mod tests {
         assert!((normalization_gain(false, Some(-30.0)) - 1.0).abs() < f32::EPSILON);
         assert!((normalization_gain(true, None) - 1.0).abs() < f32::EPSILON);
         assert!((normalization_gain(true, Some(f32::NAN)) - 1.0).abs() < f32::EPSILON);
+        assert!((normalization_gain(true, Some(f32::INFINITY)) - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn normalization_offset_is_clamped_to_knob_range() {
+        assert_eq!(normalization_offset_db(Some(-80.0)), Some(GAIN_DB_MAX));
+        assert_eq!(normalization_offset_db(Some(-1000.0)), Some(GAIN_DB_MAX));
+        assert_eq!(normalization_offset_db(Some(30.0)), Some(GAIN_DB_MIN));
+        assert!(normalization_gain(true, Some(-1000.0)).is_finite());
     }
 
     #[test]
@@ -369,6 +384,44 @@ mod tests {
                 .expect("fixture is JSON");
         json["metadata"] = metadata.clone();
         NamModel::from_json_str(&json.to_string()).expect("fixture parses")
+    }
+
+    /// Normalization scales the wet signal only, identically in `process` and `process_block`.
+    #[test]
+    fn normalize_scales_wet_only_in_both_paths() {
+        let model = fixture_with_metadata(&serde_json::json!({ "loudness": -26.0 }));
+        let blended = NamConfig {
+            output_gain_db: -3.0,
+            mix: 0.5,
+            ..NamConfig::default()
+        };
+        let wet_only = NamConfig {
+            mix: 1.0,
+            normalize: false,
+            ..blended.clone()
+        };
+        let gain = db_to_lin(NORMALIZE_TARGET_DBFS - -26.0);
+
+        let input: Vec<f32> = (0..256).map(|i| 0.3 * (i as f32 * 0.05).sin()).collect();
+        let mut wet = input.clone();
+        wet_only
+            .build("fixture", &model, 48_000.0)
+            .process_block(&mut wet);
+        let mut block = input.clone();
+        blended
+            .build("fixture", &model, 48_000.0)
+            .process_block(&mut block);
+        let mut per_sample = blended.build("fixture", &model, 48_000.0);
+
+        for ((&x, &w), &b) in input.iter().zip(&wet).zip(&block) {
+            let expected = blended.mix.mul_add(gain.mul_add(w, -x), x);
+            let got = per_sample.process(x);
+            assert!((got - expected).abs() < 1e-4, "process {got} != {expected}");
+            assert!(
+                (b - expected).abs() < 1e-4,
+                "process_block {b} != {expected}"
+            );
+        }
     }
 
     #[test]

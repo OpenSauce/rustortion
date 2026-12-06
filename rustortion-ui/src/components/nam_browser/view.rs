@@ -8,7 +8,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Border, Color, Element, Length, Padding};
 
-use rustortion_core::amp::stages::nam::{NORMALIZE_TARGET_DBFS, NamConfig};
+use rustortion_core::amp::stages::nam::{NamConfig, normalization_offset_db};
 use rustortion_core::nam::{ModelInfo, registry};
 
 use super::NamBrowser;
@@ -383,7 +383,7 @@ fn stage_pane<'a>(ctx: &NamViewContext<'a>, pane: &PaneState) -> Element<'a, Mes
         .push(normalize_row(
             idx,
             cfg.normalize,
-            info.as_ref().and_then(|info| info.loudness_dbfs),
+            normalization_offset_db(info.as_ref().and_then(|info| info.loudness_dbfs)),
             native_rate.is_some(),
         ));
     if let Some(native) = native_rate {
@@ -638,11 +638,11 @@ fn gain_sliders<'a>(idx: usize, cfg: &NamConfig) -> Element<'a, Message> {
 fn normalize_row<'a>(
     idx: usize,
     normalize: bool,
-    loudness: Option<f32>,
+    offset_db: Option<f32>,
     model_loaded: bool,
 ) -> Element<'a, Message> {
     let mut toggle = checkbox(normalize).label(tr!(nam_normalize));
-    if loudness.is_some() {
+    if offset_db.is_some() {
         toggle = toggle.on_toggle(move |on| {
             Message::Stage(idx, StageMessage::Nam(NamMessage::NormalizeToggled(on)))
         });
@@ -650,7 +650,7 @@ fn normalize_row<'a>(
     let mut content = row![toggle]
         .spacing(SPACING_NORMAL)
         .align_y(Alignment::Center);
-    if let Some(note) = normalize_note(normalize, loudness, model_loaded) {
+    if let Some(note) = normalize_note(normalize, offset_db, model_loaded) {
         content = content.push(
             text(note)
                 .size(TEXT_SIZE_SMALL)
@@ -661,9 +661,9 @@ fn normalize_row<'a>(
 }
 
 /// The applied offset when normalizing, or why the toggle is inert.
-fn normalize_note(normalize: bool, loudness: Option<f32>, model_loaded: bool) -> Option<String> {
-    match loudness {
-        Some(dbfs) if normalize => Some(format!("{:+.1} dB", NORMALIZE_TARGET_DBFS - dbfs)),
+fn normalize_note(normalize: bool, offset_db: Option<f32>, model_loaded: bool) -> Option<String> {
+    match offset_db {
+        Some(offset) if normalize => Some(format!("{offset:+.1} dB")),
         Some(_) => None,
         None => model_loaded.then(|| tr!(nam_normalize_unavailable).to_owned()),
     }
@@ -727,20 +727,23 @@ mod tests {
 
     #[test]
     fn normalize_note_shows_the_offset_or_why_it_is_inert() {
+        let note = |normalize, loudness, loaded| {
+            normalize_note(normalize, normalization_offset_db(loudness), loaded)
+        };
+        assert_eq!(note(true, Some(-10.0), true).as_deref(), Some("-8.0 dB"));
+        assert_eq!(note(true, Some(-30.0), true).as_deref(), Some("+12.0 dB"));
+        // Shows the clamped offset the engine actually applies.
+        assert_eq!(note(true, Some(-80.0), true).as_deref(), Some("+24.0 dB"));
+        assert_eq!(note(false, Some(-10.0), true), None);
         assert_eq!(
-            normalize_note(true, Some(-10.0), true).as_deref(),
-            Some("-8.0 dB")
-        );
-        assert_eq!(
-            normalize_note(true, Some(-30.0), true).as_deref(),
-            Some("+12.0 dB")
-        );
-        assert_eq!(normalize_note(false, Some(-10.0), true), None);
-        assert_eq!(
-            normalize_note(true, None, true).as_deref(),
+            note(true, None, true).as_deref(),
             Some(tr!(nam_normalize_unavailable))
         );
-        assert_eq!(normalize_note(true, None, false), None);
+        assert_eq!(
+            note(true, Some(f32::INFINITY), true).as_deref(),
+            Some(tr!(nam_normalize_unavailable))
+        );
+        assert_eq!(note(true, None, false), None);
     }
 
     #[test]
