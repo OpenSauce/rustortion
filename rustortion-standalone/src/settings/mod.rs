@@ -4,7 +4,9 @@ use log::{debug, info};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::i18n::Language;
 use crate::midi::MidiMapping;
@@ -149,27 +151,61 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load() -> Result<Self> {
-        let settings_path = Self::get_settings_path();
+        Self::load_from(&Self::get_settings_path())
+    }
 
+    pub fn save(&self) -> Result<()> {
+        self.save_to(&Self::get_settings_path())
+    }
+
+    /// A file that exists but does not parse is copied to `settings.json.corrupt-<unix-secs>`
+    /// before returning the error, so the next save on defaults cannot lose it.
+    fn load_from(settings_path: &Path) -> Result<Self> {
         if settings_path.exists() {
-            let contents =
-                fs::read_to_string(&settings_path).context("Failed to read settings file")?;
-            let settings: Self =
-                serde_json::from_str(&contents).context("Failed to parse settings")?;
-            debug!("Loaded settings from {}", settings_path.display());
-            Ok(settings)
+            let contents = fs::read(settings_path).context("Failed to read settings file")?;
+            match serde_json::from_slice(&contents) {
+                Ok(settings) => {
+                    debug!("Loaded settings from {}", settings_path.display());
+                    Ok(settings)
+                }
+                Err(parse_err) => {
+                    let backup = Self::backup_corrupt(settings_path)?;
+                    Err(anyhow::Error::new(parse_err).context(format!(
+                        "Failed to parse {}; the original is kept at {}",
+                        settings_path.display(),
+                        backup.display()
+                    )))
+                }
+            }
         } else {
             info!("No settings file found, using defaults");
             let settings = Self::default();
             // Try to save defaults, but don't fail if we can't
-            let _ = settings.save();
+            let _ = settings.save_to(settings_path);
             Ok(settings)
         }
     }
 
-    pub fn save(&self) -> Result<()> {
-        let settings_path = Self::get_settings_path();
+    fn backup_corrupt(settings_path: &Path) -> Result<PathBuf> {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let mut name = settings_path.file_name().unwrap_or_default().to_owned();
+        name.push(format!(".corrupt-{secs}"));
+        let backup = settings_path.with_file_name(name);
+        fs::copy(settings_path, &backup).with_context(|| {
+            format!(
+                "Failed to parse {} and failed to back it up to {}",
+                settings_path.display(),
+                backup.display()
+            )
+        })?;
+        Ok(backup)
+    }
 
+    /// Writes a sibling temp file and renames it over the target, so a crash mid-save
+    /// never leaves a truncated settings file.
+    fn save_to(&self, settings_path: &Path) -> Result<()> {
         // Ensure the config directory exists
         if let Some(parent) = settings_path.parent() {
             fs::create_dir_all(parent).context("Failed to create config directory")?;
@@ -177,7 +213,16 @@ impl Settings {
 
         let json = serde_json::to_string_pretty(self).context("Failed to serialize settings")?;
 
-        fs::write(&settings_path, json).context("Failed to write settings file")?;
+        let mut tmp_name = settings_path.file_name().unwrap_or_default().to_owned();
+        tmp_name.push(format!(".tmp-{}", std::process::id()));
+        let tmp_path = settings_path.with_file_name(tmp_name);
+        let written = fs::File::create(&tmp_path)
+            .and_then(|mut f| f.write_all(json.as_bytes()).and_then(|()| f.sync_all()))
+            .and_then(|()| fs::rename(&tmp_path, settings_path));
+        if let Err(e) = written {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e).context("Failed to write settings file");
+        }
 
         debug!("Saved settings to {}", settings_path.display());
         Ok(())
@@ -215,5 +260,136 @@ impl Settings {
 
     fn get_pipewire_latency(&self) -> String {
         format!("{}/{}", self.audio.buffer_size, self.audio.sample_rate)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CORRUPT: &[u8] = b"{ \"audio\": { \"input_port\": \"my:in\", truncated";
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn backups_in(dir: &Path) -> Vec<PathBuf> {
+        names_in(dir)
+            .into_iter()
+            .filter(|n| n.starts_with("settings.json.corrupt-"))
+            .map(|n| dir.join(n))
+            .collect()
+    }
+
+    fn now_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    #[test]
+    fn invalid_settings_are_backed_up_before_anything_can_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, CORRUPT).unwrap();
+
+        let before = now_secs();
+        let err = Settings::load_from(&path).expect_err("corrupt JSON must not load");
+        let after = now_secs();
+
+        let backups = backups_in(dir.path());
+        assert_eq!(backups.len(), 1, "one backup: {:?}", names_in(dir.path()));
+        let backup = &backups[0];
+        assert_eq!(
+            fs::read(backup).unwrap(),
+            CORRUPT,
+            "backup holds the original"
+        );
+        let secs: u64 = backup
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim_start_matches("settings.json.corrupt-")
+            .parse()
+            .expect("suffix is unix seconds");
+        assert!((before..=after).contains(&secs));
+        assert!(
+            format!("{err:#}").contains(&backup.display().to_string()),
+            "the error names the backup: {err:#}"
+        );
+
+        // The routine save that follows on defaults leaves the backup alone.
+        Settings::default().save_to(&path).unwrap();
+        assert_eq!(fs::read(backup).unwrap(), CORRUPT);
+        assert_eq!(backups_in(dir.path()).len(), 1);
+    }
+
+    #[test]
+    fn non_utf8_settings_count_as_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(Settings::load_from(&path).is_err());
+        assert_eq!(backups_in(dir.path()).len(), 1);
+    }
+
+    #[test]
+    fn valid_settings_round_trip_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut settings = Settings::default();
+        settings.audio.input_port = "my:in".to_owned();
+        settings.midi.controller_name = Some("Pedal".to_owned());
+        settings.selected_preset = Some("Lead".to_owned());
+        settings.save_to(&path).unwrap();
+
+        let loaded = Settings::load_from(&path).unwrap();
+        assert_eq!(loaded.audio.input_port, "my:in");
+        assert_eq!(loaded.midi.controller_name.as_deref(), Some("Pedal"));
+        assert_eq!(loaded.selected_preset.as_deref(), Some("Lead"));
+        assert_eq!(
+            serde_json::to_string(&loaded).unwrap(),
+            serde_json::to_string(&settings).unwrap()
+        );
+        assert!(backups_in(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn save_replaces_the_file_instead_of_rewriting_it_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rustortion").join("settings.json");
+        Settings::default().save_to(&path).unwrap();
+        let old = fs::read(&path).unwrap();
+        // A hard link keeps the old inode: an in-place write would change it, a rename does not.
+        let snapshot = dir.path().join("snapshot");
+        fs::hard_link(&path, &snapshot).unwrap();
+
+        let settings = Settings {
+            preset_dir: "./elsewhere".to_owned(),
+            ..Settings::default()
+        };
+        settings.save_to(&path).unwrap();
+
+        assert_eq!(fs::read(&snapshot).unwrap(), old);
+        assert_eq!(names_in(path.parent().unwrap()), ["settings.json"]);
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(json["preset_dir"], "./elsewhere");
+    }
+
+    #[test]
+    fn missing_settings_load_defaults_and_save_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let settings = Settings::load_from(&path).unwrap();
+        assert_eq!(settings.preset_dir, Settings::default().preset_dir);
+        assert!(path.exists(), "defaults are written on first launch");
+        assert!(backups_in(dir.path()).is_empty());
     }
 }
