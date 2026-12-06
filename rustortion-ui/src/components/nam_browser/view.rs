@@ -111,7 +111,7 @@ impl NamBrowser {
         column![
             filter,
             list,
-            rule::horizontal(1),
+            rule::horizontal(1).style(theme::rule),
             list_footer(dir.as_deref(), catalog.len()),
         ]
         .spacing(SPACING_NORMAL)
@@ -377,9 +377,9 @@ fn stage_pane<'a>(ctx: &NamViewContext<'a>, pane: &PaneState) -> Element<'a, Mes
         ));
     }
     content = content
-        .push(rule::horizontal(1))
+        .push(rule::horizontal(1).style(theme::rule))
         .push(cab_line(info.as_deref(), ctx.ir_bypassed))
-        .push(rule::horizontal(1))
+        .push(rule::horizontal(1).style(theme::rule))
         .push(gain_sliders(idx, cfg))
         .push(normalize_row(
             idx,
@@ -389,7 +389,7 @@ fn stage_pane<'a>(ctx: &NamViewContext<'a>, pane: &PaneState) -> Element<'a, Mes
         ));
     if let Some(native) = native_rate {
         content = content
-            .push(rule::horizontal(1))
+            .push(rule::horizontal(1).style(theme::rule))
             .push(detail_rows(info.as_deref(), native));
     }
 

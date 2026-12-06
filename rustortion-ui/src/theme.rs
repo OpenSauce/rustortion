@@ -40,9 +40,8 @@ pub const VALUE_COLUMN: f32 = 76.0;
 pub const ROW_HEIGHT: f32 = 20.0;
 pub const ROW_PITCH: f32 = 22.0;
 pub const ROW_GAP: f32 = ROW_PITCH - ROW_HEIGHT;
-/// A pick list inside a row; standalone controls (top bar) are 28.
+/// A pick list inside a row.
 pub const FIELD_HEIGHT: f32 = 22.0;
-pub const CONTROL_HEIGHT: f32 = 28.0;
 pub const STAGE_GAP: f32 = SPACE_L;
 
 pub const RADIUS: f32 = 2.0;
@@ -50,7 +49,7 @@ pub const ICON_CELL: f32 = 22.0;
 pub const GLYPH_SIZE: f32 = 14.0;
 /// The shipped icon font's ⏻ and ⚙ are drawn small; 4 px over the body size evens them out.
 pub const ICON_FONT_SIZE: f32 = 17.0;
-/// How far a ghost glyph's hit box hangs past the grid line: half a cell minus half a glyph.
+/// How far the header's × cell hangs past the value edge, so the glyph ends on it (§3: 780).
 pub const GLYPH_OVERHANG: f32 = SPACE_S;
 
 pub const SLIDER_RAIL: f32 = 2.0;
@@ -566,14 +565,6 @@ pub fn panel(theme: &Theme) -> container::Style {
         .color(p.text)
 }
 
-/// A modal's backdrop over the window.
-pub fn backdrop(theme: &Theme) -> container::Style {
-    container::Style::default().background(Color {
-        a: 0.7,
-        ..Palette::of(theme).window
-    })
-}
-
 /// A warning box: the warning colour faintly over the window.
 pub fn warning_panel(theme: &Theme) -> container::Style {
     let p = Palette::of(theme);
@@ -595,20 +586,12 @@ pub fn text_title(theme: &Theme) -> text::Style {
     text_in(Palette::of(theme).title)
 }
 
-pub fn text_body(theme: &Theme) -> text::Style {
-    text_in(Palette::of(theme).text)
-}
-
 pub fn text_meta(theme: &Theme) -> text::Style {
     text_in(Palette::of(theme).meta)
 }
 
 pub fn text_disabled(theme: &Theme) -> text::Style {
     text_in(Palette::of(theme).disabled)
-}
-
-pub fn text_accent(theme: &Theme) -> text::Style {
-    text_in(Palette::of(theme).accent)
 }
 
 pub fn text_success(theme: &Theme) -> text::Style {

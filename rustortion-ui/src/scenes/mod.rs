@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use iced::widget::container;
-use iced::{Element, Font, Length, Size, Theme};
+use iced::{Element, Font, Length, Size};
 use rustortion_core::amp::stages::nam::NamConfig;
 use rustortion_core::ir::cabinet::DEFAULT_IR_GAIN;
 use rustortion_core::nam::{NamLoader, registry};
@@ -125,11 +125,6 @@ impl Scene {
             Shell::Plugin => Font::DEFAULT,
             Shell::Standalone => EMBEDDED_FONT,
         }
-    }
-
-    /// What both shells' `theme()` return for this scene's app.
-    pub fn theme(&self) -> Theme {
-        self.theme.theme()
     }
 }
 

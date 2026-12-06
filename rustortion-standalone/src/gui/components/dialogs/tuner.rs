@@ -92,11 +92,15 @@ impl TunerDisplay {
             .center_x(Length::Fill)
             .center_y(Length::Fill);
 
-        let dialog_content = column![title_row, rule::horizontal(1), tuner_centered,]
-            .spacing(DIALOG_CONTENT_SPACING)
-            .padding(DIALOG_CONTENT_PADDING)
-            .width(Length::Fill)
-            .height(Length::Fill);
+        let dialog_content = column![
+            title_row,
+            rule::horizontal(1).style(theme::rule),
+            tuner_centered,
+        ]
+        .spacing(DIALOG_CONTENT_SPACING)
+        .padding(DIALOG_CONTENT_PADDING)
+        .width(Length::Fill)
+        .height(Length::Fill);
 
         Some(dialog_container(dialog_content.into()))
     }

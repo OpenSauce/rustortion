@@ -136,7 +136,7 @@ pub fn render_with(scene: &Scene, fonts: FontSet) -> Result<Rendered, Error> {
         scene.size,
         scene.scale,
         scene.default_font(),
-        &scene.theme(),
+        &app.iced_theme(),
     )
 }
 

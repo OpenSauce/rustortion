@@ -32,7 +32,6 @@ pub const PADDING_LARGE: f32 = GUTTER;
 pub const BORDER_RADIUS_CARD: f32 = theme::RADIUS;
 pub const BORDER_RADIUS_DIALOG: f32 = theme::RADIUS;
 
-pub const ICON_BUTTON_WIDTH: f32 = ICON_CELL;
 pub const TAB_BUTTON_PADDING: [f32; 2] = [SPACE_XS, SPACE_M];
 
 /// Padding of a word button: its box overhangs the grid by this much, so the word sits on it.
@@ -417,14 +416,21 @@ pub fn section_title(label: &str) -> Element<'_, Message> {
 pub fn section_container(content: Element<'_, Message>) -> Element<'_, Message> {
     container(content)
         .width(Length::Fill)
-        .padding(Padding {
-            top: 0.0,
-            right: GLYPH_OVERHANG,
-            bottom: 0.0,
-            left: RAIL_WIDTH + RAIL_GAP,
-        })
+        .padding(section_padding())
         .into()
 }
+
+/// A stage body's padding plus the rail it has no use for.
+const fn section_padding() -> Padding {
+    let body = body_padding();
+    Padding {
+        left: body.left + RAIL_WIDTH,
+        ..body
+    }
+}
+
+/// Vertical padding that makes a 13 px pick list 22 px tall (`FIELD_HEIGHT`).
+const PICK_LIST_PAD_Y: f32 = (theme::FIELD_HEIGHT - TYPE_BODY * 1.3) / 2.0;
 
 /// The pick list every tab uses: a field with a ⌄ handle and the theme's menu.
 pub fn styled_pick_list<'a, T>(
@@ -437,7 +443,7 @@ where
 {
     pick_list(options.into(), selected, on_change)
         .text_size(TYPE_BODY)
-        .padding([SPACE_XXS_PICK, SPACE_M])
+        .padding([PICK_LIST_PAD_Y, SPACE_M])
         .handle(pick_list::Handle::Static(pick_list::Icon {
             font: EMBEDDED_FONT,
             code_point: '\u{2304}',
@@ -448,9 +454,6 @@ where
         .style(theme::pick_list)
         .menu_style(theme::menu)
 }
-
-/// Vertical padding that makes a 13 px pick list 22 px tall (`FIELD_HEIGHT`).
-const SPACE_XXS_PICK: f32 = (theme::FIELD_HEIGHT - TYPE_BODY * 1.3) / 2.0;
 
 /// Labeled pick list on the same columns as `labeled_slider`; the field runs to the value edge.
 pub fn labeled_picker<'a, T>(
@@ -475,30 +478,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn header_cells_end_on_the_title_edge() {
-        // §3: rail at 20, title text at 74; collapse and bypass cells sit between them.
+    fn header_glyphs_centre_where_the_mockup_draws_them() {
+        // Measured in DS-1 3-amp-stage1-800x600.png: ⌄ centred at x 35, ⏻ at 57.
         let cells_start = GUTTER + RAIL_WIDTH + header_padding().left;
-        assert!((2.0f32.mul_add(ICON_CELL, cells_start) + SPACE_S - 74.0).abs() < f32::EPSILON);
+        assert!((ICON_CELL.mul_add(0.5, cells_start) - 35.0).abs() < 0.5);
+        assert!((ICON_CELL.mul_add(1.5, cells_start) - 57.0).abs() < 0.5);
     }
 
     #[test]
-    fn body_rows_start_on_the_text_edge() {
-        // §3: stage text starts at 30, the same edge as text inside a field.
+    fn bodies_and_sections_start_on_the_text_edge() {
+        // §3: stage text starts at 30, the same edge as text inside a field. A section has no
+        // rail but keeps the edge.
         assert!((GUTTER + RAIL_WIDTH + body_padding().left - 30.0).abs() < f32::EPSILON);
-        assert!(
-            (GUTTER + section_padding_left() - 30.0).abs() < f32::EPSILON,
-            "sections share the edge"
-        );
-    }
-
-    const fn section_padding_left() -> f32 {
-        RAIL_WIDTH + RAIL_GAP
+        assert!((GUTTER + section_padding().left - 30.0).abs() < f32::EPSILON);
+        assert!((section_padding().right - body_padding().right).abs() < f32::EPSILON);
     }
 
     #[test]
     fn pick_list_in_a_row_is_22_px() {
         // §3: controls in a row are 22 px; iced's default line height is 1.3.
-        assert!((2.0f32.mul_add(SPACE_XXS_PICK, TYPE_BODY * 1.3) - 22.0).abs() < 1e-4);
+        assert!((2.0f32.mul_add(PICK_LIST_PAD_Y, TYPE_BODY * 1.3) - 22.0).abs() < 1e-4);
     }
 
     #[test]

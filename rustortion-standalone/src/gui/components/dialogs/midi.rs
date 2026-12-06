@@ -9,7 +9,7 @@ use rustortion_ui::components::dialogs::common::{
 };
 use rustortion_ui::components::dialogs::{DIALOG_CONTENT_PADDING, DIALOG_CONTENT_SPACING};
 use rustortion_ui::components::widgets::common::{
-    SPACING_NORMAL, TEXT_SIZE_INFO, TEXT_SIZE_SECTION_TITLE, TEXT_SIZE_SMALL,
+    SPACING_NORMAL, TEXT_BUTTON_PADDING, TEXT_SIZE_INFO, TEXT_SIZE_SECTION_TITLE, TEXT_SIZE_SMALL,
 };
 use rustortion_ui::messages::MidiMessage;
 use rustortion_ui::theme;
@@ -189,13 +189,16 @@ impl MidiDialog {
 
         let dialog_content = column![
             title_row,
-            rule::horizontal(1),
+            rule::horizontal(1).style(theme::rule),
             controller_section,
-            rule::horizontal(1),
+            rule::horizontal(1).style(theme::rule),
             mappings_section,
-            rule::horizontal(1),
+            rule::horizontal(1).style(theme::rule),
             debug_section,
-            button(tr!(refresh_controllers)).on_press(MidiMessage::RefreshControllers),
+            button(tr!(refresh_controllers))
+                .padding(TEXT_BUTTON_PADDING)
+                .style(theme::text_button)
+                .on_press(MidiMessage::RefreshControllers),
         ]
         .spacing(DIALOG_CONTENT_SPACING)
         .padding(DIALOG_CONTENT_PADDING)

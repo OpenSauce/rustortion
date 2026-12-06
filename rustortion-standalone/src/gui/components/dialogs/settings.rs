@@ -9,8 +9,8 @@ use rustortion_ui::components::dialogs::common::{
 };
 use rustortion_ui::components::dialogs::{DIALOG_CONTENT_PADDING, DIALOG_CONTENT_SPACING};
 use rustortion_ui::components::widgets::common::{
-    PADDING_NORMAL, SPACING_NORMAL, SPACING_TIGHT, TEXT_SIZE_INFO, TEXT_SIZE_LABEL,
-    TEXT_SIZE_SECTION_TITLE, TEXT_SIZE_SMALL,
+    PADDING_NORMAL, SPACING_NORMAL, SPACING_TIGHT, TEXT_BUTTON_PADDING, TEXT_SIZE_INFO,
+    TEXT_SIZE_LABEL, TEXT_SIZE_SECTION_TITLE, TEXT_SIZE_SMALL,
 };
 use rustortion_ui::messages::SettingsMessage;
 use rustortion_ui::theme;
@@ -207,7 +207,10 @@ impl SettingsDialog {
                 text_input(tr!(nam_models_dir), &self.temp_nam_dir)
                     .on_input(SettingsMessage::NamDirChanged)
                     .width(Length::Fill),
-                button(tr!(nam_rescan_models)).on_press(SettingsMessage::RescanNamModels),
+                button(tr!(nam_rescan_models))
+                    .padding(TEXT_BUTTON_PADDING)
+                    .style(theme::text_button)
+                    .on_press(SettingsMessage::RescanNamModels),
             ]
             .spacing(SPACING_NORMAL)
             .align_y(Alignment::Center),
@@ -216,7 +219,10 @@ impl SettingsDialog {
 
         // Control buttons
         let controls = row![
-            button(tr!(refresh_ports)).on_press(SettingsMessage::RefreshPorts),
+            button(tr!(refresh_ports))
+                .padding(TEXT_BUTTON_PADDING)
+                .style(theme::text_button)
+                .on_press(SettingsMessage::RefreshPorts),
             space::horizontal(),
             button(tr!(apply))
                 .on_press(SettingsMessage::Apply)
@@ -227,9 +233,9 @@ impl SettingsDialog {
 
         let dialog_content = column![
             title_row,
-            rule::horizontal(1),
+            rule::horizontal(1).style(theme::rule),
             jack_status_section,
-            rule::horizontal(1),
+            rule::horizontal(1).style(theme::rule),
             row![
                 column![
                     language_section,
@@ -252,7 +258,7 @@ impl SettingsDialog {
             ]
             .spacing(SPACING_NORMAL)
             .padding(SPACING_TIGHT),
-            rule::horizontal(1),
+            rule::horizontal(1).style(theme::rule),
             nam_section,
             controls,
         ]
