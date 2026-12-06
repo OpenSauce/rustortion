@@ -1,13 +1,14 @@
 use nice_plug::prelude::*;
 use nice_plug_iced::iced::PollSubNotifier;
 use nice_plug_iced::{IcedEditor, IcedEditorState};
-use rustortion_core::audio::engine::{Engine, EngineHandle};
+use rustortion_core::audio::engine::{Engine, EngineHandle, PreparedIr};
 use rustortion_core::ir::cabinet::{DEFAULT_IR_GAIN, DEFAULT_MAX_IR_MS};
 use rustortion_core::ir::loader::IrLoader;
 use rustortion_core::preset::InputFilterConfig;
 use rustortion_core::preset::stage_config::StageConfig;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 mod backend;
 mod editor;
@@ -29,6 +30,32 @@ pub fn user_nam_dir() -> std::path::PathBuf {
         .unwrap_or_default()
         .join("rustortion")
         .join("nam")
+}
+
+/// Set once this process has parsed the user NAM folder: the registry is process-global,
+/// so later activations reuse it and only an explicit rescan parses again.
+static NAM_SCANNED: Mutex<bool> = Mutex::new(false);
+
+/// Parse every `.nam` in `dir` into the global registry; the body of an explicit rescan.
+pub(crate) fn load_nam_models(dir: &Path) -> Result<usize, String> {
+    let loader = rustortion_core::nam::NamLoader::new(dir).map_err(|e| e.to_string())?;
+    rustortion_core::nam::registry::init_from_loader(&loader);
+    Ok(loader.available_names().len())
+}
+
+/// Parse `dir` unless `scanned` says this process already has. Held across the parse, so a
+/// second instance activating meanwhile waits for the models its restore needs.
+fn scan_nam_once(scanned: &Mutex<bool>, dir: &Path) {
+    let mut scanned = scanned.lock().unwrap_or_else(PoisonError::into_inner);
+    if *scanned {
+        return;
+    }
+    match load_nam_models(dir) {
+        Ok(count) => nice_log!("Loaded {count} NAM model(s)"),
+        Err(e) => nice_log!("Failed to init NAM loader: {e}"),
+    }
+    // A failed scan also counts: Rescan in the NAM browser is the retry.
+    *scanned = true;
 }
 
 /// Work `process()` hands to the background thread. `Copy`, so queueing one
@@ -53,6 +80,8 @@ enum PluginTask {
         config: InputFilterConfig,
         epoch: u32,
     },
+    /// Decode and install the cabinet the editor picked as IR request `request`.
+    LoadIr { request: u64 },
     /// Report a problem detected on the audio thread. The audio thread only
     /// hands over a `&'static str` (no formatting, no allocation); the logging
     /// itself happens here, off the RT path, and each condition is reported at
@@ -86,6 +115,15 @@ struct EngineSlot {
     filters: Option<InputFilterConfig>,
 }
 
+/// Orders every cabinet install: picks, preset loads, restores and activations each take
+/// the next number, and only the latest one may reach the engine.
+#[derive(Default)]
+struct IrRequests {
+    latest: u64,
+    /// The name a `LoadIr` task for `latest` decodes; `None` for the other kinds.
+    pending: Option<String>,
+}
+
 pub(crate) struct SharedState {
     engine: Mutex<Option<EngineSlot>>,
     /// Bumped by every activation; stage-param tasks carry the value they were queued under.
@@ -116,6 +154,10 @@ pub(crate) struct SharedState {
     pitch_task_pending: AtomicBool,
     /// The same latch for `ApplyInputFilters`.
     filter_task_pending: AtomicBool,
+    /// Lock order: this, then `engine` or `params.ir_name`; never this while holding `engine`.
+    ir_requests: Mutex<IrRequests>,
+    /// Background queue for IR decodes, handed over by `editor()`.
+    task_executor: OnceLock<AsyncExecutor<RustortionPlugin>>,
 }
 
 impl Default for SharedState {
@@ -135,6 +177,8 @@ impl Default for SharedState {
             applied_generation: AtomicU64::new(0),
             pitch_task_pending: AtomicBool::new(false),
             filter_task_pending: AtomicBool::new(false),
+            ir_requests: Mutex::new(IrRequests::default()),
+            task_executor: OnceLock::new(),
         }
     }
 }
@@ -223,6 +267,85 @@ impl SharedState {
     /// The input filters the running engine was last sent, if any.
     pub(crate) fn applied_filters(&self) -> Option<InputFilterConfig> {
         self.engine.lock().ok()?.as_ref()?.filters
+    }
+
+    /// The current IR loader (bound to the host rate of the last activation).
+    pub(crate) fn ir_loader(&self) -> Option<Arc<IrLoader>> {
+        self.ir_loader.lock().ok()?.clone()
+    }
+
+    fn lock_ir_requests(&self) -> std::sync::MutexGuard<'_, IrRequests> {
+        self.ir_requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Take the next IR request number, running `name_step` under the same lock so the
+    /// persisted `ir_name` always belongs to the latest request. Never decode in `name_step`.
+    fn ir_request<T>(&self, pending: Option<String>, name_step: impl FnOnce() -> T) -> (u64, T) {
+        let mut requests = self.lock_ir_requests();
+        let named = name_step();
+        requests.latest = requests.latest.wrapping_add(1);
+        requests.pending = pending;
+        (requests.latest, named)
+    }
+
+    /// Persist the editor's pick and take its request number in one step.
+    pub(crate) fn pick_ir(&self, params: &RustortionParams, name: &str) -> u64 {
+        self.ir_request(Some(name.to_owned()), || {
+            if let Ok(mut persisted) = params.ir_name.lock() {
+                *persisted = Some(name.to_owned());
+            }
+        })
+        .0
+    }
+
+    /// The name `request` asked for, or `None` once a later request superseded it.
+    fn pending_ir(&self, request: u64) -> Option<String> {
+        let requests = self.lock_ir_requests();
+        if requests.latest == request {
+            requests.pending.clone()
+        } else {
+            None
+        }
+    }
+
+    fn ir_request_is_latest(&self, request: u64) -> bool {
+        self.lock_ir_requests().latest == request
+    }
+
+    /// Send `ir` (or a clear, for `None`) to `handle` if `request` is still the latest and
+    /// no activation happened since `epoch`. Check and send share the lock, so a newer
+    /// request's install always follows this one in the engine's FIFO.
+    fn install_ir(
+        &self,
+        request: u64,
+        epoch: u32,
+        handle: &EngineHandle,
+        ir: Option<PreparedIr>,
+    ) -> bool {
+        let requests = self.lock_ir_requests();
+        if requests.latest != request || self.epoch.load(Ordering::Acquire) != epoch {
+            // Dropped after the guard: freeing a convolver need not block a pick.
+            drop(requests);
+            return false;
+        }
+        match ir {
+            Some(prepared) => handle.swap_ir_convolver(prepared),
+            None => handle.clear_ir(),
+        }
+        true
+    }
+
+    /// Queue `LoadIr` for `request` on the background thread.
+    pub(crate) fn queue_ir_load(&self, request: u64) {
+        if let Some(executor) = self.task_executor.get() {
+            executor.execute_background(PluginTask::LoadIr { request });
+        } else {
+            // `editor()` registers the executor before any backend exists.
+            log::debug!("No task executor registered; decoding IR request {request} inline");
+            load_ir_task(self, request);
+        }
     }
 }
 
@@ -431,14 +554,45 @@ struct OversamplingEvent {
     latency_after: u32,
 }
 
-/// Load a cabinet IR by name, preferring the embedded factory copy and falling
-/// back to the filesystem for user-added IRs.
-fn load_ir_by_name(handle: &EngineHandle, loader: &IrLoader, ir_name: &str) {
-    if let Some(bytes) = factory::get_factory_ir(ir_name) {
-        ir_helper::load_and_set_ir_from_bytes(handle, loader, ir_name, &bytes);
-    } else {
-        ir_helper::load_and_set_ir(handle, loader, ir_name);
+/// Install `ir_name`'s cabinet, or clear it for `None`, as IR request `request`.
+/// Decodes on the calling thread; a request superseded before or during it installs nothing.
+fn install_ir_named(
+    shared: &SharedState,
+    handle: &EngineHandle,
+    request: u64,
+    epoch: u32,
+    ir_name: Option<&str>,
+) {
+    let Some(name) = ir_name else {
+        shared.install_ir(request, epoch, handle, None);
+        return;
+    };
+    if !shared.ir_request_is_latest(request) {
+        return;
     }
+    let Some(loader) = shared.ir_loader() else {
+        return;
+    };
+    if let Some(prepared) = ir_helper::decode_ir(&loader, name) {
+        shared.install_ir(request, epoch, handle, Some(prepared));
+    }
+}
+
+/// The `LoadIr` task: decode the editor's pick off the GUI thread and install it unless a
+/// later request or an activation superseded it meanwhile. True if it reached the engine.
+fn load_ir_task(shared: &SharedState, request: u64) -> bool {
+    // Epoch first: an activation after this read fails the install check even if the
+    // loader or handle below already belong to the new engine.
+    let epoch = shared.epoch.load(Ordering::Acquire);
+    let Some(name) = shared.pending_ir(request) else {
+        return false;
+    };
+    let (Some(loader), Some(handle)) = (shared.ir_loader(), shared.engine_handle()) else {
+        log::debug!("IR request {request} dropped: no active engine");
+        return false;
+    };
+    ir_helper::decode_ir(&loader, &name)
+        .is_some_and(|prepared| shared.install_ir(request, epoch, &handle, Some(prepared)))
 }
 
 /// Build `config`'s input filters and send them to the engine. Allocates: never on the audio thread.
@@ -481,10 +635,10 @@ fn do_load_preset(
     name: &str,
     persisted_ir_name: &Mutex<Option<String>>,
 ) {
+    let epoch = shared.epoch.load(Ordering::Acquire);
     let Some(manager) = shared.preset_manager.lock().ok().and_then(|g| g.clone()) else {
         return;
     };
-    let ir_loader = shared.ir_loader.lock().ok().and_then(|g| g.clone());
     let Some(preset) = manager.get_preset_by_name(name) else {
         return;
     };
@@ -495,9 +649,11 @@ fn do_load_preset(
     // previous preset's cabinet would resurrect that cabinet on the next
     // activation — the GUI's preset-load path emits no `IrSelected` for a
     // preset with no IR, so nothing else would clear it.
-    if let Ok(mut persisted) = persisted_ir_name.lock() {
-        (*persisted).clone_from(&preset.ir_name);
-    }
+    let (ir_request, ()) = shared.ir_request(None, || {
+        if let Ok(mut persisted) = persisted_ir_name.lock() {
+            (*persisted).clone_from(&preset.ir_name);
+        }
+    });
 
     // Stages in the amp chain run at the oversampled rate
     #[allow(clippy::cast_precision_loss)]
@@ -517,14 +673,7 @@ fn do_load_preset(
 
     shared.send_pitch(preset.pitch_shift_semitones, false);
 
-    // Load IR if specified
-    if let Some(ir_name) = &preset.ir_name {
-        if let Some(loader) = &ir_loader {
-            load_ir_by_name(handle, loader, ir_name);
-        }
-    } else {
-        handle.clear_ir();
-    }
+    install_ir_named(shared, handle, ir_request, epoch, preset.ir_name.as_deref());
 
     // Set IR gain
     handle.set_ir_gain(preset.ir_gain);
@@ -563,8 +712,8 @@ fn restore_state(
     );
     let stages = activation_stages(loaded, shared.take_gui_stages(), params.chain_state.get());
 
+    let epoch = shared.epoch.load(Ordering::Acquire);
     let preset_manager = shared.preset_manager.lock().ok().and_then(|g| g.clone());
-    let ir_loader = shared.ir_loader.lock().ok().and_then(|g| g.clone());
     // `preset_names` is built from this same list, in the same order.
     let preset = usize::try_from(params.preset_idx.value())
         .ok()
@@ -585,14 +734,10 @@ fn restore_state(
         handle.set_amp_chain(chain);
 
         // Cabinet: the user's pick, else the preset's, else none (as `do_load_preset`).
-        match params.saved_ir_or(preset.and_then(|p| p.ir_name.clone())) {
-            Some(ir_name) => {
-                if let Some(loader) = &ir_loader {
-                    load_ir_by_name(handle, loader, &ir_name);
-                }
-            }
-            None => handle.clear_ir(),
-        }
+        let (ir_request, ir_name) = shared.ir_request(None, || {
+            params.saved_ir_or(preset.and_then(|p| p.ir_name.clone()))
+        });
+        install_ir_named(shared, handle, ir_request, epoch, ir_name.as_deref());
 
         // A restored chain means the host params describe the saved sound. On a fresh
         // insert they hold defaults, and the preset's own pitch and filters apply.
@@ -973,38 +1118,47 @@ impl RustortionPlugin {
     }
 
     /// Load the IR loader, user NAM models and factory presets (disk I/O, main thread).
-    fn load_resources(&mut self) {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let sample_rate = self.sample_rate as usize;
-
-        // Initialize IR loader — used for WAV decoding (resampling, normalization).
-        // Factory IRs are embedded; this also supports user IRs from ~/.config.
+    fn load_resources(&mut self, buffer_config: &BufferConfig) {
         let ir_dir = dirs::config_dir()
             .unwrap_or_default()
             .join("rustortion")
             .join("impulse_responses");
-        match IrLoader::new(&ir_dir, sample_rate) {
-            Ok(loader) => {
-                let loader = Arc::new(loader);
-                if let Ok(mut l) = self.shared.ir_loader.lock() {
-                    *l = Some(loader);
-                }
+        self.load_resources_from(
+            &ir_dir,
+            &user_nam_dir(),
+            &NAM_SCANNED,
+            buffer_config.sample_rate,
+        );
+    }
+
+    /// [`Self::load_resources`] over the given folders; `nam_scanned` guards the NAM parse.
+    fn load_resources_from(
+        &mut self,
+        ir_dir: &Path,
+        nam_dir: &Path,
+        nam_scanned: &Mutex<bool>,
+        sample_rate: f32,
+    ) {
+        // Rebuilt every activation: it resamples to the host rate, and building it only
+        // lists the user IR folder (decoding nothing), so new user IRs show up too.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let loader = match IrLoader::new(ir_dir, sample_rate as usize) {
+            Ok(loader) => Some(Arc::new(loader)),
+            Err(e) => {
+                nice_log!("Failed to init IR loader: {e}");
+                None
             }
-            Err(e) => nice_log!("Failed to init IR loader: {e}"),
+        };
+        if let Ok(mut l) = self.shared.ir_loader.lock() {
+            *l = loader;
         }
 
-        // Load user NAM models from ~/.config/rustortion/nam into the
-        // process-global registry so the NAM stage can resolve models.
-        let nam_dir = user_nam_dir();
-        match rustortion_core::nam::NamLoader::new(&nam_dir) {
-            Ok(loader) => {
-                nice_log!("Loaded {} NAM model(s)", loader.available_names().len());
-                rustortion_core::nam::registry::init_from_loader(&loader);
-            }
-            Err(e) => nice_log!("Failed to init NAM loader: {e}"),
-        }
+        scan_nam_once(nam_scanned, nam_dir);
 
-        // Load factory presets (embedded in binary)
+        // Factory presets are embedded and never change: parse them once per instance.
+        if self.shared.preset_manager.lock().is_ok_and(|m| m.is_some()) {
+            return;
+        }
         let factory_presets = factory::load_factory_presets();
         let names: Vec<String> = factory_presets.iter().map(|p| p.name.clone()).collect();
         self.preset_names.clone_from(&names);
@@ -1079,16 +1233,19 @@ impl RustortionPlugin {
         &mut self,
         buffer_config: &BufferConfig,
         context: &impl ActivateContext<Self>,
-        load: impl FnOnce(&mut Self),
+        load: impl FnOnce(&mut Self, &BufferConfig),
     ) -> bool {
         // Build the Triode table here, not on first use inside `process()`. Idempotent.
         rustortion_core::amp::stages::clipper::init();
         // Before `install_engine` overwrites the config the memory is keyed by.
         self.remember_fifo();
+        // Order matters: the new-rate loader goes in first, then IR decodes queued for the
+        // old engine are superseded, and only then is the new engine published.
+        load(self, buffer_config);
+        self.shared.ir_request(None, || ());
         if !self.install_engine(buffer_config) {
             return false;
         }
-        load(self);
         self.restore_and_report_latency(context);
         true
     }
@@ -1181,6 +1338,10 @@ impl Plugin for RustortionPlugin {
                     apply_filters_task(&shared, &config, epoch);
                     return;
                 }
+                PluginTask::LoadIr { request } => {
+                    load_ir_task(&shared, request);
+                    return;
+                }
                 _ => {}
             }
 
@@ -1192,7 +1353,8 @@ impl Plugin for RustortionPlugin {
                 PluginTask::LogRuntimeIssue(_)
                 | PluginTask::LogOversamplingMode { .. }
                 | PluginTask::ApplyPitch { .. }
-                | PluginTask::ApplyInputFilters { .. } => {
+                | PluginTask::ApplyInputFilters { .. }
+                | PluginTask::LoadIr { .. } => {
                     unreachable!("handled above")
                 }
                 PluginTask::LoadPreset(idx) => load_preset_task(&handle, &shared, &params, idx),
@@ -1249,7 +1411,9 @@ impl Plugin for RustortionPlugin {
         })
     }
 
-    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
+    fn editor(&mut self, async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
+        // Called once per instance; the backend queues IR decodes on it.
+        let _ = self.shared.task_executor.set(async_executor);
         editor::create(
             self.params.clone(),
             self.shared.clone(),
@@ -1411,14 +1575,9 @@ impl Plugin for RustortionPlugin {
     }
 
     fn deactivate(&mut self) {
-        // 1. Clear shared state first -- background tasks become no-ops
+        // 1. Unpublish the engine first, so background tasks become no-ops. The IR loader and
+        //    presets stay: activation replaces the loader and the presets never change.
         self.shared.set_engine(None);
-        if let Ok(mut l) = self.shared.ir_loader.lock() {
-            *l = None;
-        }
-        if let Ok(mut m) = self.shared.preset_manager.lock() {
-            *m = None;
-        }
         // 2. Drop engine resources, keeping its FIFO state for the next activation
         self.remember_fifo();
         self.engine = None;
@@ -1727,7 +1886,7 @@ mod tests {
             process_mode: ProcessMode::Realtime,
         };
         let probe = ActivateProbe::default();
-        assert!(plugin.activate_with(&config, &probe, |p| {
+        assert!(plugin.activate_with(&config, &probe, |p, _| {
             let presets = factory::load_factory_presets();
             p.preset_names = presets.iter().map(|preset| preset.name.clone()).collect();
             let manager = rustortion_core::preset::Manager::new_from_presets(presets);
@@ -2446,5 +2605,522 @@ mod tests {
             );
             plugin.deactivate();
         }
+    }
+
+    // --- PS-2: activation reuses its resources; IR picks decode off the GUI thread ---
+
+    /// A WAV file: `format` 1 = PCM, 3 = IEEE float; `data` is interleaved little-endian.
+    fn wav_bytes(format: u16, channels: u16, sample_rate: u32, bits: u16, data: &[u8]) -> Vec<u8> {
+        let block_align = channels * bits / 8;
+        let data_len = u32::try_from(data.len()).unwrap();
+        let mut wav = Vec::with_capacity(44 + data.len());
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&format.to_le_bytes());
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * u32::from(block_align)).to_le_bytes());
+        wav.extend_from_slice(&block_align.to_le_bytes());
+        wav.extend_from_slice(&bits.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.extend_from_slice(data);
+        wav
+    }
+
+    /// A fresh folder under the build directory (never /tmp), emptied first.
+    fn test_dir(name: &str) -> std::path::PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/ps2-tests")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Echo lags of the two test cabinets at 48 kHz.
+    const ECHO_A: usize = 10;
+    const ECHO_B: usize = 40;
+
+    /// A 48 kHz mono cabinet: a unit impulse plus a half-level echo `lag` samples later.
+    fn write_echo_wav(path: &Path, lag: usize) {
+        let mut samples = [0_i16; 64];
+        samples[0] = i16::MAX;
+        samples[lag] = i16::MAX / 2;
+        let data: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        std::fs::write(path, wav_bytes(1, 1, 48_000, 16, &data)).unwrap();
+    }
+
+    /// A user IR folder holding `a.wav` (echo at `ECHO_A`) and `b.wav` (echo at `ECHO_B`).
+    fn ir_folder(name: &str) -> std::path::PathBuf {
+        let dir = test_dir(name);
+        write_echo_wav(&dir.join("a.wav"), ECHO_A);
+        write_echo_wav(&dir.join("b.wav"), ECHO_B);
+        dir
+    }
+
+    fn peak_index(samples: &[f32]) -> usize {
+        (0..samples.len())
+            .max_by(|&a, &b| samples[a].abs().total_cmp(&samples[b].abs()))
+            .unwrap()
+    }
+
+    /// Level `lag` samples after the peak of an impulse through `engine`, relative to the
+    /// peak: about 0.5 at the loaded cabinet's echo, 0 with no cabinet.
+    fn echo(engine: &mut Engine, lag: usize) -> f32 {
+        let silence = [0.0_f32; 256];
+        let mut out = [0.0_f32; 256];
+        // Flush what earlier calls left ringing.
+        for _ in 0..4 {
+            engine.process(&silence, &mut out).unwrap();
+        }
+        let mut impulse = [0.0_f32; 256];
+        impulse[0] = 1.0;
+        engine.process(&impulse, &mut out).unwrap();
+        let peak = peak_index(&out);
+        out[peak + lag].abs() / out[peak].abs()
+    }
+
+    /// Which test cabinet `engine` plays at 48 kHz: `Some('a')`, `Some('b')`, or `None`.
+    fn playing(engine: &mut Engine) -> Option<char> {
+        let (a, b) = (echo(engine, ECHO_A), echo(engine, ECHO_B));
+        match (a > 0.3, b > 0.3) {
+            (true, false) => Some('a'),
+            (false, true) => Some('b'),
+            (false, false) => None,
+            (true, true) => panic!("both echoes: {a} {b}"),
+        }
+    }
+
+    /// Record every task the editor queues on `shared`'s background executor.
+    fn record_tasks(shared: &SharedState) -> Arc<Mutex<Vec<PluginTask>>> {
+        let queued = Arc::new(Mutex::new(Vec::new()));
+        let sink = queued.clone();
+        let executor = AsyncExecutor::new(
+            Arc::new(move |task| sink.lock().unwrap().push(task)),
+            Arc::new(|_| {}),
+        );
+        assert!(shared.task_executor.set(executor).is_ok());
+        queued
+    }
+
+    /// The `LoadIr` requests queued since the last call; any other task fails the test.
+    fn take_ir_requests(queued: &Mutex<Vec<PluginTask>>) -> Vec<u64> {
+        queued
+            .lock()
+            .unwrap()
+            .drain(..)
+            .map(|task| match task {
+                PluginTask::LoadIr { request } => request,
+                other => panic!("unexpected task {other:?}"),
+            })
+            .collect()
+    }
+
+    /// Shared state as a 48 kHz activation leaves it over [`ir_folder`], with a cabinet in
+    /// the engine and the editor's background queue recorded.
+    struct IrRig {
+        shared: Arc<SharedState>,
+        params: Arc<RustortionParams>,
+        engine: Engine,
+        handle: EngineHandle,
+        queued: Arc<Mutex<Vec<PluginTask>>>,
+        host: Arc<TestHost>,
+        _rt_drop: rustortion_core::audio::rt_drop::RtDropReceiver,
+    }
+
+    impl IrRig {
+        fn new(name: &str) -> Self {
+            let dir = ir_folder(name);
+            let shared = Arc::new(activated_shared());
+            let loader = IrLoader::new(&dir, 48_000).unwrap();
+            *shared.ir_loader.lock().unwrap() = Some(Arc::new(loader));
+            let cabinet = rustortion_core::ir::cabinet::IrCabinet::new(
+                rustortion_core::ir::cabinet::ConvolverType::Fir,
+                48_000 * DEFAULT_MAX_IR_MS / 1000,
+            );
+            let (engine, handle, rt_drop) =
+                Engine::new_for_plugin(48_000, 256, Some(cabinet), 1.0).unwrap();
+            shared.set_engine(Some(handle.clone()));
+            let queued = record_tasks(&shared);
+            Self {
+                shared,
+                params: Arc::new(RustortionParams::default()),
+                engine,
+                handle,
+                queued,
+                host: Arc::new(TestHost::default()),
+                _rt_drop: rt_drop,
+            }
+        }
+
+        /// Factory presets replaced by one preset whose cabinet is `b.wav`.
+        fn with_preset_using_b(name: &str) -> Self {
+            let rig = Self::new(name);
+            let preset = rustortion_core::preset::Preset {
+                name: "Uses B".to_owned(),
+                ir_name: Some("b.wav".to_owned()),
+                ..rustortion_core::preset::Preset::default()
+            };
+            let manager = rustortion_core::preset::Manager::new_from_presets(vec![preset]);
+            *rig.shared.preset_manager.lock().unwrap() = Some(Arc::new(manager));
+            rig
+        }
+
+        fn backend(&self) -> backend::PluginBackend {
+            backend::PluginBackend::new(
+                self.params.clone(),
+                nice_plug::context::gui::GuiContext::new(self.host.clone()),
+                self.shared.clone(),
+            )
+        }
+
+        fn take_ir_requests(&self) -> Vec<u64> {
+            take_ir_requests(&self.queued)
+        }
+
+        fn playing(&mut self) -> Option<char> {
+            playing(&mut self.engine)
+        }
+    }
+
+    #[test]
+    fn set_ir_queues_the_decode_and_keeps_name_and_dirty_synchronous() {
+        let mut rig = IrRig::new("set_ir_queues");
+        rig.backend().set_ir("a.wav");
+
+        assert_eq!(saved_ir(&rig.params).as_deref(), Some("a.wav"));
+        assert_eq!(rig.host.writes.load(Ordering::Relaxed), 1, "one dirty mark");
+        let requests = rig.take_ir_requests();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(rig.playing(), None, "the GUI thread decoded the IR");
+
+        assert!(load_ir_task(&rig.shared, requests[0]));
+        assert_eq!(rig.playing(), Some('a'));
+    }
+
+    #[test]
+    fn a_slow_earlier_decode_never_overrides_a_later_pick() {
+        let mut rig = IrRig::new("slow_decode");
+        let backend = rig.backend();
+        backend.set_ir("a.wav");
+        let [a] = rig.take_ir_requests()[..] else {
+            panic!("one request")
+        };
+        // A's worker gets as far as a finished decode, then stalls before installing.
+        let epoch = rig.shared.epoch.load(Ordering::Acquire);
+        let name = rig.shared.pending_ir(a).unwrap();
+        let slow_a = ir_helper::decode_ir(&rig.shared.ir_loader().unwrap(), &name).unwrap();
+
+        backend.set_ir("b.wav");
+        let [b] = rig.take_ir_requests()[..] else {
+            panic!("one request")
+        };
+        assert!(load_ir_task(&rig.shared, b));
+        assert!(!rig.shared.install_ir(a, epoch, &rig.handle, Some(slow_a)));
+        assert!(!load_ir_task(&rig.shared, a), "a superseded pick installed");
+
+        assert_eq!(rig.playing(), Some('b'));
+        assert_eq!(saved_ir(&rig.params).as_deref(), Some("b.wav"));
+    }
+
+    #[test]
+    fn a_preset_load_after_a_pick_wins_over_its_pending_decode() {
+        let mut rig = IrRig::with_preset_using_b("preset_after_pick");
+        rig.backend().set_ir("a.wav");
+        let [a] = rig.take_ir_requests()[..] else {
+            panic!("one request")
+        };
+
+        load_preset_task(&rig.handle, &rig.shared, &rig.params, 0);
+        assert!(
+            !load_ir_task(&rig.shared, a),
+            "the pick overrode the preset"
+        );
+
+        assert_eq!(saved_ir(&rig.params).as_deref(), Some("b.wav"));
+        assert_eq!(rig.playing(), Some('b'));
+    }
+
+    #[test]
+    fn a_pick_during_a_preset_load_wins_and_the_saved_name_matches() {
+        let mut rig = IrRig::new("pick_during_preset");
+        // A preset load takes its request and writes its cabinet's name...
+        let epoch = rig.shared.epoch.load(Ordering::Acquire);
+        let (preset_request, ()) = rig.shared.ir_request(None, || {
+            *rig.params.ir_name.lock().unwrap() = Some("b.wav".to_owned());
+        });
+        // ...the user picks while it decodes, and its install comes last.
+        rig.backend().set_ir("a.wav");
+        install_ir_named(
+            &rig.shared,
+            &rig.handle,
+            preset_request,
+            epoch,
+            Some("b.wav"),
+        );
+        let [a] = rig.take_ir_requests()[..] else {
+            panic!("one request")
+        };
+        assert!(load_ir_task(&rig.shared, a));
+
+        assert_eq!(saved_ir(&rig.params).as_deref(), Some("a.wav"));
+        assert_eq!(rig.playing(), Some('a'));
+    }
+
+    /// `activate` at `rate` over test folders; a `nam_scanned` already set skips the NAM parse.
+    fn activate_from(
+        plugin: &mut RustortionPlugin,
+        rate: f32,
+        ir_dir: &Path,
+        nam_dir: &Path,
+        nam_scanned: &Mutex<bool>,
+    ) {
+        let probe = ActivateProbe::default();
+        assert!(
+            plugin.activate_with(&bench_config(rate), &probe, |p, config| {
+                p.load_resources_from(ir_dir, nam_dir, nam_scanned, config.sample_rate);
+            })
+        );
+        plugin.reset();
+    }
+
+    /// Samples from a cabinet's peak to its echo.
+    fn echo_lag(samples: &[f32]) -> usize {
+        let peak = peak_index(samples);
+        // Skip the peak's own resampling ripple.
+        let after = &samples[peak + 4..];
+        peak_index(after) + 4
+    }
+
+    #[test]
+    fn reactivation_keeps_the_presets_and_rebuilds_the_ir_loader_at_the_new_rate() {
+        let ir_dir = ir_folder("reactivation_resources");
+        let nam_skipped = Mutex::new(true);
+        let mut plugin = plugin_with_params(0, 0);
+        activate_from(&mut plugin, 48_000.0, &ir_dir, &ir_dir, &nam_skipped);
+        let presets = plugin.shared.preset_manager.lock().unwrap().clone();
+        let presets = presets.expect("factory presets");
+        let names = plugin.preset_names.clone();
+        plugin.deactivate();
+
+        write_echo_wav(&ir_dir.join("c.wav"), ECHO_A);
+        activate_from(&mut plugin, 96_000.0, &ir_dir, &ir_dir, &nam_skipped);
+        let again = plugin.shared.preset_manager.lock().unwrap().clone();
+        assert!(Arc::ptr_eq(&presets, &again.expect("presets kept")));
+        assert_eq!(plugin.preset_names, names);
+
+        let loader = plugin.shared.ir_loader().expect("a loader");
+        assert!(loader.available_ir_names().contains(&"c.wav".to_owned()));
+        // Resampled to 96 kHz: the 48 kHz echo sits twice as many samples out.
+        let lag = echo_lag(&loader.load_by_name("a.wav").unwrap());
+        assert!(lag.abs_diff(2 * ECHO_A) <= 1, "echo lag {lag}");
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn activation_drops_an_ir_decode_that_started_before_it() {
+        let ir_dir = ir_folder("activation_drops");
+        let nam_skipped = Mutex::new(true);
+        let mut plugin = plugin_with_chain(1, 0);
+        activate_from(&mut plugin, 48_000.0, &ir_dir, &ir_dir, &nam_skipped);
+        let queued = record_tasks(&plugin.shared);
+        gui_backend(&plugin).set_ir("a.wav");
+        let [request] = take_ir_requests(&queued)[..] else {
+            panic!("one request")
+        };
+
+        // The worker reads its epoch, name and loader; then the host reactivates at 96 kHz...
+        let epoch = plugin.shared.epoch.load(Ordering::Acquire);
+        let name = plugin.shared.pending_ir(request).unwrap();
+        let old_loader = plugin.shared.ir_loader().unwrap();
+        plugin.deactivate();
+        activate_from(&mut plugin, 96_000.0, &ir_dir, &ir_dir, &nam_skipped);
+        // ...and the handle it reads now is the new engine's, paired with a 48 kHz decode.
+        let handle = plugin.shared.engine_handle().unwrap();
+        let stale = ir_helper::decode_ir(&old_loader, &name).unwrap();
+        assert!(
+            !plugin
+                .shared
+                .install_ir(request, epoch, &handle, Some(stale))
+        );
+        assert!(!load_ir_task(&plugin.shared, request));
+
+        // The restore installed the pick at 96 kHz, and nothing replaced it.
+        let engine = plugin.engine.as_mut().unwrap();
+        let (at_96k, at_48k) = (echo(engine, 2 * ECHO_A), echo(engine, ECHO_A));
+        assert!(at_96k > 0.3 && at_48k < 0.1, "{at_96k} {at_48k}");
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn activation_drops_a_stale_decode_when_the_restore_installs_no_cabinet() {
+        // No chain and no preset at this index: the restore leaves the cabinet alone, so
+        // only the activation's own checks stand between the stale decode and the engine.
+        let ir_dir = ir_folder("activation_drops_no_restore");
+        let nam_skipped = Mutex::new(true);
+        let mut plugin = plugin_with_params(0, 200);
+        activate_from(&mut plugin, 48_000.0, &ir_dir, &ir_dir, &nam_skipped);
+        let queued = record_tasks(&plugin.shared);
+        gui_backend(&plugin).set_ir("a.wav");
+        let [request] = take_ir_requests(&queued)[..] else {
+            panic!("one request")
+        };
+        let epoch = plugin.shared.epoch.load(Ordering::Acquire);
+        let name = plugin.shared.pending_ir(request).unwrap();
+        let old_loader = plugin.shared.ir_loader().unwrap();
+        plugin.deactivate();
+        activate_from(&mut plugin, 96_000.0, &ir_dir, &ir_dir, &nam_skipped);
+        let handle = plugin.shared.engine_handle().unwrap();
+        let stale = ir_helper::decode_ir(&old_loader, &name).unwrap();
+        assert!(
+            !plugin
+                .shared
+                .install_ir(request, epoch, &handle, Some(stale))
+        );
+
+        let engine = plugin.engine.as_mut().unwrap();
+        let at_48k = echo(engine, ECHO_A);
+        assert!(at_48k < 0.1, "a 48 kHz decode plays at 96 kHz: {at_48k}");
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn reactivation_does_not_reparse_the_nam_folder_but_rescan_does() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../rustortion-core/tests/fixtures/reference_standard.nam");
+        let nam_dir = test_dir("nam_once");
+        let ir_dir = test_dir("nam_once_irs");
+        std::fs::copy(&fixture, nam_dir.join("ps2_first.nam")).unwrap();
+        let has = |model: &str| {
+            rustortion_core::nam::registry::available_names()
+                .iter()
+                .any(|n| n.contains(model))
+        };
+        let scanned = Mutex::new(false);
+        let mut plugin = plugin_with_params(0, 0);
+
+        activate_from(&mut plugin, SR, &ir_dir, &nam_dir, &scanned);
+        assert!(has("ps2_first"));
+        plugin.deactivate();
+
+        std::fs::copy(&fixture, nam_dir.join("ps2_second.nam")).unwrap();
+        activate_from(&mut plugin, SR, &ir_dir, &nam_dir, &scanned);
+        assert!(!has("ps2_second"), "reactivation re-parsed the NAM folder");
+        plugin.deactivate();
+
+        // The NAM browser's Rescan (`PluginBackend::rescan_nam_models`) still finds it.
+        assert_eq!(load_nam_models(&nam_dir), Ok(2));
+        assert!(has("ps2_second"));
+    }
+
+    // --- PS-2 benches: `--release --ignored --exact`, with XDG_CONFIG_HOME under the build slot ---
+
+    fn bench_config(sample_rate: f32) -> BufferConfig {
+        BufferConfig {
+            sample_rate,
+            min_buffer_size: None,
+            max_buffer_size: 512,
+            process_mode: ProcessMode::Realtime,
+        }
+    }
+
+    /// A 5 s decaying-noise IR as a 32-bit float WAV (the loader's length limit).
+    fn write_float_wav(path: &Path, sample_rate: u32, channels: u16) {
+        let frames = sample_rate * 5;
+        let mut data = Vec::with_capacity(frames as usize * usize::from(channels) * 4);
+        let mut seed: u32 = 0x1234_5678;
+        #[allow(clippy::cast_precision_loss)]
+        for i in 0..frames {
+            let decay = (-(i as f32) / (sample_rate as f32 * 0.05)).exp();
+            for _ in 0..channels {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = (seed >> 8) as f32 / (1 << 24) as f32 - 0.5;
+                data.extend_from_slice(&(noise * decay).to_le_bytes());
+            }
+        }
+        std::fs::write(path, wav_bytes(3, channels, sample_rate, 32, &data)).unwrap();
+    }
+
+    fn median(mut times: Vec<std::time::Duration>) -> std::time::Duration {
+        times.sort();
+        times[times.len() / 2]
+    }
+
+    #[test]
+    #[ignore = "benchmark: run alone, --release --exact, XDG_CONFIG_HOME set"]
+    fn bench_activation_nam_folder() {
+        let mut plugin = RustortionPlugin::default();
+        let probe = ActivateProbe::default();
+        let mut times = Vec::new();
+        for _ in 0..6 {
+            let start = std::time::Instant::now();
+            assert!(plugin.activate_with(
+                &bench_config(SR),
+                &probe,
+                RustortionPlugin::load_resources
+            ));
+            times.push(start.elapsed());
+            plugin.deactivate();
+        }
+        println!(
+            "PS2-BENCH activation: {} NAM model(s); activation 1 = {:?}; activations 2-6 = {:?}",
+            rustortion_core::nam::registry::available_names().len(),
+            times[0],
+            &times[1..]
+        );
+    }
+
+    #[test]
+    #[ignore = "benchmark: --release"]
+    fn bench_ir_pick_gui_time() {
+        // Its own folder under the build directory, never the user's config.
+        let ir_dir = test_dir("bench_ir_pick");
+        write_float_wav(&ir_dir.join("ps2_worst_192k.wav"), 192_000, 2);
+        write_float_wav(&ir_dir.join("ps2_worst_44k.wav"), 44_100, 2);
+        let cases = [
+            (48_000.0, "Science Amplification/Bass/2x15/15PR400/SM57.wav"),
+            (48_000.0, "ps2_worst_192k.wav"),
+            (192_000.0, "ps2_worst_44k.wav"),
+        ];
+        for (rate, name) in cases {
+            let mut plugin = plugin_with_params(0, 0);
+            let probe = ActivateProbe::default();
+            let dir = ir_dir.clone();
+            assert!(
+                plugin.activate_with(&bench_config(rate), &probe, move |p, _| {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let loader = IrLoader::new(&dir, rate as usize).unwrap();
+                    *p.shared.ir_loader.lock().unwrap() = Some(Arc::new(loader));
+                })
+            );
+            let queued = record_tasks(&plugin.shared);
+            let backend = gui_backend(&plugin);
+            let (mut gui, mut worker) = (Vec::new(), Vec::new());
+            for _ in 0..5 {
+                let start = std::time::Instant::now();
+                backend.set_ir(name);
+                gui.push(start.elapsed());
+                let [request] = take_ir_requests(&queued)[..] else {
+                    panic!("one request")
+                };
+                let start = std::time::Instant::now();
+                assert!(
+                    load_ir_task(&plugin.shared, request),
+                    "{name} did not install"
+                );
+                worker.push(start.elapsed());
+            }
+            println!(
+                "PS2-BENCH ir pick @ {rate} Hz host, {name}: GUI thread median {:?}, \
+                 worker decode median {:?}",
+                median(gui),
+                median(worker)
+            );
+            plugin.deactivate();
+        }
+        let _ = std::fs::remove_dir_all(&ir_dir);
     }
 }
