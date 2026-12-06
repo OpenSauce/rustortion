@@ -67,6 +67,19 @@ fn reverb_tail_seconds(room_size: f32, mix: f32) -> f32 {
     REVERB_LONGEST_COMB_SECONDS * TAIL_FLOOR.log(feedback)
 }
 
+/// Replace every non-finite sample with silence; true if any were found.
+#[inline]
+fn replace_nonfinite(buf: &mut [f32]) -> bool {
+    let mut seen = false;
+    for s in buf.iter_mut() {
+        if !s.is_finite() {
+            *s = 0.0;
+            seen = true;
+        }
+    }
+    seen
+}
+
 pub struct PreparedIr {
     pub name: String,
     /// Boxed so it can be swapped into the cabinet on the RT thread without
@@ -133,7 +146,8 @@ pub struct Engine {
     /// Latch for `fast_path_event`, so it is recorded once and not once per
     /// block if the event goes unread.
     fast_path_reported: bool,
-    /// Set by the master-bus guard when a non-finite sample was replaced.
+    /// Set when a non-finite sample was replaced: at the input, after the chain
+    /// (incl. before each downsample) or on the master bus.
     /// Sticky until read via [`Engine::take_nonfinite_seen`]; the RT thread
     /// only ever sets a `bool` here, reporting happens off the audio thread.
     nonfinite_seen: bool,
@@ -246,6 +260,8 @@ impl Engine {
         if !std::ptr::eq(input.as_ptr(), output.as_ptr()) {
             output[..input.len()].copy_from_slice(input);
         }
+        // A bad host/driver sample must never reach filter or stage state.
+        self.nonfinite_seen |= replace_nonfinite(&mut output[..input.len()]);
         self.apply_input_filters(&mut output[..input.len()]);
 
         if self.samplers.get_oversample_factor() == 1.0 {
@@ -253,6 +269,9 @@ impl Engine {
         } else {
             self.process_with_upsampling(output)?;
         }
+        // Checked here too: the pitch shifter drops NaN bins, so a NaN wedged in
+        // the chain would otherwise never reach the master-bus check.
+        self.guard_nonfinite(output);
 
         if let Some(ref mut shifter) = self.pitch_shifter {
             shifter.process_block(output);
@@ -262,7 +281,7 @@ impl Engine {
             cab.process_block(output);
         }
 
-        self.sanitize_master_bus(output);
+        self.guard_nonfinite(output);
 
         if let Some(ref mut peak_meter) = self.peak_meter {
             peak_meter.process(output);
@@ -322,26 +341,23 @@ impl Engine {
         }
     }
 
-    /// Master-bus safety net: replace any non-finite sample with silence.
+    /// Safety net, run after the chain and on the master bus: replace any
+    /// non-finite sample with silence and, if there was one, [`Engine::reset`].
     ///
-    /// A NaN or infinity produced anywhere upstream (feedback paths in the
-    /// delay, reverb, or EQ at extreme settings are the usual sources) would
-    /// otherwise reach the output *and* stay wedged in that stage's feedback
-    /// state forever, since every subsequent sample it touches becomes NaN too.
-    /// This does not fix the source — it only stops the damage at the output,
-    /// and records that it happened so a non-RT context can report it once.
-    ///
-    /// One branch per sample on an already-branchy master bus; no logging, no
-    /// allocation, nothing that is unsafe on the audio thread.
-    fn sanitize_master_bus(&mut self, output: &mut [f32]) {
-        let mut seen = false;
-        for s in output.iter_mut() {
-            if !s.is_finite() {
-                *s = 0.0;
-                seen = true;
-            }
+    /// The input is sanitised on entry, so a NaN here was made inside the signal
+    /// path (delay/reverb/EQ feedback at extreme settings) and is wedged in that
+    /// stage's state; without the reset every later block is NaN, then silence.
+    /// The flag lets a non-RT context report it; nothing here allocates or logs.
+    fn guard_nonfinite(&mut self, output: &mut [f32]) {
+        if replace_nonfinite(output) {
+            self.recover_from_nonfinite();
         }
-        self.nonfinite_seen |= seen;
+    }
+
+    /// Flag the event and flush the NaN out of every stage's state.
+    fn recover_from_nonfinite(&mut self) {
+        self.nonfinite_seen = true;
+        self.reset();
     }
 
     /// The fixed number of frames the oversampling resamplers work in. Host
@@ -382,7 +398,7 @@ impl Engine {
         self.fast_path_event.take()
     }
 
-    /// Read and clear the non-finite-output flag set by the master-bus guard.
+    /// Read and clear the non-finite flag set by the input and signal-path guards.
     /// Cheap enough to call from the audio thread; the caller is expected to do
     /// the actual reporting elsewhere.
     pub const fn take_nonfinite_seen(&mut self) -> bool {
@@ -502,11 +518,16 @@ impl Engine {
         let upsampled = self.samplers.upsample()?;
 
         self.chain.as_mut().process_block(upsampled);
+        // Before the downsampler: rubato's FFT path panics on a NaN.
+        let bad = replace_nonfinite(upsampled);
 
         let downsampled = self.samplers.downsample()?;
 
         output[..downsampled.len()].copy_from_slice(downsampled);
 
+        if bad {
+            self.recover_from_nonfinite();
+        }
         Ok(())
     }
 
@@ -532,6 +553,9 @@ impl Engine {
         }
 
         let chunk = self.samplers.chunk_frames();
+        // Non-finite chain output is zeroed before each downsample (rubato's FFT
+        // path panics on NaN); the engine is reset once the block is served.
+        let mut bad = false;
 
         if !self.samplers.fifo_engaged() {
             if output.len().is_multiple_of(chunk) {
@@ -539,6 +563,7 @@ impl Engine {
                     self.samplers.copy_input(&output[offset..offset + chunk])?;
                     let upsampled = self.samplers.upsample()?;
                     self.chain.as_mut().process_block(upsampled);
+                    bad |= replace_nonfinite(upsampled);
                     let downsampled = self.samplers.downsample()?;
                     if downsampled.len() != chunk {
                         return Err(anyhow::anyhow!(
@@ -551,6 +576,9 @@ impl Engine {
                 if !self.fast_path_reported {
                     self.fast_path_reported = true;
                     self.fast_path_event = Some(output.len());
+                }
+                if bad {
+                    self.recover_from_nonfinite();
                 }
                 return Ok(());
             }
@@ -565,10 +593,14 @@ impl Engine {
         while self.samplers.fifo_load_chunk() {
             let upsampled = self.samplers.upsample()?;
             self.chain.as_mut().process_block(upsampled);
+            bad |= replace_nonfinite(upsampled);
             self.samplers.downsample_into_fifo()?;
         }
         self.samplers.fifo_pop_output(output);
 
+        if bad {
+            self.recover_from_nonfinite();
+        }
         Ok(())
     }
 

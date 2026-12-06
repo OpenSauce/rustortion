@@ -619,6 +619,82 @@ mod reset {
              audio thread has no way to re-report it"
         );
     }
+
+    /// Passthrough that emits a NaN every `period` samples and counts the
+    /// resets it receives, so the test can see the recovery path ran.
+    struct NanEvery {
+        count: usize,
+        period: usize,
+        resets: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Stage for NanEvery {
+        fn process(&mut self, input: f32) -> f32 {
+            self.count += 1;
+            if self.count.is_multiple_of(self.period) {
+                f32::NAN
+            } else {
+                input
+            }
+        }
+
+        fn reset(&mut self) {
+            self.resets
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        fn set_parameter(&mut self, _: &str, _: f32) -> Result<(), &'static str> {
+            Err("no parameters")
+        }
+
+        fn get_parameter(&self, _: &str) -> Result<f32, &'static str> {
+            Err("no parameters")
+        }
+    }
+
+    #[test]
+    fn nonfinite_recovery_does_not_allocate() {
+        // Covers A32's recovery path: the input sanitiser, and the post-chain
+        // guard's `Engine::reset` when a NaN is made inside the chain.
+        for oversample in [1.0, 4.0] {
+            let (mut engine, handle, _rx, mut input, mut output) = loaded_engine(oversample);
+            let resets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            handle.add_stage(
+                0,
+                Box::new(NanEvery {
+                    count: 0,
+                    period: 3 * BUFFER_SIZE + 17,
+                    resets: resets.clone(),
+                }),
+            );
+            // Drain the AddStage message outside the audit.
+            engine.process(&input, &mut output).unwrap();
+            let _ = engine.take_nonfinite_seen();
+            let resets_before = resets.load(std::sync::atomic::Ordering::Relaxed);
+            input[5] = f32::NAN;
+            input[9] = f32::INFINITY;
+
+            // Several 401-sample NaN periods, each caught by the post-chain guard
+            // in its own block. At 4x this is the fast path only; the FIFO path
+            // adds nothing but `replace_nonfinite` + `Engine::reset`, and that
+            // reset is audited by `engine_reset_with_engaged_fifo_does_not_allocate`.
+            let violations = check_no_alloc(|| {
+                for _ in 0..48 {
+                    engine.process(&input, &mut output).unwrap();
+                }
+            });
+            assert_eq!(
+                violations, 0,
+                "non-finite recovery allocated {violations} time(s) at {oversample}x"
+            );
+            assert!(engine.take_nonfinite_seen());
+            assert!(
+                resets.load(std::sync::atomic::Ordering::Relaxed) > resets_before,
+                "the post-chain guard never reset the chain at {oversample}x"
+            );
+            assert!(output.iter().all(|s| s.is_finite()));
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

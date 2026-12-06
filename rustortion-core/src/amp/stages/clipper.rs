@@ -87,6 +87,10 @@ struct TubeTable {
     table: [f32; Self::SIZE],
     input_min: f32,
     input_max: f32,
+    /// The `[-1, 1]` normalisation shifted by the recentre, so not symmetric
+    /// (≈ [−0.05, 1.95]); the clamp only trims interpolation overshoot.
+    output_min: f32,
+    output_max: f32,
 }
 
 impl TubeTable {
@@ -135,25 +139,38 @@ impl TubeTable {
             };
         }
 
+        let input_min = input_min as f32;
+        let input_max = input_max as f32;
+
+        // Recentre so f(0) = 0 (interpolator weights sum to 1, so this shifts the
+        // whole curve). No rescale: the AC swing, and so the loudness, is unchanged.
+        let idle = Self::interpolate(&table, input_min, input_max, 0.0);
+        for v in &mut table {
+            *v -= idle;
+        }
+
         Self {
             table,
-            input_min: input_min as f32,
-            input_max: input_max as f32,
+            input_min,
+            input_max,
+            output_min: -1.0 - idle,
+            output_max: 1.0 - idle,
         }
     }
 
+    /// Catmull-Rom lookup over `table`, which spans `[input_min, input_max]`.
     #[inline]
-    fn process(&self, input: f32) -> f32 {
-        let clamped = input.clamp(self.input_min, self.input_max);
-        let normalized = (clamped - self.input_min) / (self.input_max - self.input_min);
-        let index_f = normalized * (self.table.len() - 1) as f32;
-        let idx = (index_f as usize).min(self.table.len() - 2);
+    fn interpolate(table: &[f32; Self::SIZE], input_min: f32, input_max: f32, input: f32) -> f32 {
+        let clamped = input.clamp(input_min, input_max);
+        let normalized = (clamped - input_min) / (input_max - input_min);
+        let index_f = normalized * (Self::SIZE - 1) as f32;
+        let idx = (index_f as usize).min(Self::SIZE - 2);
         let frac = index_f - idx as f32;
 
-        let p0 = self.table[idx.saturating_sub(1)];
-        let p1 = self.table[idx];
-        let p2 = self.table[(idx + 1).min(self.table.len() - 1)];
-        let p3 = self.table[(idx + 2).min(self.table.len() - 1)];
+        let p0 = table[idx.saturating_sub(1)];
+        let p1 = table[idx];
+        let p2 = table[(idx + 1).min(Self::SIZE - 1)];
+        let p3 = table[(idx + 2).min(Self::SIZE - 1)];
 
         let coeff_a = (-0.5f32).mul_add(p0, 1.5 * p1) + (-1.5f32).mul_add(p2, 0.5 * p3);
         let coeff_b = 2.5f32.mul_add(-p1, p0) + 2.0f32.mul_add(p2, -0.5 * p3);
@@ -163,7 +180,12 @@ impl TubeTable {
             .mul_add(frac, coeff_b)
             .mul_add(frac, coeff_c)
             .mul_add(frac, p1)
-            .clamp(-1.0, 1.0)
+    }
+
+    #[inline]
+    fn process(&self, input: f32) -> f32 {
+        Self::interpolate(&self.table, self.input_min, self.input_max, input)
+            .clamp(self.output_min, self.output_max)
     }
 }
 
@@ -179,11 +201,16 @@ pub fn init() {
 mod tests {
     use super::*;
 
+    /// Triode output must stay inside its (recentred, asymmetric) range.
+    fn in_triode_range(output: f32) -> bool {
+        (TRIODE_TABLE.output_min - 1e-6..=TRIODE_TABLE.output_max + 1e-6).contains(&output)
+    }
+
     #[test]
     fn test_triode_zero_input() {
         let output = ClipperType::Triode.process(0.0, 1.0);
         assert!(
-            output.is_finite() && (-1.1..=1.1).contains(&output),
+            output.is_finite() && in_triode_range(output),
             "expected finite bounded output for zero input, got {output}"
         );
     }
@@ -195,7 +222,7 @@ mod tests {
                 let input = i as f32 * 0.1;
                 let output = ClipperType::Triode.process(input, drive);
                 assert!(
-                    (-1.1..=1.1).contains(&output),
+                    in_triode_range(output),
                     "output {output} out of bounds for input={input}, drive={drive}"
                 );
             }
@@ -226,19 +253,47 @@ mod tests {
         }
     }
 
+    /// A12: zero in must be zero out, or the preamp's DC blocker passes a step.
     #[test]
-    fn test_triode_table_normalized() {
+    fn test_triode_zero_maps_to_zero() {
+        for drive in [0.5, 1.0, 4.0, 10.0] {
+            let output = ClipperType::Triode.process(0.0, drive);
+            assert!(output.abs() <= 1e-6, "f(0) = {output} at drive={drive}");
+        }
+    }
+
+    #[test]
+    fn test_triode_table_monotonic() {
+        for (i, pair) in TRIODE_TABLE.table.windows(2).enumerate() {
+            assert!(
+                pair[1] >= pair[0],
+                "table falls at {i}: {} -> {}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    /// The recentre is a pure shift: the table still spans 2.0 (the old
+    /// `[-1, 1]` normalisation), so the AC swing and loudness are unchanged.
+    #[test]
+    fn test_triode_recentre_keeps_swing() {
         let table = &TRIODE_TABLE.table;
         let min = table.iter().copied().fold(f32::INFINITY, f32::min);
         let max = table.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         assert!(
-            (min - (-1.0)).abs() < 0.05,
-            "table min should be near -1.0, got {min}"
+            (max - min - 2.0).abs() < 1e-5,
+            "table should span 2.0, got min={min} max={max}"
         );
-        assert!(
-            (max - 1.0).abs() < 0.05,
-            "table max should be near 1.0, got {max}"
-        );
+        assert!(min < 0.0 && max > 0.0, "zero must sit inside the curve");
+        for i in -2000..=2000 {
+            let input = i as f32 * 0.006;
+            let output = ClipperType::Triode.process(input, 1.0);
+            assert!(
+                in_triode_range(output),
+                "f({input}) = {output} out of range"
+            );
+        }
     }
 
     #[test]
@@ -281,8 +336,14 @@ mod tests {
                 for i in -50..=50 {
                     let input = i as f32 * 0.2;
                     let output = clipper.process(input, drive);
+                    // Triode is recentred, so its positive side reaches ≈ 1.95.
+                    let bound = if *clipper == ClipperType::Triode {
+                        -1.5..=2.0
+                    } else {
+                        -1.5..=1.5
+                    };
                     assert!(
-                        (-1.5..=1.5).contains(&output),
+                        bound.contains(&output),
                         "{clipper:?} output {output} out of bounds for input={input}, drive={drive}"
                     );
                 }
@@ -328,7 +389,7 @@ mod tests {
         for input in [-9.0_f32, -7.0, -5.5, 5.5, 7.0, 9.0] {
             let output = ClipperType::Triode.process(input, 1.0);
             assert!(
-                (-1.05..=1.05).contains(&output),
+                in_triode_range(output),
                 "output {output} out of bounds for input={input}"
             );
         }
