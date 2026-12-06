@@ -627,12 +627,12 @@ pub fn text_danger(theme: &Theme) -> text::Style {
 mod tests {
     use super::*;
 
-    /// Within 1/255 per channel: hand-worked values are rounded to bytes.
+    /// Within half a byte per channel: hand-worked values are rounded to the nearest byte.
     fn assert_hex(actual: Color, expected: u32, what: &str) {
         let e = rgb(expected);
         for (a, b) in [(actual.r, e.r), (actual.g, e.g), (actual.b, e.b)] {
             assert!(
-                (a - b).abs() <= 1.0 / 255.0,
+                (a - b).abs() <= 0.51 / 255.0,
                 "{what}: {actual:?} is not #{expected:06x}"
             );
         }
