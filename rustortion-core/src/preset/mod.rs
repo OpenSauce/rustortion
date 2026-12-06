@@ -42,6 +42,10 @@ pub struct Preset {
     pub pitch_shift_semitones: i32,
     #[serde(default)]
     pub input_filters: InputFilterConfig,
+    /// IR on/off. `None` (files written before this field) leaves the IR state unchanged on
+    /// load; skipped when `None` so re-saving such a preset adds no `null`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ir_enabled: Option<bool>,
 }
 
 const fn default_ir_gain() -> f32 {
@@ -59,6 +63,7 @@ impl Default for Preset {
             ir_gain: DEFAULT_IR_GAIN,
             pitch_shift_semitones: 0,
             input_filters: InputFilterConfig::default(),
+            ir_enabled: None,
         }
     }
 }
@@ -81,7 +86,15 @@ impl Preset {
             ir_gain,
             pitch_shift_semitones,
             input_filters,
+            ir_enabled: None,
         }
+    }
+
+    /// Records whether the IR is on, as every save does.
+    #[must_use]
+    pub const fn with_ir_enabled(mut self, enabled: bool) -> Self {
+        self.ir_enabled = Some(enabled);
+        self
     }
 
     pub fn with_description(mut self, description: &str) -> Self {
@@ -127,5 +140,126 @@ mod tests {
         let preset: Preset =
             serde_json::from_str(r#"{"name": "Bare", "stages": [], "ir_name": null}"#).unwrap();
         assert_eq!(preset.ir_gain, 1.0);
+    }
+
+    /// A preset as written before `ir_enabled` existed: `to_string_pretty` output, byte for byte.
+    const LEGACY_FILE: &str = r#"{
+  "name": "Legacy",
+  "description": "Written before the IR switch was stored",
+  "author": null,
+  "stages": [],
+  "ir_name": "cab.wav",
+  "ir_level": 0.5,
+  "pitch_shift_semitones": -2,
+  "input_filters": {
+    "hp_enabled": true,
+    "hp_cutoff": 100.0,
+    "lp_enabled": false,
+    "lp_cutoff": 8000.0
+  }
+}"#;
+
+    /// The files in `presets/` that ship with the app. User presets saved into the same
+    /// directory are deliberately not listed: tests only read, and only these.
+    const SHIPPED_PRESETS: [&str; 12] = [
+        "Bitey",
+        "Clean",
+        "Clean_Eb",
+        "Clean_Overdrive",
+        "Crunch",
+        "Djent",
+        "Djent_Eb",
+        "Funky_Bass",
+        "High_Gain",
+        "NAM_Starter",
+        "Petrucci",
+        "Sabbath",
+    ];
+
+    #[test]
+    fn legacy_file_loads_with_ir_enabled_absent() {
+        let preset: Preset = serde_json::from_str(LEGACY_FILE).unwrap();
+        assert_eq!(preset.ir_enabled, None);
+        assert_eq!(Preset::default().ir_enabled, None);
+    }
+
+    #[test]
+    fn legacy_preset_reserialises_without_null() {
+        let preset: Preset = serde_json::from_str(LEGACY_FILE).unwrap();
+        let json = serde_json::to_string_pretty(&preset).unwrap();
+        assert!(!json.contains("ir_enabled"), "{json}");
+        assert_eq!(json, LEGACY_FILE);
+    }
+
+    /// Through the real save path: re-saving an old preset rewrites the same bytes.
+    #[test]
+    fn legacy_file_resaves_byte_identical() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Legacy.json");
+        std::fs::write(&path, LEGACY_FILE).unwrap();
+
+        let mut manager = Manager::new(dir.path()).unwrap();
+        let preset = manager.get_preset_by_name("Legacy").unwrap().clone();
+        manager.save_preset(&preset).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), LEGACY_FILE);
+    }
+
+    #[test]
+    fn ir_enabled_round_trips() {
+        for enabled in [true, false] {
+            let preset = Preset::default().with_ir_enabled(enabled);
+            let json = serde_json::to_string(&preset).unwrap();
+            assert!(
+                json.contains(&format!(r#""ir_enabled":{enabled}"#)),
+                "{json}"
+            );
+            let back: Preset = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.ir_enabled, Some(enabled));
+        }
+    }
+
+    #[test]
+    fn no_ir_preset_with_ir_off_parses() {
+        let preset: Preset = serde_json::from_str(
+            r#"{"name": "DI", "stages": [], "ir_name": null, "ir_enabled": false}"#,
+        )
+        .unwrap();
+        assert_eq!(preset.ir_name, None);
+        assert_eq!(preset.ir_enabled, Some(false));
+    }
+
+    /// Shipped presets keep today's IR behaviour: none stores `ir_enabled`, and a re-save
+    /// writes exactly the pre-`ir_enabled` key set. Read-only.
+    #[test]
+    fn shipped_presets_load_unchanged() {
+        const LEGACY_KEYS: [&str; 8] = [
+            "author",
+            "description",
+            "input_filters",
+            "ir_level",
+            "ir_name",
+            "name",
+            "pitch_shift_semitones",
+            "stages",
+        ];
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../presets");
+        for stem in SHIPPED_PRESETS {
+            let content = std::fs::read_to_string(dir.join(format!("{stem}.json"))).unwrap();
+            let file: serde_json::Value = serde_json::from_str(&content).unwrap();
+            assert!(file.get("ir_enabled").is_none(), "{stem} ships ir_enabled");
+
+            let preset: Preset = serde_json::from_str(&content).unwrap();
+            assert_eq!(preset.ir_enabled, None, "{stem}");
+
+            let resaved = serde_json::to_value(&preset).unwrap();
+            let keys: Vec<&str> = resaved
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(keys, LEGACY_KEYS, "{stem}");
+        }
     }
 }
