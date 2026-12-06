@@ -2956,6 +2956,38 @@ mod tests {
     }
 
     #[test]
+    fn activation_drops_a_stale_decode_when_the_restore_installs_no_cabinet() {
+        // No chain and no preset at this index: the restore leaves the cabinet alone, so
+        // only the activation's own checks stand between the stale decode and the engine.
+        let ir_dir = ir_folder("activation_drops_no_restore");
+        let nam_skipped = Mutex::new(true);
+        let mut plugin = plugin_with_params(0, 200);
+        activate_from(&mut plugin, 48_000.0, &ir_dir, &ir_dir, &nam_skipped);
+        let queued = record_tasks(&plugin.shared);
+        gui_backend(&plugin).set_ir("a.wav");
+        let [request] = take_ir_requests(&queued)[..] else {
+            panic!("one request")
+        };
+        let epoch = plugin.shared.epoch.load(Ordering::Acquire);
+        let name = plugin.shared.pending_ir(request).unwrap();
+        let old_loader = plugin.shared.ir_loader().unwrap();
+        plugin.deactivate();
+        activate_from(&mut plugin, 96_000.0, &ir_dir, &ir_dir, &nam_skipped);
+        let handle = plugin.shared.engine_handle().unwrap();
+        let stale = ir_helper::decode_ir(&old_loader, &name).unwrap();
+        assert!(
+            !plugin
+                .shared
+                .install_ir(request, epoch, &handle, Some(stale))
+        );
+
+        let engine = plugin.engine.as_mut().unwrap();
+        let at_48k = echo(engine, ECHO_A);
+        assert!(at_48k < 0.1, "a 48 kHz decode plays at 96 kHz: {at_48k}");
+        plugin.deactivate();
+    }
+
+    #[test]
     fn reactivation_does_not_reparse_the_nam_folder_but_rescan_does() {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../rustortion-core/tests/fixtures/reference_standard.nam");
