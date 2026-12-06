@@ -702,6 +702,35 @@ const fn normalize_oversampling(raw: u32) -> u32 {
     }
 }
 
+/// After an apply that read the chain at editor-write count `edits`: if the editor wrote
+/// since, its edit went to the chain the apply then replaced, so install what it wrote.
+fn reinstall_editor_writes(
+    handle: &EngineHandle,
+    params: &RustortionParams,
+    edits: u64,
+    sample_rate: f32,
+    os_factor: u32,
+) {
+    if params.chain_state.edits() == edits {
+        return;
+    }
+    let Some(stages) = params.chain_state.get() else {
+        return;
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let effective_sr = sample_rate * os_factor as f32;
+    let mut chain = rustortion_core::amp::chain::AmplifierChain::new();
+    for stage_cfg in &stages {
+        chain.add_stage(stage_cfg.to_runtime(effective_sr));
+    }
+    for (i, stage_cfg) in stages.iter().enumerate() {
+        if stage_cfg.bypassed() {
+            chain.set_bypassed(i, true);
+        }
+    }
+    handle.set_amp_chain(chain);
+}
+
 /// Apply the persisted state to an engine: shared by `activate()` and `RestoreHostState`.
 ///
 /// The generation is read before any state and recorded as applied only afterwards,
@@ -720,7 +749,7 @@ fn restore_state(
         shared.applied_generation.load(Ordering::Acquire),
     );
     // After a load this is the loaded chain; otherwise the editor's last write.
-    let stages = params.chain_state.get();
+    let (stages, edits) = params.chain_state.get_with_edits();
 
     let epoch = shared.epoch.load(Ordering::Acquire);
     let preset_manager = shared.preset_manager.lock().ok().and_then(|g| g.clone());
@@ -780,6 +809,7 @@ fn restore_state(
     shared
         .applied_generation
         .store(generation, Ordering::Release);
+    reinstall_editor_writes(handle, params, edits, sample_rate, os_factor);
     if loaded {
         // The restore may have rewritten the cabinet name; an open editor re-reads it.
         params.chain_state.mark_changed();
@@ -812,7 +842,9 @@ fn load_preset_task(
         return;
     };
     // The preset plays from now on. Cleared before its chain goes in, so an editor edit
-    // that reaches the new chain is refused and repaired (see `PluginBackend`).
+    // that reaches the new chain is refused and repaired (see `PluginBackend`). An edit
+    // before the clear is discarded with it, so counting from here is enough.
+    let edits = params.chain_state.edits();
     if !params.chain_state.clear_for_preset(generation) {
         return;
     }
@@ -826,6 +858,7 @@ fn load_preset_task(
         &name,
         &params.ir_name,
     );
+    reinstall_editor_writes(handle, params, edits, sample_rate, os_factor);
     // The preset's pitch and filters now play, until the host moves them again.
     shared.host_owns_pitch.store(false, Ordering::Relaxed);
     shared.host_owns_filters.store(false, Ordering::Relaxed);
@@ -1746,6 +1779,36 @@ mod tests {
         restore_state(Some(&handle), &shared, &params, SR, 1);
         assert_eq!(applied(&shared), 1);
         assert!((impulse_gain(&mut engine) - 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn an_editor_write_during_an_apply_is_installed_after_it() {
+        let params = unfiltered_params();
+        editor_store(&params, &[level(1.0)]);
+        let (mut engine, handle, _rt_drop) = Engine::new_for_plugin(48_000, 64, None, 1.0).unwrap();
+        let install = |stages: &[StageConfig]| {
+            let mut chain = rustortion_core::amp::chain::AmplifierChain::new();
+            for stage in stages {
+                chain.add_stage(stage.to_runtime(SR));
+            }
+            handle.set_amp_chain(chain);
+        };
+
+        // The apply reads the chain, the editor writes, then the apply installs what it read.
+        let (read, edits) = params.chain_state.get_with_edits();
+        editor_store(&params, &[level(0.0)]);
+        install(&read.unwrap());
+        reinstall_editor_writes(&handle, &params, edits, SR, 1);
+        assert!(
+            impulse_gain(&mut engine) < 1e-6,
+            "the engine lost the editor's write"
+        );
+
+        // No write meanwhile: the applied chain stays.
+        let (_, edits) = params.chain_state.get_with_edits();
+        install(&[level(0.5)]);
+        reinstall_editor_writes(&handle, &params, edits, SR, 1);
+        assert!((impulse_gain(&mut engine) - 0.5).abs() < 1e-6);
     }
 
     #[test]

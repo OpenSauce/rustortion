@@ -22,6 +22,8 @@ pub struct PersistedChain {
     generation: AtomicU64,
     /// Changes not made by the editor (loads included). Bumped under `stages`' lock.
     revision: AtomicU64,
+    /// Accepted editor writes. Bumped under `stages`' lock.
+    edits: AtomicU64,
 }
 
 impl PersistedChain {
@@ -50,6 +52,18 @@ impl PersistedChain {
         (guard.clone(), self.revision())
     }
 
+    /// Number of accepted editor writes. One atomic load.
+    pub fn edits(&self) -> u64 {
+        self.edits.load(Ordering::Acquire)
+    }
+
+    /// The chain and the editor-write count it reflects, read under one lock. An applier
+    /// compares the count after installing, to catch an edit made meanwhile.
+    pub fn get_with_edits(&self) -> (Option<Vec<StageConfig>>, u64) {
+        let guard = self.lock();
+        (guard.clone(), self.edits())
+    }
+
     /// Editor write, made only if nothing else changed the chain since the editor saw
     /// `seen_revision`. Not a host load. True if written.
     pub fn store_from_editor(&self, stages: &[StageConfig], seen_revision: u64) -> bool {
@@ -59,6 +73,8 @@ impl PersistedChain {
             return false;
         }
         *guard = stages;
+        self.edits.fetch_add(1, Ordering::AcqRel);
+        drop(guard);
         true
     }
 
