@@ -4,7 +4,7 @@ Rustortion is a real-time guitar/bass amp simulator in Rust. It ships as a stand
 and as a VST3/CLAP plugin; both drive the same GUI via `SharedApp<B: ParamBackend>`.
 
 Workspace: `rustortion-core` (DSP, no GUI deps) · `rustortion-ui` (shared iced 0.14 GUI) ·
-`rustortion-standalone` (JACK) · `rustortion-plugin` (nih-plug) · `xtask`.
+`rustortion-standalone` (JACK) · `rustortion-plugin` (nice-plug) · `xtask`.
 
 ## Commands
 
@@ -51,7 +51,7 @@ Input → [Tuner bypass] → Input Filters (HP/LP) → [Upsample] → Amp Chain 
 The engine drives the chain per-block. Stages may override `Stage::process_block` (NAM does,
 via nam-rs's batched `process_buffer`); the default impl loops per sample.
 
-RT thread = JACK process callback (standalone) or nih-plug `process()` (plugin). GUI → engine is
+RT thread = JACK process callback (standalone) or nice-plug `process()` (plugin). GUI → engine is
 crossbeam channels; engine → GUI is atomics (peak meter) and a lock-free sample queue (tuner —
 pitch detection runs on the GUI thread). Nothing allocates, locks, or does I/O on the RT path — `rustortion-core/tests/no_alloc.rs` enforces this in CI.
 
@@ -90,8 +90,8 @@ Nothing to add in `rustortion-plugin/src/params.rs` — stage parameters are not
 - **IR files** live in `impulse_responses/` and `~/.config/rustortion/impulse_responses/`; loading
   is async, off the RT thread. Keep convolver type configurable — FIR beat FFT on the Pi in real
   testing, and the TwoStage tail math is numerically wrong until REV-2 lands.
-- **iced_baseview** is a fork at `github.com/OpenSauce/iced_baseview`, pinned to tag `v0.1.0`.
-  Moving it means tagging a release on the fork first — don't repoint it at a bare `rev`.
+- **The plugin editor** runs on `nice-plug-iced` from crates.io (→ `iced_baseview` 0.6 → baseview
+  0.4), released in lockstep with `nice-plug`; there are no git dependencies — keep it that way.
 - **The plugin exposes 9 global params only** (`params.rs`, ~117 lines): output level, IR gain/bypass,
   pitch shift, HP/LP enable+cutoff, preset index. The nested per-slot param arrays were deleted in
   REV-4 — they were never read by `process()`. Stage settings travel through `chain_state` (preset

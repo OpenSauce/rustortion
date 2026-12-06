@@ -1,4 +1,4 @@
-use nih_plug::prelude::*;
+use nice_plug::prelude::*;
 use rustortion_core::ir::cabinet::{DEFAULT_IR_GAIN, IR_GAIN_MAX_DB, IR_GAIN_MIN_DB};
 use rustortion_core::preset::InputFilterConfig;
 use rustortion_ui::tabs::Tab;
@@ -50,7 +50,7 @@ pub struct RustortionParams {
     /// Cabinet IR the user selected, persisted with DAW project state.
     ///
     /// An IR is identified by name, so unlike cabinet level and bypass this
-    /// cannot be a nih-plug parameter — and it is not part of the stage chain
+    /// cannot be a nice-plug parameter — and it is not part of the stage chain
     /// either, since the cabinet is not a chain stage. Without this field a
     /// user-chosen cabinet silently reverted to the preset's own on every
     /// reactivation and every project reload.

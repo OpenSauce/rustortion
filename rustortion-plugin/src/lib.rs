@@ -1,4 +1,6 @@
-use nih_plug::prelude::*;
+use nice_plug::prelude::*;
+use nice_plug_iced::iced::PollSubNotifier;
+use nice_plug_iced::{IcedEditor, IcedEditorState};
 use rustortion_core::audio::engine::{Engine, EngineHandle};
 use rustortion_core::ir::cabinet::{DEFAULT_IR_GAIN, DEFAULT_MAX_IR_MS};
 use rustortion_core::ir::loader::IrLoader;
@@ -11,6 +13,7 @@ mod editor;
 mod factory;
 pub mod host_state;
 mod ir_helper;
+mod logging;
 pub mod params;
 
 use host_state::{BlockAction, activation_stages, block_action, host_load_pending};
@@ -144,6 +147,9 @@ struct RustortionPlugin {
     /// One-shot guards so an event on the audio thread is logged once per
     /// activation instead of once per block.
     reported: ReportOnce,
+    editor_state: Arc<IcedEditorState>,
+    /// Fired by the editor handle on host param/state changes (`poll_events`).
+    editor_notifier: PollSubNotifier,
 }
 
 /// Bitmask of "already reported" flags. A bitmask rather than a field per
@@ -194,6 +200,8 @@ impl Default for RustortionPlugin {
             output_buf: Vec::new(),
             reported_latency: 0,
             reported: ReportOnce::default(),
+            editor_state: editor::editor_state(),
+            editor_notifier: PollSubNotifier::new(),
         }
     }
 }
@@ -227,7 +235,7 @@ fn log_oversampling_mode(
         }
     };
     if engaged {
-        nih_log!(
+        nice_log!(
             "Oversampling FIFO engaged: host block of {block_len} frames is not \
                              an exact multiple of the {chunk_frames}-frame resampler chunk. \
                              Latency {latency_before} frames ({:.2} ms) -> {latency_after} frames \
@@ -422,7 +430,7 @@ const fn normalize_oversampling(raw: u32) -> u32 {
     }
 }
 
-/// Apply the persisted state to an engine: shared by `initialize()` and `RestoreHostState`.
+/// Apply the persisted state to an engine: shared by `activate()` and `RestoreHostState`.
 ///
 /// The generation is read before any state and recorded as applied only afterwards,
 /// so a host load that lands meanwhile stays pending. Without a handle nothing is recorded.
@@ -582,14 +590,14 @@ impl RustortionPlugin {
     /// Push changed host parameters into the engine, once per block.
     ///
     /// Every check is gated on a delta, so an untouched parameter costs nothing.
-    /// The sentinels reset in [`Plugin::initialize`] are what make the first
+    /// The sentinels reset in [`Plugin::activate`] are what make the first
     /// block of each activation push the real values into the freshly built
     /// engine — that is what stops a setting from silently reverting to the
     /// engine's own default after a disable/re-enable cycle.
     ///
     /// Only parameters whose engine message is allocation-free belong here.
     /// Pitch shift and the input filters have to build stages, so they are
-    /// applied on the main thread in [`Plugin::initialize`] instead.
+    /// applied on the main thread in [`Plugin::activate`] instead.
     ///
     /// "Allocation-free" covers the success path. `EngineHandle::send` formats a
     /// log line if the bounded channel is full, which would allocate here — the
@@ -724,6 +732,7 @@ impl Plugin for RustortionPlugin {
     const MIDI_INPUT: MidiConfig = MidiConfig::None;
     const SAMPLE_ACCURATE_AUTOMATION: bool = false;
 
+    type Editor = IcedEditor;
     type SysExMessage = ();
     type BackgroundTask = PluginTask;
 
@@ -740,7 +749,7 @@ impl Plugin for RustortionPlugin {
             // engine-handle lookup (which is `None` once deactivated).
             match task {
                 PluginTask::LogRuntimeIssue(msg) => {
-                    nih_log!("{msg}");
+                    nice_log!("{msg}");
                     return;
                 }
                 PluginTask::LogOversamplingMode {
@@ -821,25 +830,31 @@ impl Plugin for RustortionPlugin {
                                 shared.store_gui_stages(stages);
                             }
                         }
-                        Err(e) => nih_log!("Failed to create samplers: {e}"),
+                        Err(e) => nice_log!("Failed to create samplers: {e}"),
                     }
                 }
             }
         })
     }
 
-    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
-        Some(Box::new(editor::PluginEditor::new(
+    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
+        editor::create(
             self.params.clone(),
             self.shared.clone(),
-        )))
+            self.editor_state.clone(),
+            self.editor_notifier.clone(),
+        )
     }
 
-    fn initialize(
+    fn setup_logger() -> Option<bool> {
+        Some(logging::install())
+    }
+
+    fn activate(
         &mut self,
         _audio_io_layout: &AudioIOLayout,
         buffer_config: &BufferConfig,
-        context: &mut impl InitContext<Self>,
+        context: &mut impl ActivateContext<Self>,
     ) -> bool {
         self.reported.reset();
         // REV-24: the engine built below starts with its own default IR gain,
@@ -914,7 +929,7 @@ impl Plugin for RustortionPlugin {
                             *l = Some(loader);
                         }
                     }
-                    Err(e) => nih_log!("Failed to init IR loader: {e}"),
+                    Err(e) => nice_log!("Failed to init IR loader: {e}"),
                 }
 
                 // Load user NAM models from ~/.config/rustortion/nam into the
@@ -922,10 +937,10 @@ impl Plugin for RustortionPlugin {
                 let nam_dir = user_nam_dir();
                 match rustortion_core::nam::NamLoader::new(&nam_dir) {
                     Ok(loader) => {
-                        nih_log!("Loaded {} NAM model(s)", loader.available_names().len());
+                        nice_log!("Loaded {} NAM model(s)", loader.available_names().len());
                         rustortion_core::nam::registry::init_from_loader(&loader);
                     }
-                    Err(e) => nih_log!("Failed to init NAM loader: {e}"),
+                    Err(e) => nice_log!("Failed to init NAM loader: {e}"),
                 }
 
                 // Load factory presets (embedded in binary)
@@ -974,7 +989,7 @@ impl Plugin for RustortionPlugin {
                 true
             }
             Err(e) => {
-                nih_log!("Failed to initialize engine: {e}");
+                nice_log!("Failed to initialize engine: {e}");
                 false
             }
         }
@@ -1019,7 +1034,7 @@ impl Plugin for RustortionPlugin {
         };
 
         {
-            // `input_buf`/`output_buf` are sized once in `initialize()` to the
+            // `input_buf`/`output_buf` are sized once in `activate()` to the
             // host's declared `max_buffer_size`. A host that exceeds its own
             // declaration would otherwise panic here on the audio thread and
             // take the DAW down with it, so clamp and silence the excess —
@@ -1108,7 +1123,7 @@ impl Plugin for RustortionPlugin {
 
     /// Flush every delay line, filter, buffer and tail in the engine.
     ///
-    /// nih-plug calls this after each `initialize()` and "at any other time
+    /// nice-plug calls this after each `activate()` and "at any other time
     /// from the audio thread" — in practice, whenever the host relocates the
     /// transport. `Engine::reset` is written to that contract: it zeroes state
     /// in place and never allocates, locks, or does I/O, so this must not be
@@ -1158,8 +1173,8 @@ impl Vst3Plugin for RustortionPlugin {
         &[Vst3SubCategory::Fx, Vst3SubCategory::Distortion];
 }
 
-nih_export_clap!(RustortionPlugin);
-nih_export_vst3!(RustortionPlugin);
+nice_export_clap!(RustortionPlugin);
+nice_export_vst3!(RustortionPlugin);
 
 #[cfg(test)]
 mod tests {
@@ -1258,7 +1273,7 @@ mod tests {
         assert_eq!(session_gains(&shared), Some(vec![0.3]));
     }
 
-    /// Shared state as `initialize()` leaves it: host rate, 1x, factory presets.
+    /// Shared state as `activate()` leaves it: host rate, 1x, factory presets.
     fn activated_shared() -> SharedState {
         let shared = SharedState::default();
         shared.sample_rate.store(SR.to_bits(), Ordering::Relaxed);

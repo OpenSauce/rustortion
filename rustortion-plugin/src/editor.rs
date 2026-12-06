@@ -1,7 +1,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
-use nih_plug::prelude::{Editor, GuiContext};
+use nice_plug::editor::dpi::LogicalSize;
+use nice_plug_iced::iced::{self, PollSubNotifier, Subscription, Task, Theme};
+use nice_plug_iced::{
+    IcedEditor, IcedEditorState, IcedNiceContext, IcedNiceSettings, PersistentState, application,
+    create_iced_editor,
+};
 
 use crate::SharedState;
 use crate::backend::PluginBackend;
@@ -20,249 +26,219 @@ use rustortion_ui::messages::Message;
 use rustortion_ui::stages::StageType;
 use rustortion_ui::tabs::Tab;
 
-// ---------------------------------------------------------------------------
-// Send wrapper for iced_baseview::WindowHandle
-// ---------------------------------------------------------------------------
+/// Fixed editor size in logical pixels.
+const EDITOR_SIZE: LogicalSize<f32> = LogicalSize::new(900.0, 700.0);
 
-/// Wrapper around `iced_baseview::WindowHandle` to satisfy nih-plug's
-/// `Box<dyn Any + Send>` requirement for `Editor::spawn`. The window handle
-/// contains raw pointers (X11 window ID, etc.) that are not `Send` by default,
-/// but in practice the handle is only held as a drop guard by the host and is
-/// never moved across threads.
-struct SendWindowHandle<M: 'static + Send>(
-    #[allow(dead_code)] iced_baseview::window::WindowHandle<M>,
-);
+/// Window size and scale shared by every editor this plugin instance opens.
+pub fn editor_state() -> Arc<IcedEditorState> {
+    IcedEditorState::from_size(EDITOR_SIZE, 1.0)
+}
 
-// SAFETY: The WindowHandle is only stored as a drop guard. The raw pointers it
-// contains (X11 display, etc.) are not accessed from other threads.
-#[allow(clippy::non_send_fields_in_send_ty)]
-unsafe impl<M: 'static + Send> Send for SendWindowHandle<M> {}
-
-// ---------------------------------------------------------------------------
-// nih-plug Editor implementation
-// ---------------------------------------------------------------------------
-
-pub struct PluginEditor {
+/// What the editor needs from the plugin, handed to every window it opens.
+struct EditorFlags {
     params: Arc<RustortionParams>,
     shared_state: Arc<SharedState>,
 }
 
-impl PluginEditor {
-    pub const fn new(params: Arc<RustortionParams>, shared_state: Arc<SharedState>) -> Self {
-        Self {
+pub fn create(
+    params: Arc<RustortionParams>,
+    shared_state: Arc<SharedState>,
+    editor_state: Arc<IcedEditorState>,
+    notifier: PollSubNotifier,
+) -> Option<IcedEditor> {
+    // The derived default poll interval is zero, not the documented 1/64 s.
+    let settings = IcedNiceSettings::new()
+        .with_tile("Rustortion")
+        .with_poll_interval(Duration::from_secs_f64(1.0 / 64.0));
+
+    create_iced_editor(
+        editor_state,
+        EditorFlags {
             params,
             shared_state,
-        }
-    }
+        },
+        notifier,
+        settings,
+        |flags, ctx| {
+            Ok(application(flags, ctx, boot, update, view)
+                .theme(theme)
+                .subscription(subscription)
+                .run())
+        },
+    )
 }
 
-impl Editor for PluginEditor {
-    fn spawn(
-        &self,
-        parent: nih_plug::editor::ParentWindowHandle,
-        context: Arc<dyn GuiContext>,
-    ) -> Box<dyn std::any::Any + Send> {
-        // NOTE: no engine state is captured here — not the engine handle, not
-        // the IR loader, not the sample rate. All three are owned by the engine,
-        // all three are replaced by a `deactivate()`/`initialize()` cycle, and
-        // this window outlives that cycle. `PluginBackend` resolves each of them
-        // from `SharedState` per call instead. `restored_preset_idx` is safe to
-        // read once: it is the DAW's restored value at open time, not engine
-        // state.
-        let restored_preset_idx = self.params.preset_idx.value();
-
-        let flags = PluginAppFlags {
-            params: self.params.clone(),
-            context,
-            shared_state: self.shared_state.clone(),
-            restored_preset_idx,
-        };
-
-        let settings = iced_baseview::Settings {
-            window: iced_baseview::baseview::WindowOpenOptions {
-                title: String::from("Rustortion"),
-                size: iced_baseview::baseview::Size::new(900.0, 700.0),
-                scale: iced_baseview::baseview::WindowScalePolicy::SystemScaleFactor,
-            },
-            graphics_settings: iced_baseview::graphics::Settings::default(),
-            iced_baseview: iced_baseview::settings::IcedBaseviewSettings::default(),
-            ..Default::default()
-        };
-
-        let handle = iced_baseview::open_parented::<PluginApp, _>(&parent, flags, settings);
-
-        Box::new(SendWindowHandle(handle))
-    }
-
-    fn size(&self) -> (u32, u32) {
-        (900, 700)
-    }
-
-    fn set_scale_factor(&self, _factor: f32) -> bool {
-        // We use SystemScaleFactor from baseview; accept but don't
-        // manually resize.
-        true
-    }
-
-    fn param_value_changed(&self, _id: &str, _normalized_value: f32) {
-        // SharedApp reads parameter values on each view(); no explicit
-        // notification plumbing needed.
-    }
-
-    fn param_modulation_changed(&self, _id: &str, _modulation_offset: f32) {}
-
-    fn param_values_changed(&self) {}
-}
-
-// ---------------------------------------------------------------------------
-// iced_baseview Application
-// ---------------------------------------------------------------------------
-
-struct PluginAppFlags {
-    params: Arc<RustortionParams>,
-    context: Arc<dyn GuiContext>,
-    shared_state: Arc<crate::SharedState>,
-    restored_preset_idx: i32,
+#[derive(Debug, Clone)]
+enum EditorMessage {
+    Ui(Message),
+    WindowResized,
 }
 
 struct PluginApp {
     shared: SharedApp<PluginBackend>,
     params: Arc<RustortionParams>,
+    ctx: IcedNiceContext,
 }
 
-impl iced_baseview::Application for PluginApp {
-    type Message = Message;
-    type Theme = iced_baseview::Theme;
-    type Executor = iced_baseview::executor::Default;
-    type Flags = PluginAppFlags;
+fn boot(
+    flags: PersistentState<EditorFlags>,
+    ctx: IcedNiceContext,
+) -> (PluginApp, Task<EditorMessage>) {
+    // Release the shared slot at once so a later spawn never finds it taken.
+    let params = flags.params.clone();
+    let shared_state = flags.shared_state.clone();
+    drop(flags);
 
-    fn new(flags: Self::Flags) -> (Self, iced_baseview::Task<Self::Message>) {
-        // Read the live IR parameters before `flags.params` moves into the backend.
-        // These are what `process()` actually runs on — the host restores them with
-        // the project and may have automated them — so they, not a default, are what
-        // the freshly-opened editor has to agree with.
-        let ir_bypassed = flags.params.ir_bypass.value();
-        let ir_gain = flags.params.ir_gain.value();
-        let params = flags.params.clone();
+    // Host frame size comes from this state, so sync it to the real scale first.
+    ctx.sync_window_size();
 
-        let backend = PluginBackend::new(flags.params, flags.context, flags.shared_state.clone());
+    // NOTE: no engine state is captured here — not the engine handle, not
+    // the IR loader, not the sample rate. All three are owned by the engine,
+    // all three are replaced by a `deactivate()`/`activate()` cycle, and
+    // this window outlives that cycle. `PluginBackend` resolves each of them
+    // from `SharedState` per call instead. `restored_preset_idx` is safe to
+    // read once: it is the DAW's restored value at open time, not engine
+    // state.
+    let restored_preset_idx = params.preset_idx.value();
 
-        let available_irs = backend.get_available_irs();
+    // Read the live IR parameters. These are what `process()` actually runs on —
+    // the host restores them with the project and may have automated them — so
+    // they, not a default, are what the freshly-opened editor has to agree with.
+    let ir_bypassed = params.ir_bypass.value();
+    let ir_gain = params.ir_gain.value();
 
-        let factory_presets = crate::factory::load_factory_presets();
-        let mut preset_handler = PresetHandler::new_from_presets(factory_presets);
+    let backend = PluginBackend::new(
+        params.clone(),
+        ctx.nice_context.clone(),
+        shared_state.clone(),
+    );
 
-        // Seeded from the params rather than `default()`: the NAM tab renders the IR
-        // state as a coloured verdict about the signal chain, so a stale `false` here
-        // means reopening a project with the IR bypassed shows a warning that the
-        // audio contradicts — and the button offered to fix it would write the value
-        // the parameter already held.
-        let mut ir_cabinet = IrCabinetControl::new(ir_bypassed, ir_gain);
-        ir_cabinet.set_available_irs(available_irs);
+    let available_irs = backend.get_available_irs();
 
-        // Check if we have previously stored stages (from a prior editor session
-        // or from DAW-persisted chain state). If so, restore them directly instead
-        // of reloading from the preset file on disk.
-        let stored_stages = flags
-            .shared_state
-            .take_gui_stages()
-            .or_else(|| backend.persisted_chain_state());
+    let factory_presets = crate::factory::load_factory_presets();
+    let mut preset_handler = PresetHandler::new_from_presets(factory_presets);
 
-        // Determine which preset to load on editor open.
-        // If DAW restored a saved preset index, use that; otherwise use the first preset.
-        #[allow(clippy::cast_sign_loss)]
-        let initial_preset_name = if flags.restored_preset_idx >= 0 {
-            let idx = flags.restored_preset_idx as usize;
-            preset_handler.get_available_presets().get(idx).cloned()
-        } else {
-            preset_handler.get_available_presets().first().cloned()
-        };
+    // Seeded from the params rather than `default()`: the NAM tab renders the IR
+    // state as a coloured verdict about the signal chain, so a stale `false` here
+    // means reopening a project with the IR bypassed shows a warning that the
+    // audio contradicts — and the button offered to fix it would write the value
+    // the parameter already held.
+    let mut ir_cabinet = IrCabinetControl::new(ir_bypassed, ir_gain);
+    ir_cabinet.set_available_irs(available_irs);
 
-        // Restoring: show the IR the engine is running. `set_available_irs` picked
-        // the first one, and no preset load is coming to correct it.
-        if stored_stages.is_some() {
-            let preset_ir = initial_preset_name
-                .as_ref()
-                .and_then(|name| preset_handler.get_preset_by_name(name))
-                .and_then(|preset| preset.ir_name.clone());
-            ir_cabinet.set_selected_ir(params.saved_ir_or(preset_ir));
+    // Check if we have previously stored stages (from a prior editor session
+    // or from DAW-persisted chain state). If so, restore them directly instead
+    // of reloading from the preset file on disk.
+    let stored_stages = shared_state
+        .take_gui_stages()
+        .or_else(|| backend.persisted_chain_state());
+
+    // Determine which preset to load on editor open.
+    // If DAW restored a saved preset index, use that; otherwise use the first preset.
+    #[allow(clippy::cast_sign_loss)]
+    let initial_preset_name = if restored_preset_idx >= 0 {
+        let idx = restored_preset_idx as usize;
+        preset_handler.get_available_presets().get(idx).cloned()
+    } else {
+        preset_handler.get_available_presets().first().cloned()
+    };
+
+    // Restoring: show the IR the engine is running. `set_available_irs` picked
+    // the first one, and no preset load is coming to correct it.
+    if stored_stages.is_some() {
+        let preset_ir = initial_preset_name
+            .as_ref()
+            .and_then(|name| preset_handler.get_preset_by_name(name))
+            .and_then(|preset| preset.ir_name.clone());
+        ir_cabinet.set_selected_ir(params.saved_ir_or(preset_ir));
+    }
+
+    // If we have stored stages, pre-select the preset in the handler
+    // (for display) without reloading its stages from disk.
+    if stored_stages.is_some()
+        && let Some(name) = &initial_preset_name
+    {
+        preset_handler.load_preset_by_name(name);
+    }
+
+    let oversampling_factor = backend.oversampling_factor();
+    let shared = SharedApp {
+        backend,
+        stages: Vec::new(),
+        collapsed_stages: Vec::new(),
+        dirty_params: HashMap::new(),
+        active_tab: params
+            .active_tab
+            .lock()
+            .map_or_else(|_| Tab::default(), |t| *t),
+        selected_stage_type: StageType::ALL.first().copied().unwrap_or(StageType::Preamp),
+        ir_cabinet_control: ir_cabinet,
+        pitch_shift_control: PitchShiftControl::new(params.pitch_shift.value()),
+        preset_handler,
+        peak_meter_display: PeakMeterDisplay::default(),
+        hotkey_handler: HotkeyHandler::new(HotkeySettings::default()),
+        input_filter_config: params.input_filters(),
+        oversampling_factor,
+        is_recording: false,
+        nam_browser: NamBrowser::default(),
+    };
+
+    // If we have stored stages, restore them directly.
+    // Otherwise, fire a preset select to load from disk.
+    let init_task = stored_stages.map_or_else(
+        || {
+            initial_preset_name.map_or_else(Task::none, |name| {
+                Task::done(Message::Preset(
+                    rustortion_ui::messages::PresetMessage::Select(name),
+                ))
+            })
+        },
+        |stages| Task::done(Message::SetStages(stages)),
+    );
+
+    (
+        PluginApp {
+            shared,
+            params,
+            ctx,
+        },
+        init_task.map(EditorMessage::Ui),
+    )
+}
+
+fn update(app: &mut PluginApp, message: EditorMessage) -> Task<EditorMessage> {
+    let message = match message {
+        EditorMessage::Ui(message) => message,
+        EditorMessage::WindowResized => {
+            app.ctx.sync_window_size();
+            return Task::none();
         }
-
-        // If we have stored stages, pre-select the preset in the handler
-        // (for display) without reloading its stages from disk.
-        if stored_stages.is_some()
-            && let Some(name) = &initial_preset_name
-        {
-            preset_handler.load_preset_by_name(name);
+    };
+    let task = match app.shared.update(message) {
+        UpdateResult::Handled(task) => task.map(EditorMessage::Ui),
+        UpdateResult::Unhandled(_msg) => {
+            // Standalone-only messages (Settings, Midi, Tuner, Recording)
+            // are silently dropped in plugin mode.
+            Task::none()
         }
-
-        let oversampling_factor = backend.oversampling_factor();
-        let shared = SharedApp {
-            backend,
-            stages: Vec::new(),
-            collapsed_stages: Vec::new(),
-            dirty_params: HashMap::new(),
-            active_tab: params
-                .active_tab
-                .lock()
-                .map_or_else(|_| Tab::default(), |t| *t),
-            selected_stage_type: StageType::ALL.first().copied().unwrap_or(StageType::Preamp),
-            ir_cabinet_control: ir_cabinet,
-            pitch_shift_control: PitchShiftControl::new(params.pitch_shift.value()),
-            preset_handler,
-            peak_meter_display: PeakMeterDisplay::default(),
-            hotkey_handler: HotkeyHandler::new(HotkeySettings::default()),
-            input_filter_config: params.input_filters(),
-            oversampling_factor,
-            is_recording: false,
-            nam_browser: NamBrowser::default(),
-        };
-
-        // If we have stored stages, restore them directly.
-        // Otherwise, fire a preset select to load from disk.
-        let init_task = stored_stages.map_or_else(
-            || {
-                initial_preset_name.map_or_else(iced_baseview::Task::none, |name| {
-                    iced_baseview::Task::done(Message::Preset(
-                        rustortion_ui::messages::PresetMessage::Select(name),
-                    ))
-                })
-            },
-            |stages| iced_baseview::Task::done(Message::SetStages(stages)),
-        );
-
-        (Self { shared, params }, init_task)
+    };
+    if let Ok(mut tab) = app.params.active_tab.lock() {
+        *tab = app.shared.active_tab;
     }
+    task
+}
 
-    fn update(&mut self, message: Self::Message) -> iced_baseview::Task<Self::Message> {
-        let task = match self.shared.update(message) {
-            UpdateResult::Handled(task) => task,
-            UpdateResult::Unhandled(_msg) => {
-                // Standalone-only messages (Settings, Midi, Tuner, Recording)
-                // are silently dropped in plugin mode.
-                iced_baseview::Task::none()
-            }
-        };
-        if let Ok(mut tab) = self.params.active_tab.lock() {
-            *tab = self.shared.active_tab;
-        }
-        task
-    }
+fn view(app: &PluginApp) -> iced::Element<'_, EditorMessage> {
+    app.shared.view().map(EditorMessage::Ui)
+}
 
-    fn view(
-        &self,
-    ) -> iced_baseview::Element<'_, Self::Message, Self::Theme, iced_baseview::Renderer> {
-        self.shared.view()
-    }
+const fn theme(_app: &PluginApp) -> Theme {
+    Theme::TokyoNight
+}
 
-    fn theme(&self) -> Self::Theme {
-        iced_baseview::Theme::TokyoNight
-    }
-
-    fn subscription(
-        &self,
-        _window_subs: &mut iced_baseview::WindowSubs<Self::Message>,
-    ) -> iced_baseview::futures::Subscription<Self::Message> {
-        self.shared.subscription()
-    }
+fn subscription(app: &PluginApp) -> Subscription<EditorMessage> {
+    Subscription::batch([
+        app.shared.subscription().map(EditorMessage::Ui),
+        iced::window_resized().map(|()| EditorMessage::WindowResized),
+    ])
 }

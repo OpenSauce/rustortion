@@ -1,7 +1,7 @@
 //! Detecting host state loads: the persisted stage chain and the pure decisions built on it.
 
-use nih_plug::params::persist::{deserialize_field, serialize_field};
-use nih_plug::prelude::{ParamPtr, Params};
+use nice_plug::params::persist::{deserialize_field, serialize_field};
+use nice_plug::prelude::{ParamPtr, Params};
 use rustortion_core::preset::stage_config::StageConfig;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -60,7 +60,7 @@ unsafe impl Params for PersistedChain {
                 serialized.insert(CHAIN_STATE_KEY.to_owned(), data);
             }
             Err(err) => {
-                nih_plug::nih_debug_assert_failure!("Could not serialize chain_state: {}", err);
+                nice_plug::nice_debug_assert_failure!("Could not serialize chain_state: {}", err);
             }
         }
         serialized
@@ -75,7 +75,7 @@ unsafe impl Params for PersistedChain {
                 .and_then(|data| match deserialize_field(data) {
                     Ok(stages) => stages,
                     Err(err) => {
-                        nih_plug::nih_debug_assert_failure!(
+                        nice_plug::nice_debug_assert_failure!(
                             "Could not deserialize chain_state: {}",
                             err
                         );
