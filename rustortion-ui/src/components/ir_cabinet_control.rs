@@ -1,5 +1,6 @@
 use iced::widget::{checkbox, column, pick_list, row, slider, text};
 use iced::{Alignment, Element, Length};
+use rustortion_core::ir::cabinet::{DEFAULT_IR_GAIN, IR_GAIN_MAX_DB, IR_GAIN_MIN_DB};
 
 use crate::components::widgets::common::{
     COLOR_SUBTLE, COLOR_SUCCESS, COLOR_WARNING, SPACING_NORMAL, TEXT_SIZE_INFO, section_container,
@@ -17,7 +18,7 @@ pub struct IrCabinetControl {
 
 impl Default for IrCabinetControl {
     fn default() -> Self {
-        Self::new(false, 0.1)
+        Self::new(false, DEFAULT_IR_GAIN)
     }
 }
 
@@ -80,13 +81,18 @@ impl IrCabinetControl {
             .label(tr!(bypassed))
             .on_toggle(Message::IrBypassed);
 
-        let gain_label = format!("{}:", tr!(gain));
+        // Shown in dB over the same range as the plugin's host parameter; 0 dB is unity.
+        // `max(0.0)`: a negative gain from a hand-edited preset would otherwise show as NaN.
+        let gain_db = (20.0 * self.gain.max(0.0).log10()).clamp(IR_GAIN_MIN_DB, IR_GAIN_MAX_DB);
+        let gain_label = format!("{}:", tr!(level));
         let gain_control = row![
             text(gain_label).width(Length::Fixed(80.0)),
-            slider(0.0..=1.0, self.gain, Message::IrGainChanged)
-                .width(Length::FillPortion(7))
-                .step(0.01_f32),
-            text(format!("{:.0}%", self.gain * 100.0)).width(Length::FillPortion(2)),
+            slider(IR_GAIN_MIN_DB..=IR_GAIN_MAX_DB, gain_db, |db| {
+                Message::IrGainChanged(10.0_f32.powf(db / 20.0))
+            })
+            .width(Length::FillPortion(7))
+            .step(0.5_f32),
+            text(format!("{gain_db:+.1} dB")).width(Length::FillPortion(2)),
         ]
         .spacing(SPACING_NORMAL)
         .align_y(Alignment::Center);

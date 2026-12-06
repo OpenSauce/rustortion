@@ -11,8 +11,15 @@ pub enum ConvolverType {
     TwoStage,
 }
 
-/// Default maximum IR length in milliseconds for truncation
+/// Maximum IR length in milliseconds; the loader truncates every IR to this.
 pub const DEFAULT_MAX_IR_MS: usize = 50;
+
+/// Cab level range offered by every control surface (GUI slider, plugin parameter).
+pub const IR_GAIN_MIN_DB: f32 = -30.0;
+pub const IR_GAIN_MAX_DB: f32 = 6.0;
+
+/// Unity: the loader level-matches IRs, so the cab needs no make-up gain.
+pub const DEFAULT_IR_GAIN: f32 = 1.0;
 
 pub struct IrCabinet {
     /// Boxed so the convolver can be swapped in/out on the RT thread by
@@ -42,7 +49,7 @@ impl IrCabinet {
             convolver,
             has_ir: false,
             bypassed: false,
-            output_gain: 0.1,
+            output_gain: DEFAULT_IR_GAIN,
         }
     }
 

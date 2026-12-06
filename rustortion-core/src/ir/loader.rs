@@ -1,8 +1,11 @@
 use anyhow::{Context, Result, anyhow};
 use hound::WavReader;
-use log::{debug, warn};
+use log::{debug, info, warn};
+use realfft::RealFftPlanner;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+use crate::ir::cabinet::DEFAULT_MAX_IR_MS;
 
 use rubato::audioadapter_buffers::direct::SequentialSliceOfVecs;
 use rubato::{
@@ -11,6 +14,26 @@ use rubato::{
 };
 
 const MAX_IR_LENGTH_SECONDS: u64 = 5;
+
+/// Band a loaded IR is scaled to unity gain over — where a guitar cab does its work.
+const UNITY_BAND_HZ: (f32, f32) = (80.0, 5000.0);
+
+/// Samples below this fraction of the IR's peak count as silence when trimming.
+const SILENCE_RATIO: f32 = 1e-6;
+
+/// An IR whose in-band RMS response is below this share of its full-band RMS response is
+/// not a cab (a tone, a click), and level-matching it would apply a huge make-up gain.
+/// Real cab IRs sit well above 1.0.
+const MIN_BAND_SHARE: f32 = 0.25;
+
+/// Shortest FFT used to measure an IR's response; keeps the band well resolved for short IRs.
+const MIN_RESPONSE_FFT_LEN: usize = 16_384;
+
+const RESAMPLE_CHUNK: usize = 1024;
+
+/// Source samples of resampler pre-ring kept ahead of the IR. Cutting it all off at the
+/// first sample bends the response by several dB; 8 samples is under 0.2 ms of latency.
+const RESAMPLE_PRE_RING: usize = 8;
 
 pub struct IrLoader {
     available_ir_paths: Vec<(String, PathBuf)>,
@@ -85,7 +108,8 @@ impl IrLoader {
                 .collect::<Result<Vec<_>, _>>()
                 .context("Failed to read float samples")?
         } else {
-            let max_val = (1 << (spec.bits_per_sample - 1)) as f32;
+            // i64: `1 << 31` is negative as an i32, which inverted 32-bit files.
+            let max_val = (1_i64 << (spec.bits_per_sample - 1)) as f32;
             reader
                 .into_samples::<i32>()
                 .map(|s| s.map(|v| v as f32 / max_val))
@@ -102,27 +126,23 @@ impl IrLoader {
             samples
         };
 
-        let mut resampled = if spec.sample_rate != self.target_sample_rate as u32 {
+        // Trim before resampling: afterwards the resampler's pre-ring hides the silence.
+        let mono = skip_leading_silence(&mono)?;
+
+        let resampled = if spec.sample_rate != self.target_sample_rate as u32 {
             debug!(
                 "Resampling IR from {} Hz to {} Hz",
                 spec.sample_rate, self.target_sample_rate
             );
-            resample(&mono, spec.sample_rate, self.target_sample_rate as u32)?
+            // Zeros ahead of the IR give the resampler room for its pre-ring.
+            let mut padded = vec![0.0; RESAMPLE_PRE_RING];
+            padded.extend_from_slice(mono);
+            resample(&padded, spec.sample_rate, self.target_sample_rate as u32)?
         } else {
-            mono
+            mono.to_vec()
         };
 
-        if let Some(max) = resampled.iter().fold(None::<f32>, |m, &x| {
-            Some(m.map_or_else(|| x.abs(), |mm| mm.max(x.abs())))
-        }) && max > 0.0
-        {
-            let g = 0.9 / max;
-            for s in &mut resampled {
-                *s *= g;
-            }
-        }
-
-        Ok(resampled)
+        prepare_ir(&resampled, self.target_sample_rate)
     }
 
     pub fn scan_ir_directory(&mut self) -> Result<()> {
@@ -156,7 +176,10 @@ impl IrLoader {
 
             if path.is_dir() {
                 self.scan_recursive(&path, base_dir)?;
-            } else if path.extension().and_then(|s| s.to_str()) == Some("wav") {
+            } else if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+            {
                 let relative_path = path
                     .strip_prefix(base_dir)
                     .unwrap_or(&path)
@@ -170,7 +193,98 @@ impl IrLoader {
     }
 }
 
-/// resample takes input samples at a given sample_rate and returns them in the target sample_rate
+/// Turn decoded samples into convolver coefficients: trim silence, cap the length at
+/// `DEFAULT_MAX_IR_MS`, then scale to unity gain across `UNITY_BAND_HZ` (not to a sample
+/// peak, which says nothing about how loud the cab is).
+fn prepare_ir(samples: &[f32], sample_rate: usize) -> Result<Vec<f32>> {
+    let samples = skip_leading_silence(samples)?;
+    let threshold = peak_of(samples) * SILENCE_RATIO;
+
+    let max_len = sample_rate * DEFAULT_MAX_IR_MS / 1000;
+    if samples.len() > max_len {
+        info!(
+            "IR truncated from {} to {max_len} samples ({DEFAULT_MAX_IR_MS} ms)",
+            samples.len()
+        );
+    }
+
+    let mut ir = samples[..samples.len().min(max_len)].to_vec();
+    while ir.last().is_some_and(|x| x.abs() <= threshold) {
+        ir.pop();
+    }
+
+    // Measure at peak 1.0: squaring the samples of a very quiet file underflows f32.
+    let peak = peak_of(&ir);
+    for sample in &mut ir {
+        *sample /= peak;
+    }
+
+    // By Parseval this is the RMS response over the whole spectrum.
+    let full_band_gain = ir.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let band_gain = band_rms_gain(&ir, sample_rate)?;
+    if !band_gain.is_finite() || band_gain < full_band_gain * MIN_BAND_SHARE {
+        return Err(anyhow!(
+            "IR has too little response between {} Hz and {} Hz to be a cabinet",
+            UNITY_BAND_HZ.0,
+            UNITY_BAND_HZ.1
+        ));
+    }
+
+    for sample in &mut ir {
+        *sample /= band_gain;
+    }
+
+    Ok(ir)
+}
+
+fn peak_of(samples: &[f32]) -> f32 {
+    samples.iter().fold(0.0_f32, |m, x| m.max(x.abs()))
+}
+
+/// Drop the samples ahead of the first one above `SILENCE_RATIO` of the peak.
+fn skip_leading_silence(samples: &[f32]) -> Result<&[f32]> {
+    // Checked per sample: `f32::max` skips NaN, so the peak alone would miss it.
+    if samples.iter().any(|x| !x.is_finite()) {
+        return Err(anyhow!("IR contains invalid (non-finite) samples"));
+    }
+    let peak = peak_of(samples);
+    if peak <= 0.0 {
+        return Err(anyhow!("IR is silent"));
+    }
+
+    let threshold = peak * SILENCE_RATIO;
+    let start = samples
+        .iter()
+        .position(|x| x.abs() > threshold)
+        .unwrap_or(0);
+    Ok(&samples[start..])
+}
+
+/// RMS magnitude of the IR's frequency response across `UNITY_BAND_HZ`.
+fn band_rms_gain(ir: &[f32], sample_rate: usize) -> Result<f32> {
+    let fft_len = ir.len().next_power_of_two().max(MIN_RESPONSE_FFT_LEN);
+    let fft = RealFftPlanner::<f32>::new().plan_fft_forward(fft_len);
+
+    let mut padded = fft.make_input_vec();
+    padded[..ir.len()].copy_from_slice(ir);
+    let mut spectrum = fft.make_output_vec();
+    fft.process(&mut padded, &mut spectrum)
+        .map_err(|e| anyhow!("IR response FFT failed: {e}"))?;
+
+    let bin_hz = sample_rate as f32 / fft_len as f32;
+    let lo = (UNITY_BAND_HZ.0 / bin_hz).ceil() as usize;
+    let hi = ((UNITY_BAND_HZ.1 / bin_hz).floor() as usize).min(spectrum.len() - 1);
+    if lo > hi {
+        return Err(anyhow!("sample rate {sample_rate} Hz is too low for an IR"));
+    }
+
+    let band = &spectrum[lo..=hi];
+    let power: f64 = band.iter().map(|c| f64::from(c.norm_sqr())).sum();
+    Ok((power / band.len() as f64).sqrt() as f32)
+}
+
+/// Resample `samples` from `from_rate` to `to_rate`, time-aligned with the input: the
+/// resampler's own delay is trimmed off the front and its tail is flushed out the back.
 fn resample(samples: &[f32], from_rate: u32, to_rate: u32) -> Result<Vec<f32>> {
     if from_rate == to_rate {
         return Ok(samples.to_vec());
@@ -187,19 +301,25 @@ fn resample(samples: &[f32], from_rate: u32, to_rate: u32) -> Result<Vec<f32>> {
     };
 
     let mut resampler =
-        Async::<f32>::new_sinc(ratio, 1.0, &params, samples.len(), 1, FixedAsync::Input)?;
+        Async::<f32>::new_sinc(ratio, 1.0, &params, RESAMPLE_CHUNK, 1, FixedAsync::Input)?;
 
     let input = vec![samples.to_vec()];
     let input_adapter = SequentialSliceOfVecs::new(&input, 1, samples.len())
         .map_err(|e| anyhow!("resampler input adapter: {e:?}"))?;
 
-    let out_frames = resampler.output_frames_next();
+    let out_frames = resampler.process_all_needed_output_len(samples.len());
     let mut output = vec![vec![0.0f32; out_frames]; 1];
     let mut output_adapter = SequentialSliceOfVecs::new_mut(&mut output, 1, out_frames)
         .map_err(|e| anyhow!("resampler output adapter: {e:?}"))?;
 
-    let (_, frames_written) =
-        resampler.process_into_buffer(&input_adapter, &mut output_adapter, None)?;
+    // `process_all_into_buffer` compensates for the resampler delay; a single
+    // `process_into_buffer` call does not, and left it in the IR as latency.
+    let (_, frames_written) = resampler.process_all_into_buffer(
+        &input_adapter,
+        &mut output_adapter,
+        samples.len(),
+        None,
+    )?;
 
     let mut resampled = output
         .into_iter()
@@ -212,6 +332,7 @@ fn resample(samples: &[f32], from_rate: u32, to_rate: u32) -> Result<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::cabinet::DEFAULT_MAX_IR_MS;
     use tempfile::TempDir;
 
     #[test]
@@ -256,6 +377,323 @@ mod tests {
         Ok(())
     }
 
+    fn wav_bytes(samples: &[f32], sample_rate: u32) -> Vec<u8> {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        let mut writer = hound::WavWriter::new(&mut cursor, spec).unwrap();
+        for &s in samples {
+            writer.write_sample(s).unwrap();
+        }
+        writer.finalize().unwrap();
+        cursor.into_inner()
+    }
+
+    fn loader_at(sample_rate: usize) -> (TempDir, IrLoader) {
+        let tmp = TempDir::new().unwrap();
+        let loader = IrLoader::new(tmp.path(), sample_rate).unwrap();
+        (tmp, loader)
+    }
+
+    /// A cab-shaped response defined in continuous time, so sampling it at any
+    /// rate describes the same waveform: a few decaying resonances, 40 ms long.
+    fn cab_ir(sample_rate: u32) -> Vec<f32> {
+        let modes = [
+            (110.0_f32, 0.008_f32, 0.6_f32),
+            (900.0, 0.003, 0.5),
+            (2800.0, 0.0015, 1.0),
+        ];
+        (0..sample_rate * 40 / 1000)
+            .map(|n| {
+                let t = n as f32 / sample_rate as f32;
+                modes
+                    .iter()
+                    .map(|&(hz, tau, amp)| {
+                        amp * (-t / tau).exp() * (std::f32::consts::TAU * hz * t).cos()
+                    })
+                    .sum::<f32>()
+                    * 0.3
+            })
+            .collect()
+    }
+
+    /// |H(f)| by direct DTFT evaluation — deliberately not the FFT the loader uses.
+    fn gain_at(ir: &[f32], hz: f64, sample_rate: usize) -> f64 {
+        let w = std::f64::consts::TAU * hz / sample_rate as f64;
+        let (re, im) = ir.iter().enumerate().fold((0.0, 0.0), |(re, im), (n, &h)| {
+            let phase = w * n as f64;
+            (
+                f64::from(h).mul_add(phase.cos(), re),
+                f64::from(h).mul_add(-phase.sin(), im),
+            )
+        });
+        re.hypot(im)
+    }
+
+    fn band_rms_gain(ir: &[f32], sample_rate: usize) -> f64 {
+        let steps = 400;
+        let power: f64 = (0..=steps)
+            .map(|i| {
+                gain_at(
+                    ir,
+                    80.0 + (5000.0 - 80.0) * f64::from(i) / f64::from(steps),
+                    sample_rate,
+                )
+                .powi(2)
+            })
+            .sum();
+        (power / f64::from(steps + 1)).sqrt()
+    }
+
+    fn db(gain: f64) -> f64 {
+        20.0 * gain.log10()
+    }
+
+    /// The reported bug: a peak-normalised IR had ~+14 dB of gain where a guitar
+    /// lives, so the cab needed its level pulled to 10% to sound level.
+    #[test]
+    fn loaded_ir_has_unity_gain_across_guitar_band() {
+        let (_tmp, loader) = loader_at(48_000);
+        let ir = loader
+            .load_ir_from_bytes(&wav_bytes(&cab_ir(48_000), 48_000))
+            .unwrap();
+
+        let gain_db = db(band_rms_gain(&ir, 48_000));
+        assert!(
+            gain_db.abs() < 0.2,
+            "in-band gain should be 0 dB, got {gain_db:+.2} dB"
+        );
+    }
+
+    #[test]
+    fn ir_level_does_not_depend_on_file_level() {
+        let (_tmp, loader) = loader_at(48_000);
+        let quiet: Vec<f32> = cab_ir(48_000).iter().map(|s| s * 0.01).collect();
+        let loud = loader
+            .load_ir_from_bytes(&wav_bytes(&cab_ir(48_000), 48_000))
+            .unwrap();
+        let quiet = loader
+            .load_ir_from_bytes(&wav_bytes(&quiet, 48_000))
+            .unwrap();
+
+        let diff_db = db(gain_at(&loud, 1000.0, 48_000) / gain_at(&quiet, 1000.0, 48_000));
+        assert!(
+            diff_db.abs() < 0.01,
+            "file level leaked through: {diff_db:+.3} dB"
+        );
+    }
+
+    /// The same file must be the same cab at every engine rate. Peak
+    /// normalisation made it 6 dB louder at 96 kHz than at 48 kHz.
+    #[test]
+    fn ir_level_does_not_depend_on_engine_sample_rate() {
+        let file = wav_bytes(&cab_ir(96_000), 96_000);
+        let (_a, at_48k) = loader_at(48_000);
+        let (_b, at_96k) = loader_at(96_000);
+        let ir_48k = at_48k.load_ir_from_bytes(&file).unwrap();
+        let ir_96k = at_96k.load_ir_from_bytes(&file).unwrap();
+
+        for hz in [110.0, 900.0, 2800.0] {
+            let diff_db = db(gain_at(&ir_96k, hz, 96_000) / gain_at(&ir_48k, hz, 48_000));
+            assert!(
+                diff_db.abs() < 0.3,
+                "{hz} Hz: 96k vs 48k differ by {diff_db:+.2} dB"
+            );
+        }
+    }
+
+    /// Resampling must not shift the IR later (latency) or drop its tail.
+    #[test]
+    fn resample_keeps_timing_and_length() -> anyhow::Result<()> {
+        // Longer than `RESAMPLE_CHUNK`, so the multi-chunk path real IRs take is covered.
+        let mut input = vec![0.0_f32; 5000];
+        input[100] = 1.0;
+        input[3000] = -1.0;
+        let output = resample(&input, 44_100, 48_000)?;
+
+        let peak_near = |centre: usize| {
+            (centre - 20..centre + 20)
+                .max_by(|&a, &b| output[a].abs().total_cmp(&output[b].abs()))
+                .unwrap()
+        };
+        // 100 * 48000 / 44100 = 108.8 and 3000 * 48000 / 44100 = 3265.3
+        let (first, second) = (peak_near(109), peak_near(3265));
+        assert!((108..=110).contains(&first), "impulse moved to {first}");
+        assert!((3264..=3266).contains(&second), "impulse moved to {second}");
+        assert!(output[second] < 0.0, "polarity lost");
+        // 5000 * 48000 / 44100 = 5442.2
+        assert!(
+            (5442..=5443).contains(&output.len()),
+            "length {}",
+            output.len()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn loaded_ir_is_trimmed_and_capped() {
+        let (_tmp, loader) = loader_at(48_000);
+        // 10 ms of silence, then 200 ms of decaying noise.
+        let mut seed = 0x2545_f491_u32;
+        let mut samples = vec![0.0_f32; 480];
+        samples.extend((0..9600).map(|n| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = (seed >> 8) as f32 / (1 << 23) as f32 - 1.0;
+            noise * (-(n as f32) / 2000.0).exp()
+        }));
+        let ir = loader
+            .load_ir_from_bytes(&wav_bytes(&samples, 48_000))
+            .unwrap();
+
+        assert!(ir[0] != 0.0, "leading silence should be trimmed");
+        assert_eq!(ir.len(), 48_000 * DEFAULT_MAX_IR_MS / 1000);
+    }
+
+    /// Resampling must not change the cab. Cutting the resampler's pre-ring off
+    /// right at the IR's first sample cost several dB at some frequencies.
+    #[test]
+    fn resampled_ir_keeps_its_response() {
+        for (from, to) in [(48_000, 96_000), (44_100, 48_000), (96_000, 48_000)] {
+            let file = wav_bytes(&cab_ir(from), from);
+            let (_a, native_loader) = loader_at(from as usize);
+            let (_b, resampling_loader) = loader_at(to);
+            let native = native_loader.load_ir_from_bytes(&file).unwrap();
+            let resampled = resampling_loader.load_ir_from_bytes(&file).unwrap();
+
+            let worst_db = (0..=246)
+                .map(|i| 20.0_f64.mul_add(f64::from(i), 80.0))
+                .map(|hz| {
+                    db(gain_at(&resampled, hz, to) / gain_at(&native, hz, from as usize)).abs()
+                })
+                .fold(0.0, f64::max);
+            assert!(
+                worst_db < 0.3,
+                "{from} -> {to} Hz: response off by {worst_db:.2} dB"
+            );
+        }
+    }
+
+    /// Silence ahead of the impulse is latency. Trimming it after resampling left
+    /// most of it in, because the resampler's pre-ring is not silent.
+    #[test]
+    fn leading_silence_is_trimmed_at_every_engine_rate() {
+        let mut samples = vec![0.0_f32; 220]; // 5 ms at 44.1 kHz
+        samples.extend(cab_ir(44_100));
+        let file = wav_bytes(&samples, 44_100);
+
+        for sample_rate in [44_100, 48_000, 96_000] {
+            let (_tmp, loader) = loader_at(sample_rate);
+            let ir = loader.load_ir_from_bytes(&file).unwrap();
+            let peak = ir.iter().fold(0.0_f32, |m, x| m.max(x.abs()));
+            let onset = ir.iter().position(|x| x.abs() > 0.1 * peak).unwrap();
+            // Nothing but the resampler's short pre-ring may precede the IR.
+            let onset_ms = onset as f32 * 1000.0 / sample_rate as f32;
+            assert!(
+                onset_ms < 0.25,
+                "{sample_rate} Hz: IR starts {onset_ms:.2} ms late"
+            );
+        }
+    }
+
+    /// `1 << 31` as an `i32` is negative, which used to flip 32-bit integer files.
+    #[test]
+    fn int32_wav_keeps_its_polarity() {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        let mut writer = hound::WavWriter::new(&mut cursor, spec).unwrap();
+        for n in 0..512 {
+            let decay = (-(n as f32) / 40.0).exp();
+            writer.write_sample((decay * 1.0e9) as i32).unwrap();
+        }
+        writer.finalize().unwrap();
+
+        let (_tmp, loader) = loader_at(48_000);
+        let ir = loader.load_ir_from_bytes(&cursor.into_inner()).unwrap();
+        assert!(ir[0] > 0.0, "positive impulse loaded as {}", ir[0]);
+    }
+
+    #[test]
+    fn scan_finds_uppercase_wav_extension() -> anyhow::Result<()> {
+        let tmp = TempDir::new()?;
+        std::fs::write(tmp.path().join("loud.WAV"), "")?;
+        std::fs::write(tmp.path().join("notes.txt"), "")?;
+
+        let loader = IrLoader::new(tmp.path(), 48_000)?;
+        assert_eq!(loader.available_ir_names(), vec!["loud.WAV"]);
+        Ok(())
+    }
+
+    /// Squaring the samples of a very quiet file underflows f32; measured at
+    /// that scale the response read as zero and the IR came out as `inf`.
+    #[test]
+    fn very_quiet_ir_loads_at_unity() {
+        let (_tmp, loader) = loader_at(48_000);
+        let quiet: Vec<f32> = cab_ir(48_000).iter().map(|s| s * 1e-25).collect();
+        let ir = loader
+            .load_ir_from_bytes(&wav_bytes(&quiet, 48_000))
+            .unwrap();
+
+        assert!(ir.iter().all(|s| s.is_finite()), "non-finite coefficients");
+        let gain_db = db(band_rms_gain(&ir, 48_000));
+        assert!(gain_db.abs() < 0.2, "in-band gain {gain_db:+.2} dB");
+    }
+
+    /// Not a cab: level-matching this would put ~+40 dB on its 10 kHz ring.
+    #[test]
+    fn out_of_band_file_is_rejected() {
+        let (_tmp, loader) = loader_at(48_000);
+        let tone: Vec<f32> = (0..2400)
+            .map(|n| {
+                let t = n as f32 / 48_000.0;
+                (-t / 0.005).exp() * (std::f32::consts::TAU * 10_000.0 * t).cos()
+            })
+            .collect();
+        let err = loader
+            .load_ir_from_bytes(&wav_bytes(&tone, 48_000))
+            .unwrap_err();
+        assert!(err.to_string().contains("cabinet"), "{err}");
+    }
+
+    #[test]
+    fn single_sample_ir_is_a_unity_passthrough() {
+        let (_tmp, loader) = loader_at(48_000);
+        let ir = loader
+            .load_ir_from_bytes(&wav_bytes(&[0.0, 0.5, 0.0, 0.0], 48_000))
+            .unwrap();
+        assert_eq!(ir.len(), 1);
+        assert!((ir[0] - 1.0).abs() < 1e-4, "got {}", ir[0]);
+    }
+
+    #[test]
+    fn non_finite_samples_are_rejected_as_invalid() {
+        let (_tmp, loader) = loader_at(48_000);
+        let mut samples = cab_ir(48_000);
+        samples[10] = f32::NAN;
+        let err = loader
+            .load_ir_from_bytes(&wav_bytes(&samples, 48_000))
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid"), "{err}");
+    }
+
+    #[test]
+    fn silent_ir_is_rejected() {
+        let (_tmp, loader) = loader_at(48_000);
+        assert!(
+            loader
+                .load_ir_from_bytes(&wav_bytes(&[0.0; 256], 48_000))
+                .is_err()
+        );
+    }
+
     #[test]
     fn test_load_ir_from_bytes() -> anyhow::Result<()> {
         let tmp = TempDir::new()?;
@@ -281,8 +719,8 @@ mod tests {
         let loader = IrLoader::new(&ir_dir, 48000)?;
         let samples = loader.load_ir_from_bytes(&wav_bytes)?;
 
-        assert!(!samples.is_empty());
-        assert!(samples.len() >= 100);
+        // The first sample is sin(0) = 0, which is trimmed as leading silence.
+        assert_eq!(samples.len(), 99);
         Ok(())
     }
 }
