@@ -1,21 +1,26 @@
 #![allow(clippy::missing_errors_doc)]
 
 use anyhow::Result;
-use log::info;
+use log::{info, warn};
 use rustortion::gui::start;
 use rustortion::settings::Settings;
 
 pub fn main() -> Result<()> {
     dotenv::dotenv().ok();
 
-    let settings = Settings::load().unwrap_or_else(|e| {
-        info!("Could not load settings, using defaults: {e}");
-        Settings::default()
-    });
+    // The logger starts after `apply_to_environment`, so hold a load error until it can be logged.
+    let (settings, load_error) = match Settings::load() {
+        Ok(settings) => (settings, None),
+        Err(e) => (Settings::default(), Some(e)),
+    };
 
     settings.apply_to_environment();
 
     env_logger::init();
+
+    if let Some(e) = load_error {
+        warn!("Could not load settings, using defaults: {e:#}");
+    }
 
     info!(
         r"
