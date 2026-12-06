@@ -23,7 +23,7 @@ pub enum Convolver {
 }
 
 impl Convolver {
-    pub fn new_fir(max_ir_length: usize) -> Self {
+    pub const fn new_fir(max_ir_length: usize) -> Self {
         Self::Fir(FirConvolver::new(max_ir_length))
     }
 
