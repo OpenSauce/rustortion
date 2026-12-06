@@ -20,10 +20,10 @@ use crate::params::RustortionParams;
 /// [`SharedState`] on each call.
 ///
 /// That is not a style preference. `deactivate()` drops the engine (and with
-/// it the receiving end of the channel) and nulls the shared slots; a
-/// subsequent `activate()` rebuilds all of them, possibly at a different
-/// sample rate. nice-plug also permits `activate()` to run repeatedly with no
-/// intervening `deactivate()`. Anything captured when the
+/// it the receiving end of the channel); a subsequent `activate()` builds a new
+/// one and replaces the IR loader, possibly at a different sample rate.
+/// nice-plug also permits `activate()` to run repeatedly with no intervening
+/// `deactivate()`. Anything captured when the
 /// editor window opened outlives every one of those transitions, and the editor
 /// window is not reopened in between — so a captured value is a value that goes
 /// quietly wrong while the UI keeps looking alive.
@@ -54,14 +54,13 @@ impl PluginBackend {
         self.shared_state.engine_handle()
     }
 
-    /// The IR loader belonging to the current engine.
+    /// The IR loader of the latest activation (kept across `deactivate()`).
     ///
-    /// Rebuilt by `activate()` bound to the then-current sample rate, since
-    /// the loader is what resamples IRs on the way in. A loader from a previous
-    /// activation resamples to the wrong rate; one captured while the plugin
-    /// was inactive is `None` forever and silently disables IR selection.
+    /// Rebuilt by every `activate()` at the then-current sample rate, since the
+    /// loader is what resamples IRs on the way in; a captured one goes stale.
+    /// `None` only before the first activation.
     fn ir_loader(&self) -> Option<Arc<IrLoader>> {
-        self.shared_state.ir_loader.lock().ok()?.clone()
+        self.shared_state.ir_loader()
     }
 
     /// The host's sample rate, or `None` before the first `activate()`.
@@ -208,27 +207,20 @@ impl ParamBackend for PluginBackend {
         // Record the choice before attempting the load, so it is persisted with
         // the project even if the load itself is dropped for want of an engine.
         // The next activation then restores the cabinet the user actually asked
-        // for rather than the preset's.
-        if let Ok(mut persisted) = self.params.ir_name.lock() {
-            *persisted = Some(name.to_owned());
-        }
+        // for rather than the preset's. Same lock as the request order, so the
+        // persisted name always matches the cabinet that ends up installed.
+        let request = self.shared_state.pick_ir(&self.params, name);
         // Unlike cabinet level and bypass, picking an IR changes no real
         // parameter, so without this the host is never told anything happened
         // and may not save the project at all.
         self.mark_state_dirty();
 
-        // The loader resamples to the host rate: the IR runs after downsampling.
-        let (Some(loader), Some(engine)) = (self.ir_loader(), self.engine()) else {
+        if self.engine().is_none() {
             Self::note_dropped_edit("set_ir");
             return;
-        };
-        // Try embedded factory IR first
-        if let Some(bytes) = crate::factory::get_factory_ir(name) {
-            crate::ir_helper::load_and_set_ir_from_bytes(&engine, &loader, name, &bytes);
-        } else {
-            // Fall back to filesystem (user-added IRs)
-            crate::ir_helper::load_and_set_ir(&engine, &loader, name);
         }
+        // Decoding and resampling take milliseconds to seconds: off the GUI thread.
+        self.shared_state.queue_ir_load(request);
     }
 
     fn set_ir_bypass(&self, bypassed: bool) {
@@ -353,10 +345,7 @@ impl ParamBackend for PluginBackend {
     }
 
     fn rescan_nam_models(&self) -> Result<usize, String> {
-        let dir = crate::user_nam_dir();
-        let loader = rustortion_core::nam::NamLoader::new(&dir).map_err(|e| e.to_string())?;
-        rustortion_core::nam::registry::init_from_loader(&loader);
-        Ok(loader.available_names().len())
+        crate::load_nam_models(&crate::user_nam_dir())
     }
 
     fn persist_chain_state(&self, stages: &[StageConfig]) {

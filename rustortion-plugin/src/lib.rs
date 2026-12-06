@@ -1,13 +1,14 @@
 use nice_plug::prelude::*;
 use nice_plug_iced::iced::PollSubNotifier;
 use nice_plug_iced::{IcedEditor, IcedEditorState};
-use rustortion_core::audio::engine::{Engine, EngineHandle};
+use rustortion_core::audio::engine::{Engine, EngineHandle, PreparedIr};
 use rustortion_core::ir::cabinet::{DEFAULT_IR_GAIN, DEFAULT_MAX_IR_MS};
 use rustortion_core::ir::loader::IrLoader;
 use rustortion_core::preset::InputFilterConfig;
 use rustortion_core::preset::stage_config::StageConfig;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 mod backend;
 mod editor;
@@ -29,6 +30,32 @@ pub fn user_nam_dir() -> std::path::PathBuf {
         .unwrap_or_default()
         .join("rustortion")
         .join("nam")
+}
+
+/// Set once this process has parsed the user NAM folder: the registry is process-global,
+/// so later activations reuse it and only an explicit rescan parses again.
+static NAM_SCANNED: Mutex<bool> = Mutex::new(false);
+
+/// Parse every `.nam` in `dir` into the global registry; the body of an explicit rescan.
+pub(crate) fn load_nam_models(dir: &Path) -> Result<usize, String> {
+    let loader = rustortion_core::nam::NamLoader::new(dir).map_err(|e| e.to_string())?;
+    rustortion_core::nam::registry::init_from_loader(&loader);
+    Ok(loader.available_names().len())
+}
+
+/// Parse `dir` unless `scanned` says this process already has. Held across the parse, so a
+/// second instance activating meanwhile waits for the models its restore needs.
+fn scan_nam_once(scanned: &Mutex<bool>, dir: &Path) {
+    let mut scanned = scanned.lock().unwrap_or_else(PoisonError::into_inner);
+    if *scanned {
+        return;
+    }
+    match load_nam_models(dir) {
+        Ok(count) => nice_log!("Loaded {count} NAM model(s)"),
+        Err(e) => nice_log!("Failed to init NAM loader: {e}"),
+    }
+    // A failed scan also counts: Rescan in the NAM browser is the retry.
+    *scanned = true;
 }
 
 /// Work `process()` hands to the background thread. `Copy`, so queueing one
@@ -53,6 +80,8 @@ enum PluginTask {
         config: InputFilterConfig,
         epoch: u32,
     },
+    /// Decode and install the cabinet the editor picked as IR request `request`.
+    LoadIr { request: u64 },
     /// Report a problem detected on the audio thread. The audio thread only
     /// hands over a `&'static str` (no formatting, no allocation); the logging
     /// itself happens here, off the RT path, and each condition is reported at
@@ -86,6 +115,15 @@ struct EngineSlot {
     filters: Option<InputFilterConfig>,
 }
 
+/// Orders every cabinet install: picks, preset loads, restores and activations each take
+/// the next number, and only the latest one may reach the engine.
+#[derive(Default)]
+struct IrRequests {
+    latest: u64,
+    /// The name a `LoadIr` task for `latest` decodes; `None` for the other kinds.
+    pending: Option<String>,
+}
+
 pub(crate) struct SharedState {
     engine: Mutex<Option<EngineSlot>>,
     /// Bumped by every activation; stage-param tasks carry the value they were queued under.
@@ -116,6 +154,10 @@ pub(crate) struct SharedState {
     pitch_task_pending: AtomicBool,
     /// The same latch for `ApplyInputFilters`.
     filter_task_pending: AtomicBool,
+    /// Lock order: this, then `engine` or `params.ir_name`; never this while holding `engine`.
+    ir_requests: Mutex<IrRequests>,
+    /// Background queue for IR decodes, handed over by `editor()`.
+    task_executor: OnceLock<AsyncExecutor<RustortionPlugin>>,
 }
 
 impl Default for SharedState {
@@ -135,6 +177,8 @@ impl Default for SharedState {
             applied_generation: AtomicU64::new(0),
             pitch_task_pending: AtomicBool::new(false),
             filter_task_pending: AtomicBool::new(false),
+            ir_requests: Mutex::new(IrRequests::default()),
+            task_executor: OnceLock::new(),
         }
     }
 }
@@ -223,6 +267,85 @@ impl SharedState {
     /// The input filters the running engine was last sent, if any.
     pub(crate) fn applied_filters(&self) -> Option<InputFilterConfig> {
         self.engine.lock().ok()?.as_ref()?.filters
+    }
+
+    /// The current IR loader (bound to the host rate of the last activation).
+    pub(crate) fn ir_loader(&self) -> Option<Arc<IrLoader>> {
+        self.ir_loader.lock().ok()?.clone()
+    }
+
+    fn lock_ir_requests(&self) -> std::sync::MutexGuard<'_, IrRequests> {
+        self.ir_requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Take the next IR request number, running `name_step` under the same lock so the
+    /// persisted `ir_name` always belongs to the latest request. Never decode in `name_step`.
+    fn ir_request<T>(&self, pending: Option<String>, name_step: impl FnOnce() -> T) -> (u64, T) {
+        let mut requests = self.lock_ir_requests();
+        let named = name_step();
+        requests.latest = requests.latest.wrapping_add(1);
+        requests.pending = pending;
+        (requests.latest, named)
+    }
+
+    /// Persist the editor's pick and take its request number in one step.
+    pub(crate) fn pick_ir(&self, params: &RustortionParams, name: &str) -> u64 {
+        self.ir_request(Some(name.to_owned()), || {
+            if let Ok(mut persisted) = params.ir_name.lock() {
+                *persisted = Some(name.to_owned());
+            }
+        })
+        .0
+    }
+
+    /// The name `request` asked for, or `None` once a later request superseded it.
+    fn pending_ir(&self, request: u64) -> Option<String> {
+        let requests = self.lock_ir_requests();
+        if requests.latest == request {
+            requests.pending.clone()
+        } else {
+            None
+        }
+    }
+
+    fn ir_request_is_latest(&self, request: u64) -> bool {
+        self.lock_ir_requests().latest == request
+    }
+
+    /// Send `ir` (or a clear, for `None`) to `handle` if `request` is still the latest and
+    /// no activation happened since `epoch`. Check and send share the lock, so a newer
+    /// request's install always follows this one in the engine's FIFO.
+    fn install_ir(
+        &self,
+        request: u64,
+        epoch: u32,
+        handle: &EngineHandle,
+        ir: Option<PreparedIr>,
+    ) -> bool {
+        let requests = self.lock_ir_requests();
+        if requests.latest != request || self.epoch.load(Ordering::Acquire) != epoch {
+            // Dropped after the guard: freeing a convolver need not block a pick.
+            drop(requests);
+            return false;
+        }
+        match ir {
+            Some(prepared) => handle.swap_ir_convolver(prepared),
+            None => handle.clear_ir(),
+        }
+        true
+    }
+
+    /// Queue `LoadIr` for `request` on the background thread.
+    pub(crate) fn queue_ir_load(&self, request: u64) {
+        if let Some(executor) = self.task_executor.get() {
+            executor.execute_background(PluginTask::LoadIr { request });
+        } else {
+            // `editor()` registers the executor before any backend exists.
+            log::debug!("No task executor registered; decoding IR request {request} inline");
+            load_ir_task(self, request);
+        }
     }
 }
 
@@ -431,14 +554,45 @@ struct OversamplingEvent {
     latency_after: u32,
 }
 
-/// Load a cabinet IR by name, preferring the embedded factory copy and falling
-/// back to the filesystem for user-added IRs.
-fn load_ir_by_name(handle: &EngineHandle, loader: &IrLoader, ir_name: &str) {
-    if let Some(bytes) = factory::get_factory_ir(ir_name) {
-        ir_helper::load_and_set_ir_from_bytes(handle, loader, ir_name, &bytes);
-    } else {
-        ir_helper::load_and_set_ir(handle, loader, ir_name);
+/// Install `ir_name`'s cabinet, or clear it for `None`, as IR request `request`.
+/// Decodes on the calling thread; a request superseded before or during it installs nothing.
+fn install_ir_named(
+    shared: &SharedState,
+    handle: &EngineHandle,
+    request: u64,
+    epoch: u32,
+    ir_name: Option<&str>,
+) {
+    let Some(name) = ir_name else {
+        shared.install_ir(request, epoch, handle, None);
+        return;
+    };
+    if !shared.ir_request_is_latest(request) {
+        return;
     }
+    let Some(loader) = shared.ir_loader() else {
+        return;
+    };
+    if let Some(prepared) = ir_helper::decode_ir(&loader, name) {
+        shared.install_ir(request, epoch, handle, Some(prepared));
+    }
+}
+
+/// The `LoadIr` task: decode the editor's pick off the GUI thread and install it unless a
+/// later request or an activation superseded it meanwhile. True if it reached the engine.
+fn load_ir_task(shared: &SharedState, request: u64) -> bool {
+    // Epoch first: an activation after this read fails the install check even if the
+    // loader or handle below already belong to the new engine.
+    let epoch = shared.epoch.load(Ordering::Acquire);
+    let Some(name) = shared.pending_ir(request) else {
+        return false;
+    };
+    let (Some(loader), Some(handle)) = (shared.ir_loader(), shared.engine_handle()) else {
+        log::debug!("IR request {request} dropped: no active engine");
+        return false;
+    };
+    ir_helper::decode_ir(&loader, &name)
+        .is_some_and(|prepared| shared.install_ir(request, epoch, &handle, Some(prepared)))
 }
 
 /// Build `config`'s input filters and send them to the engine. Allocates: never on the audio thread.
@@ -481,10 +635,10 @@ fn do_load_preset(
     name: &str,
     persisted_ir_name: &Mutex<Option<String>>,
 ) {
+    let epoch = shared.epoch.load(Ordering::Acquire);
     let Some(manager) = shared.preset_manager.lock().ok().and_then(|g| g.clone()) else {
         return;
     };
-    let ir_loader = shared.ir_loader.lock().ok().and_then(|g| g.clone());
     let Some(preset) = manager.get_preset_by_name(name) else {
         return;
     };
@@ -495,9 +649,11 @@ fn do_load_preset(
     // previous preset's cabinet would resurrect that cabinet on the next
     // activation — the GUI's preset-load path emits no `IrSelected` for a
     // preset with no IR, so nothing else would clear it.
-    if let Ok(mut persisted) = persisted_ir_name.lock() {
-        (*persisted).clone_from(&preset.ir_name);
-    }
+    let (ir_request, ()) = shared.ir_request(None, || {
+        if let Ok(mut persisted) = persisted_ir_name.lock() {
+            (*persisted).clone_from(&preset.ir_name);
+        }
+    });
 
     // Stages in the amp chain run at the oversampled rate
     #[allow(clippy::cast_precision_loss)]
@@ -517,14 +673,7 @@ fn do_load_preset(
 
     shared.send_pitch(preset.pitch_shift_semitones, false);
 
-    // Load IR if specified
-    if let Some(ir_name) = &preset.ir_name {
-        if let Some(loader) = &ir_loader {
-            load_ir_by_name(handle, loader, ir_name);
-        }
-    } else {
-        handle.clear_ir();
-    }
+    install_ir_named(shared, handle, ir_request, epoch, preset.ir_name.as_deref());
 
     // Set IR gain
     handle.set_ir_gain(preset.ir_gain);
@@ -563,8 +712,8 @@ fn restore_state(
     );
     let stages = activation_stages(loaded, shared.take_gui_stages(), params.chain_state.get());
 
+    let epoch = shared.epoch.load(Ordering::Acquire);
     let preset_manager = shared.preset_manager.lock().ok().and_then(|g| g.clone());
-    let ir_loader = shared.ir_loader.lock().ok().and_then(|g| g.clone());
     // `preset_names` is built from this same list, in the same order.
     let preset = usize::try_from(params.preset_idx.value())
         .ok()
@@ -585,14 +734,10 @@ fn restore_state(
         handle.set_amp_chain(chain);
 
         // Cabinet: the user's pick, else the preset's, else none (as `do_load_preset`).
-        match params.saved_ir_or(preset.and_then(|p| p.ir_name.clone())) {
-            Some(ir_name) => {
-                if let Some(loader) = &ir_loader {
-                    load_ir_by_name(handle, loader, &ir_name);
-                }
-            }
-            None => handle.clear_ir(),
-        }
+        let (ir_request, ir_name) = shared.ir_request(None, || {
+            params.saved_ir_or(preset.and_then(|p| p.ir_name.clone()))
+        });
+        install_ir_named(shared, handle, ir_request, epoch, ir_name.as_deref());
 
         // A restored chain means the host params describe the saved sound. On a fresh
         // insert they hold defaults, and the preset's own pitch and filters apply.
@@ -973,38 +1118,47 @@ impl RustortionPlugin {
     }
 
     /// Load the IR loader, user NAM models and factory presets (disk I/O, main thread).
-    fn load_resources(&mut self) {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let sample_rate = self.sample_rate as usize;
-
-        // Initialize IR loader — used for WAV decoding (resampling, normalization).
-        // Factory IRs are embedded; this also supports user IRs from ~/.config.
+    fn load_resources(&mut self, buffer_config: &BufferConfig) {
         let ir_dir = dirs::config_dir()
             .unwrap_or_default()
             .join("rustortion")
             .join("impulse_responses");
-        match IrLoader::new(&ir_dir, sample_rate) {
-            Ok(loader) => {
-                let loader = Arc::new(loader);
-                if let Ok(mut l) = self.shared.ir_loader.lock() {
-                    *l = Some(loader);
-                }
+        self.load_resources_from(
+            &ir_dir,
+            &user_nam_dir(),
+            &NAM_SCANNED,
+            buffer_config.sample_rate,
+        );
+    }
+
+    /// [`Self::load_resources`] over the given folders; `nam_scanned` guards the NAM parse.
+    fn load_resources_from(
+        &mut self,
+        ir_dir: &Path,
+        nam_dir: &Path,
+        nam_scanned: &Mutex<bool>,
+        sample_rate: f32,
+    ) {
+        // Rebuilt every activation: it resamples to the host rate, and building it only
+        // lists the user IR folder (decoding nothing), so new user IRs show up too.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let loader = match IrLoader::new(ir_dir, sample_rate as usize) {
+            Ok(loader) => Some(Arc::new(loader)),
+            Err(e) => {
+                nice_log!("Failed to init IR loader: {e}");
+                None
             }
-            Err(e) => nice_log!("Failed to init IR loader: {e}"),
+        };
+        if let Ok(mut l) = self.shared.ir_loader.lock() {
+            *l = loader;
         }
 
-        // Load user NAM models from ~/.config/rustortion/nam into the
-        // process-global registry so the NAM stage can resolve models.
-        let nam_dir = user_nam_dir();
-        match rustortion_core::nam::NamLoader::new(&nam_dir) {
-            Ok(loader) => {
-                nice_log!("Loaded {} NAM model(s)", loader.available_names().len());
-                rustortion_core::nam::registry::init_from_loader(&loader);
-            }
-            Err(e) => nice_log!("Failed to init NAM loader: {e}"),
-        }
+        scan_nam_once(nam_scanned, nam_dir);
 
-        // Load factory presets (embedded in binary)
+        // Factory presets are embedded and never change: parse them once per instance.
+        if self.shared.preset_manager.lock().is_ok_and(|m| m.is_some()) {
+            return;
+        }
         let factory_presets = factory::load_factory_presets();
         let names: Vec<String> = factory_presets.iter().map(|p| p.name.clone()).collect();
         self.preset_names.clone_from(&names);
@@ -1079,16 +1233,19 @@ impl RustortionPlugin {
         &mut self,
         buffer_config: &BufferConfig,
         context: &impl ActivateContext<Self>,
-        load: impl FnOnce(&mut Self),
+        load: impl FnOnce(&mut Self, &BufferConfig),
     ) -> bool {
         // Build the Triode table here, not on first use inside `process()`. Idempotent.
         rustortion_core::amp::stages::clipper::init();
         // Before `install_engine` overwrites the config the memory is keyed by.
         self.remember_fifo();
+        // Order matters: the new-rate loader goes in first, then IR decodes queued for the
+        // old engine are superseded, and only then is the new engine published.
+        load(self, buffer_config);
+        self.shared.ir_request(None, || ());
         if !self.install_engine(buffer_config) {
             return false;
         }
-        load(self);
         self.restore_and_report_latency(context);
         true
     }
@@ -1181,6 +1338,10 @@ impl Plugin for RustortionPlugin {
                     apply_filters_task(&shared, &config, epoch);
                     return;
                 }
+                PluginTask::LoadIr { request } => {
+                    load_ir_task(&shared, request);
+                    return;
+                }
                 _ => {}
             }
 
@@ -1192,7 +1353,8 @@ impl Plugin for RustortionPlugin {
                 PluginTask::LogRuntimeIssue(_)
                 | PluginTask::LogOversamplingMode { .. }
                 | PluginTask::ApplyPitch { .. }
-                | PluginTask::ApplyInputFilters { .. } => {
+                | PluginTask::ApplyInputFilters { .. }
+                | PluginTask::LoadIr { .. } => {
                     unreachable!("handled above")
                 }
                 PluginTask::LoadPreset(idx) => load_preset_task(&handle, &shared, &params, idx),
@@ -1249,7 +1411,9 @@ impl Plugin for RustortionPlugin {
         })
     }
 
-    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
+    fn editor(&mut self, async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
+        // Called once per instance; the backend queues IR decodes on it.
+        let _ = self.shared.task_executor.set(async_executor);
         editor::create(
             self.params.clone(),
             self.shared.clone(),
@@ -1411,14 +1575,9 @@ impl Plugin for RustortionPlugin {
     }
 
     fn deactivate(&mut self) {
-        // 1. Clear shared state first -- background tasks become no-ops
+        // 1. Unpublish the engine first, so background tasks become no-ops. The IR loader and
+        //    presets stay: activation replaces the loader and the presets never change.
         self.shared.set_engine(None);
-        if let Ok(mut l) = self.shared.ir_loader.lock() {
-            *l = None;
-        }
-        if let Ok(mut m) = self.shared.preset_manager.lock() {
-            *m = None;
-        }
         // 2. Drop engine resources, keeping its FIFO state for the next activation
         self.remember_fifo();
         self.engine = None;
@@ -1727,7 +1886,7 @@ mod tests {
             process_mode: ProcessMode::Realtime,
         };
         let probe = ActivateProbe::default();
-        assert!(plugin.activate_with(&config, &probe, |p| {
+        assert!(plugin.activate_with(&config, &probe, |p, _| {
             let presets = factory::load_factory_presets();
             p.preset_names = presets.iter().map(|preset| preset.name.clone()).collect();
             let manager = rustortion_core::preset::Manager::new_from_presets(presets);
@@ -2539,11 +2698,13 @@ mod tests {
             let mut plugin = plugin_with_params(0, 0);
             let probe = ActivateProbe::default();
             let dir = ir_dir.clone();
-            assert!(plugin.activate_with(&bench_config(rate), &probe, move |p| {
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let loader = IrLoader::new(&dir, rate as usize).unwrap();
-                *p.shared.ir_loader.lock().unwrap() = Some(Arc::new(loader));
-            }));
+            assert!(
+                plugin.activate_with(&bench_config(rate), &probe, move |p, _| {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let loader = IrLoader::new(&dir, rate as usize).unwrap();
+                    *p.shared.ir_loader.lock().unwrap() = Some(Arc::new(loader));
+                })
+            );
             let backend = gui_backend(&plugin);
             let mut gui = Vec::new();
             for _ in 0..5 {
