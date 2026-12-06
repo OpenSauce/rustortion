@@ -3099,16 +3099,28 @@ mod tests {
                     *p.shared.ir_loader.lock().unwrap() = Some(Arc::new(loader));
                 })
             );
+            let queued = record_tasks(&plugin.shared);
             let backend = gui_backend(&plugin);
-            let mut gui = Vec::new();
+            let (mut gui, mut worker) = (Vec::new(), Vec::new());
             for _ in 0..5 {
                 let start = std::time::Instant::now();
                 backend.set_ir(name);
                 gui.push(start.elapsed());
+                let [request] = take_ir_requests(&queued)[..] else {
+                    panic!("one request")
+                };
+                let start = std::time::Instant::now();
+                assert!(
+                    load_ir_task(&plugin.shared, request),
+                    "{name} did not install"
+                );
+                worker.push(start.elapsed());
             }
             println!(
-                "PS2-BENCH ir pick @ {rate} Hz host, {name}: GUI thread median {:?}",
-                median(gui)
+                "PS2-BENCH ir pick @ {rate} Hz host, {name}: GUI thread median {:?}, \
+                 worker decode median {:?}",
+                median(gui),
+                median(worker)
             );
             plugin.deactivate();
         }
