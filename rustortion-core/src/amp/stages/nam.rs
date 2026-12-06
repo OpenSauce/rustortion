@@ -10,6 +10,10 @@ use crate::nam::registry;
 const GAIN_DB_MIN: f32 = -24.0;
 const GAIN_DB_MAX: f32 = 24.0;
 
+/// `process_block` runs the model in chunks of this many samples, so the `dry`
+/// scratch is sized once at construction whatever block length the engine passes.
+const NAM_CHUNK: usize = 512;
+
 /// Normalize target in dBFS RMS, as `targetLoudness` in NeuralAmpModelerPlugin's
 /// `NeuralAmpModeler.cpp` (`_SetOutputGain`).
 pub const NORMALIZE_TARGET_DBFS: f32 = -18.0;
@@ -49,44 +53,51 @@ pub struct NamStage {
     native_sample_rate: f32,
     /// True if the model's native rate differs from the engine rate.
     sample_rate_mismatch: bool,
-    /// Scratch buffer holding the dry signal during block processing, so the
-    /// in-place `process_buffer` output can be blended back with `mix`. Grown on
-    /// demand (first block of a given size); steady-state processing never allocates.
+    /// Dry signal of the current chunk, for the `mix` blend after the in-place
+    /// `process_buffer`. Exactly [`NAM_CHUNK`] long from construction; never resized.
     dry: Vec<f32>,
 }
 
 impl NamStage {
-    const fn passthrough(input_gain: f32, output_gain: f32, mix: f32) -> Self {
+    /// Every constructor goes through here, so `dry` is always [`NAM_CHUNK`] long.
+    fn with_model(
+        model: Option<Model>,
+        (input_gain, output_gain, mix): (f32, f32, f32),
+        normalization_gain: f32,
+        native_sample_rate: f32,
+        sample_rate_mismatch: bool,
+    ) -> Self {
         Self {
-            model: None,
+            model,
             input_gain,
             output_gain,
-            normalization_gain: 1.0,
+            normalization_gain,
             mix,
-            native_sample_rate: 0.0,
-            sample_rate_mismatch: false,
-            dry: Vec::new(),
+            native_sample_rate,
+            sample_rate_mismatch,
+            dry: vec![0.0; NAM_CHUNK],
         }
+    }
+
+    fn passthrough(input_gain: f32, output_gain: f32, mix: f32) -> Self {
+        Self::with_model(None, (input_gain, output_gain, mix), 1.0, 0.0, false)
     }
 
     /// Passthrough used when the model's native rate mismatches the engine rate.
     /// Carries the real native rate so the UI/params can report the bypass reason.
-    const fn bypassed_for_mismatch(
+    fn bypassed_for_mismatch(
         input_gain: f32,
         output_gain: f32,
         mix: f32,
         native_sample_rate: f32,
     ) -> Self {
-        Self {
-            model: None,
-            input_gain,
-            output_gain,
-            normalization_gain: 1.0,
-            mix,
+        Self::with_model(
+            None,
+            (input_gain, output_gain, mix),
+            1.0,
             native_sample_rate,
-            sample_rate_mismatch: true,
-            dry: Vec::new(),
-        }
+            true,
+        )
     }
 
     /// True when a model is loaded and running (not a passthrough or rate-mismatch bypass).
@@ -107,32 +118,31 @@ impl Stage for NamStage {
     }
 
     fn process_block(&mut self, input: &mut [f32]) {
-        // No model → dry passthrough (matches `process`'s early return).
-        if self.model.is_none() {
-            return;
-        }
-
-        // Stash the dry signal, then scale the buffer by input gain in place so the
-        // model's batched `process_buffer` runs over the gained signal. `resize` only
-        // allocates the first time a given block size is seen; steady state is alloc-free.
-        if self.dry.len() < input.len() {
-            self.dry.resize(input.len(), 0.0);
-        }
-        let dry = &mut self.dry[..input.len()];
-        for (d, x) in dry.iter_mut().zip(input.iter_mut()) {
-            *d = *x;
-            *x *= self.input_gain;
-        }
-
-        // Borrow the model only here (after the `self.dry` borrow above is done being set up).
-        let model = self.model.as_mut().expect("model present (checked above)");
-        model.process_buffer(input);
-
-        // Apply output gain and blend wet/dry per sample — same formula as `process`.
+        let (input_gain, mix) = (self.input_gain, self.mix);
         let wet_gain = self.output_gain * self.normalization_gain;
-        for (x, &d) in input.iter_mut().zip(self.dry[..].iter()) {
-            let wet = *x * wet_gain;
-            *x = self.mix.mul_add(wet - d, d);
+        // No model → dry passthrough (matches `process`'s early return).
+        let Self {
+            model: Some(model),
+            dry,
+            ..
+        } = self
+        else {
+            return;
+        };
+
+        // `process_buffer` is sequential, so fixed chunks give the same output as one call.
+        for chunk in input.chunks_mut(NAM_CHUNK) {
+            let dry = &mut dry[..chunk.len()];
+            for (d, x) in dry.iter_mut().zip(chunk.iter_mut()) {
+                *d = *x;
+                *x *= input_gain;
+            }
+            model.process_buffer(chunk);
+            // Output gain and wet/dry blend, same formula as `process`.
+            for (x, &d) in chunk.iter_mut().zip(dry.iter()) {
+                let wet = *x * wet_gain;
+                *x = mix.mul_add(wet - d, d);
+            }
         }
     }
 
@@ -274,17 +284,14 @@ impl NamConfig {
         }
 
         match Model::from_nam(model) {
-            Ok(runtime) => NamStage {
-                model: Some(runtime),
-                input_gain,
-                output_gain,
-                normalization_gain: normalization_gain(self.normalize, model.loudness()),
-                mix,
+            // Rates match (mismatch returned early above).
+            Ok(runtime) => NamStage::with_model(
+                Some(runtime),
+                (input_gain, output_gain, mix),
+                normalization_gain(self.normalize, model.loudness()),
                 native_sample_rate,
-                // Rates match (mismatch returned early above).
-                sample_rate_mismatch: false,
-                dry: Vec::new(),
-            },
+                false,
+            ),
             Err(e) => {
                 warn!("Failed to build NAM model '{name}': {e}; using passthrough");
                 NamStage::passthrough(input_gain, output_gain, mix)
@@ -471,6 +478,64 @@ mod tests {
         let mut block_bare = input;
         unmeta.process_block(&mut block_bare);
         assert_eq!(block_bare, block_raw);
+    }
+
+    /// Chunking inside `process_block` is invisible: any host block size gives the same
+    /// output as one long block. Bitwise, because every output sample runs the same ops.
+    #[test]
+    fn block_size_does_not_change_output() {
+        let model = fixture_with_metadata(&serde_json::json!({ "loudness": -20.0 }));
+        let config = NamConfig {
+            input_gain_db: 6.0,
+            output_gain_db: -3.0,
+            mix: 0.5,
+            ..NamConfig::default()
+        };
+        let input: Vec<f32> = (0..4096)
+            .map(|i| {
+                let t = i as f32;
+                0.3f32.mul_add((t * 0.05).sin(), 0.1 * (t * 0.31).cos())
+            })
+            .collect();
+
+        let mut reference = input.clone();
+        let mut whole = config.build("fixture", &model, 48_000.0);
+        assert!(whole.is_active());
+        whole.process_block(&mut reference);
+        assert!(reference.iter().any(|&y| y.abs() > 1e-3), "model is silent");
+
+        // The pre-chunking path: one `process_buffer` call over the whole input.
+        let mut bare = config.build("fixture", &model, 48_000.0);
+        let wet_gain = bare.output_gain * bare.normalization_gain;
+        let mut unchunked: Vec<f32> = input.iter().map(|x| x * bare.input_gain).collect();
+        bare.model
+            .as_mut()
+            .expect("model")
+            .process_buffer(&mut unchunked);
+        for (x, &d) in unchunked.iter_mut().zip(&input) {
+            let wet = *x * wet_gain;
+            *x = bare.mix.mul_add(wet - d, d);
+        }
+        for (i, (r, u)) in reference.iter().zip(&unchunked).enumerate() {
+            assert!(
+                r.to_bits() == u.to_bits(),
+                "sample {i}: chunked {r} != single process_buffer {u}"
+            );
+        }
+
+        for block in [1, 64, 511, 512, 513] {
+            let mut stage = config.build("fixture", &model, 48_000.0);
+            let mut got = input.clone();
+            for chunk in got.chunks_mut(block) {
+                stage.process_block(chunk);
+            }
+            for (i, (r, g)) in reference.iter().zip(&got).enumerate() {
+                assert!(
+                    r.to_bits() == g.to_bits(),
+                    "block {block}, sample {i}: one block {r} != chunked {g}"
+                );
+            }
+        }
     }
 
     /// `process_block` (batched `process_buffer` + gain/mix wrapper) must match the

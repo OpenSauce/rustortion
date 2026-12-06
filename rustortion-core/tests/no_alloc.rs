@@ -123,6 +123,19 @@ fn full_engine(oversample: f64, ir_cabinet: Option<IrCabinet>) -> (Engine, Engin
     (engine, handle)
 }
 
+/// [`full_engine`] with the drop-thread receiver kept, so `retire` succeeds
+/// instead of leaking into a disconnected channel.
+fn full_engine_with_drop_rx() -> (Engine, EngineHandle, RtDropReceiver) {
+    let (tuner, _) = Tuner::new(SAMPLE_RATE);
+    let (peak_meter, _) = PeakMeter::new(SAMPLE_RATE);
+    let samplers = Samplers::new(BUFFER_SIZE, 1.0, SAMPLE_RATE).unwrap();
+    let metronome = Metronome::new(120.0, SAMPLE_RATE);
+    let (rt_drop, rt_drop_rx) = RtDropHandle::new();
+    let (engine, handle) =
+        Engine::new(tuner, samplers, None, peak_meter, metronome, rt_drop).unwrap();
+    (engine, handle, rt_drop_rx)
+}
+
 fn buffers() -> (Vec<f32>, Vec<f32>) {
     (vec![0.5_f32; BUFFER_SIZE], vec![0.0_f32; BUFFER_SIZE])
 }
@@ -407,9 +420,8 @@ mod reset {
                 2000.0,
                 SAMPLE_RATE_F32,
             )),
-            // Passthrough NAM stage: no `.nam` file on disk in CI, so this
-            // covers the `model: None` arm. The loaded arm delegates straight
-            // to `nam_rs::Model::reset`, which nam-rs audits on its own side.
+            // Passthrough NAM stage covers the `model: None` arm; the loaded
+            // arm's reset is audited in the `nam` module below.
             Box::new(NamConfig::default().to_stage(SAMPLE_RATE_F32)),
             Box::new(DelayStage::new(250.0, 0.4, 0.5, SAMPLE_RATE_F32)),
             Box::new(ReverbStage::new(0.7, 0.4, 0.5, SAMPLE_RATE_F32)),
@@ -815,6 +827,104 @@ mod extras {
 
         let (input, mut output) = buffers();
         assert_engine_alloc_free(&mut engine, &input, &mut output, 32);
+    }
+
+    /// Start a recording off-audit and record a few blocks into it.
+    fn recording_engine(
+        dir: &std::path::Path,
+    ) -> (Engine, EngineHandle, RtDropReceiver, Vec<f32>, Vec<f32>) {
+        let (mut engine, handle, rx) = full_engine_with_drop_rx();
+        handle
+            .start_recording(SAMPLE_RATE, dir.to_str().unwrap(), BUFFER_SIZE)
+            .unwrap();
+        let (input, mut output) = buffers();
+        for _ in 0..8 {
+            engine.process(&input, &mut output).unwrap();
+        }
+        (engine, handle, rx, input, output)
+    }
+
+    #[test]
+    fn stop_recording_does_not_allocate_or_free() {
+        // Covers: the StopRecording arm. It must end the stream and retire the
+        // recorder, never join the writer or free its buffers on the RT thread.
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut engine, handle, _rx, input, mut output) = recording_engine(tmp.path());
+        handle.stop_recording();
+        let violations = check_no_alloc(|| engine.process(&input, &mut output).unwrap());
+        assert_eq!(
+            violations, 0,
+            "StopRecording allocated or freed {violations} time(s) on the RT path"
+        );
+    }
+
+    #[test]
+    fn rejected_start_recording_does_not_allocate_or_free() {
+        // Covers: a second StartRecording while one is active. The rejected
+        // recorder is retired, not dropped on the RT thread.
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut engine, handle, _rx, input, mut output) = recording_engine(tmp.path());
+        let second = tempfile::tempdir().unwrap();
+        handle
+            .start_recording(SAMPLE_RATE, second.path().to_str().unwrap(), BUFFER_SIZE)
+            .unwrap();
+        let violations = check_no_alloc(|| engine.process(&input, &mut output).unwrap());
+        assert_eq!(
+            violations, 0,
+            "rejected StartRecording allocated or freed {violations} time(s) on the RT path"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NAM stage with a real model
+// ---------------------------------------------------------------------------
+
+mod nam {
+    //! Uses the vendored `tests/fixtures/reference_standard.nam` (a standard
+    //! WaveNet), so the loaded-model arm is audited in CI.
+
+    use super::*;
+    use rustortion_core::amp::stages::nam::{NamConfig, NamStage};
+    use rustortion_core::nam::{NamLoader, registry};
+
+    fn loaded_nam_stage() -> NamStage {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let loader = NamLoader::new(&dir).expect("fixture dir readable");
+        registry::init_from_loader(&loader);
+        let stage = NamConfig {
+            model_name: Some("reference_standard".to_string()),
+            input_gain_db: 6.0,
+            output_gain_db: -3.0,
+            mix: 0.5,
+            ..NamConfig::default()
+        }
+        .to_stage(SAMPLE_RATE_F32);
+        assert!(stage.is_active(), "fixture model did not load");
+        stage
+    }
+
+    #[test]
+    fn first_block_after_construction_does_not_allocate() {
+        // Covers: NamStage::process_block on a freshly built stage (as after an
+        // add/replace), at host and oversampled block sizes, then reset.
+        let violations: Vec<(usize, u32)> = [64, 512, 513, 4096]
+            .into_iter()
+            .map(|n| {
+                let mut stage = loaded_nam_stage();
+                let mut block: Vec<f32> = (0..n).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
+                let count = check_no_alloc(|| {
+                    stage.process_block(&mut block);
+                    stage.reset();
+                    stage.process_block(&mut block);
+                });
+                (n, count)
+            })
+            .collect();
+        assert!(
+            violations.iter().all(|&(_, count)| count == 0),
+            "NamStage::process_block allocated (block size, count): {violations:?}"
+        );
     }
 }
 

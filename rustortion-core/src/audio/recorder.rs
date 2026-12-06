@@ -18,8 +18,12 @@ const BUFFER_SECONDS: usize = 8;
 const MIN_BUFFER_BLOCKS: usize = 16;
 
 pub struct Recorder {
-    /// Non-blocking handoff of filled buffers to the writer thread.
-    recorder_sender: Sender<AudioBlock>,
+    /// Non-blocking handoff of filled buffers to the writer thread. `None` once
+    /// [`end_stream`](Self::end_stream) has run.
+    recorder_sender: Option<Sender<AudioBlock>>,
+    /// Never read. Holding a receiver means dropping the sender on the RT thread
+    /// cannot free the channel, even if the writer has already exited.
+    _stream_keepalive: Receiver<AudioBlock>,
     /// Pool of emptied buffers returned by the writer thread for reuse, so
     /// `record_block` never allocates on the RT thread.
     recycle_receiver: Receiver<AudioBlock>,
@@ -67,6 +71,7 @@ impl Recorder {
         );
         info!("Recording to: {filename}");
 
+        let stream_keepalive = recorder_receiver.clone();
         let writer_recycle_sender = recycle_sender.clone();
         let handle = thread::spawn(move || {
             run_writer_thread(
@@ -78,7 +83,8 @@ impl Recorder {
         });
 
         Ok(Self {
-            recorder_sender,
+            recorder_sender: Some(recorder_sender),
+            _stream_keepalive: stream_keepalive,
             recycle_receiver,
             recycle_sender,
             max_block_samples,
@@ -93,10 +99,15 @@ impl Recorder {
         self.overruns.load(Ordering::Relaxed)
     }
 
-    /// Stops the recording and waits for the writer thread to finish.
-    /// This is needed for WAV files to be finalized properly.
-    pub fn stop(self) -> Result<()> {
-        drop(self.recorder_sender);
+    /// Ends the stream without waiting: the writer drains what is queued and
+    /// finalises the WAV on its own thread. RT-safe: no allocation, free or join.
+    pub fn end_stream(&mut self) {
+        drop(self.recorder_sender.take());
+    }
+
+    /// Ends the stream and waits for the writer to finalise the WAV. Blocks; off-RT only.
+    pub fn stop(mut self) -> Result<()> {
+        self.end_stream();
         self.handle
             .join()
             .map_err(|e| anyhow::anyhow!("Writer thread panicked (join failed): {e:?}"))
@@ -112,8 +123,12 @@ impl Recorder {
     /// full — the block is dropped and an overrun is recorded rather than
     /// stalling the audio thread on disk I/O. If the writer thread has exited
     /// (e.g. it failed to create the WAV file), every block is likewise counted
-    /// as an overrun; the climbing count surfaces the failure off-RT.
+    /// as an overrun once the unread pool runs dry; the count surfaces it off-RT.
+    /// After [`end_stream`](Self::end_stream) this is a no-op.
     pub fn record_block(&self, samples: &[f32]) {
+        let Some(recorder_sender) = self.recorder_sender.as_ref() else {
+            return;
+        };
         if samples.len() > self.max_block_samples {
             self.overruns.fetch_add(1, Ordering::Relaxed);
             return;
@@ -128,17 +143,12 @@ impl Recorder {
             block.push(v);
             block.push(v);
         }
-        match self.recorder_sender.try_send(block) {
+        match recorder_sender.try_send(block) {
             Ok(()) => {}
-            Err(TrySendError::Full(block)) => {
-                // Writer behind: return the buffer to the pool, drop the audio.
+            // Writer behind: return the buffer to the pool, drop the audio.
+            // (`Disconnected` can't happen while `_stream_keepalive` is held.)
+            Err(TrySendError::Full(block) | TrySendError::Disconnected(block)) => {
                 let _ = self.recycle_sender.try_send(block);
-                self.overruns.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(TrySendError::Disconnected(_)) => {
-                // Writer thread is gone. Constructing an `anyhow` error here
-                // would allocate on the RT thread; count it as an overrun like
-                // any other lost block instead.
                 self.overruns.fetch_add(1, Ordering::Relaxed);
             }
         }
