@@ -79,7 +79,7 @@ impl Scene {
             size: Size::new(width, height),
             scale: 1.0,
             messages,
-            theme: ColorTheme::Rail,
+            theme: ColorTheme::DEFAULT,
         }
     }
 
@@ -177,9 +177,9 @@ pub fn all() -> Vec<Scene> {
                 ]
             },
         ),
-        // The same state in the other palette, to prove the switch.
+        // The same state in the Rail palette, to prove the switch (and to compare with DS-1).
         Scene::new(
-            "standalone-amp-tokyo-night-800x600",
+            "standalone-amp-rail-800x600",
             Standalone,
             (800.0, 600.0),
             || {
@@ -191,7 +191,7 @@ pub fn all() -> Vec<Scene> {
                 ]
             },
         )
-        .with_theme(ColorTheme::TokyoNight),
+        .with_theme(ColorTheme::Rail),
     ]
 }
 
@@ -319,12 +319,12 @@ mod tests {
     }
 
     #[test]
-    fn scenes_draw_rail_except_the_tokyo_night_one() {
+    fn scenes_draw_tokyo_night_except_the_rail_one() {
         for s in all() {
-            let expected = if s.id.contains("tokyo-night") {
-                ColorTheme::TokyoNight
-            } else {
+            let expected = if s.id == "standalone-amp-rail-800x600" {
                 ColorTheme::Rail
+            } else {
+                ColorTheme::TokyoNight
             };
             assert_eq!(s.theme, expected, "{}", s.id);
             assert_eq!(s.app().theme, expected, "{}", s.id);

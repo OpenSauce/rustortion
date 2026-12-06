@@ -188,11 +188,16 @@ impl Palette {
 }
 
 /// Which palette the GUI draws with; part of the app state, so two plugin windows may differ.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorTheme {
-    #[default]
     Rail,
     TokyoNight,
+}
+
+impl Default for ColorTheme {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
 }
 
 static RAIL_THEME: LazyLock<Theme> = LazyLock::new(|| RAIL.to_theme("Rustortion Rail"));
@@ -203,6 +208,8 @@ static TOKYO_NIGHT_DIM: LazyLock<Theme> = LazyLock::new(|| dim_theme(&TOKYO_NIGH
 
 impl ColorTheme {
     pub const ALL: [Self; 2] = [Self::Rail, Self::TokyoNight];
+    /// Tokyo Night until the charcoal palette is finished (RL-1 update 2).
+    pub const DEFAULT: Self = Self::TokyoNight;
 
     pub const fn palette(self) -> &'static Palette {
         match self {
@@ -704,8 +711,9 @@ mod tests {
     }
 
     #[test]
-    fn rail_is_the_default_and_the_two_themes_differ() {
-        assert_eq!(ColorTheme::default(), ColorTheme::Rail);
+    fn tokyo_night_is_the_default_and_the_two_themes_differ() {
+        // RL-1 update 2: Tokyo Night until the charcoal palette is finished.
+        assert_eq!(ColorTheme::default(), ColorTheme::TokyoNight);
         assert_ne!(
             Palette::of(&ColorTheme::Rail.theme()).accent,
             Palette::of(&ColorTheme::TokyoNight.theme()).accent

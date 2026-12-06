@@ -9,9 +9,9 @@ Headless renders of the shared GUI (`SharedApp::view`) from the scene library in
 A scene is fixed data (`SceneBackend`: four presets, a seven-stage chain with one NAM stage, five
 IRs, 48 kHz, a −12.5 dB meter reading), plugin or standalone capabilities, a logical size at scale
 1.0, and the messages sent through `update` before drawing (the tab). The NAM catalog comes from
-the tiny models in `src/scenes/nam/`. Every scene draws the default Rail palette except
-`standalone-amp-tokyo-night-800x600`, which draws the bypassed-amp state in Tokyo Night to show
-the palette switch (`crate::theme::ColorTheme`).
+the tiny models in `src/scenes/nam/`. Every scene draws the default palette (Tokyo Night,
+`ColorTheme::DEFAULT`) except `standalone-amp-rail-800x600`, which draws the bypassed-amp state in
+the Rail charcoal/rust palette to show the switch (`crate::theme::ColorTheme`).
 
 List: `cargo run -p rustortion-ui --features render --bin render-scenes -- --list`
 
