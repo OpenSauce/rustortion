@@ -1167,7 +1167,8 @@ impl Plugin for RustortionPlugin {
 
             if nonfinite && self.reported.claim(ReportOnce::NONFINITE) {
                 context.execute_background(PluginTask::LogRuntimeIssue(
-                    "Non-finite sample(s) reached the master bus and were replaced with silence",
+                    "Non-finite sample(s) were replaced with silence (input or signal path); \
+                     the engine was reset",
                 ));
             }
 

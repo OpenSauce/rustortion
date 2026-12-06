@@ -69,9 +69,8 @@ impl PluginBackend {
     /// The host's sample rate, or `None` before the first `activate()`.
     ///
     /// The shared slot starts at zero, and a host may open the editor before it
-    /// activates the plugin. Building a stage at 0 Hz is not merely inaccurate:
-    /// `FilterStage`'s alpha divides by the rate, so a lowpass comes out with a
-    /// NaN coefficient. Callers bail rather than hand that to a live engine.
+    /// activates the plugin. A filter built at the wrong (zero) rate is wrong, so
+    /// callers bail rather than hand one to a live engine.
     fn host_sample_rate(&self) -> Option<f32> {
         let sr = f32::from_bits(self.shared_state.sample_rate.load(Ordering::Relaxed));
         (sr.is_finite() && sr > 0.0).then_some(sr)
