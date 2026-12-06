@@ -43,3 +43,7 @@ harness = false
 [[bench]]
 name = "pitch_shifter"
 harness = false
+
+[[bench]]
+name = "ir_loader"
+harness = false
