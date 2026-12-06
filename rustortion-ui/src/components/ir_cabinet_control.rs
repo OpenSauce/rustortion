@@ -82,7 +82,9 @@ impl IrCabinetControl {
         let gain_db = (20.0 * self.gain.max(0.0).log10()).clamp(IR_GAIN_MIN_DB, IR_GAIN_MAX_DB);
         let gain_label = format!("{}:", tr!(level));
         let gain_control = row![
-            text(gain_label).width(LABEL_COLUMN),
+            text(gain_label)
+                .width(LABEL_COLUMN)
+                .style(theme::text_label),
             slider(IR_GAIN_MIN_DB..=IR_GAIN_MAX_DB, gain_db, |db| {
                 Message::IrGainChanged(10.0_f32.powf(db / 20.0))
             })
@@ -92,7 +94,8 @@ impl IrCabinetControl {
             .style(theme::slider),
             text(format!("{gain_db:+.1} dB"))
                 .width(VALUE_COLUMN)
-                .align_x(Alignment::End),
+                .align_x(Alignment::End)
+                .style(theme::text_title),
         ]
         .height(ROW_HEIGHT)
         .align_y(Alignment::Center);

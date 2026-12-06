@@ -99,7 +99,9 @@ impl PresetBar {
         read_only: bool,
     ) -> Element<'static, Message> {
         let preset_selector = row![
-            text(tr!(preset)).width(Length::Fixed(80.0)),
+            text(tr!(preset))
+                .width(Length::Fixed(80.0))
+                .style(theme::text_label),
             styled_pick_list(available_presets, selected_preset.clone(), |p| {
                 PresetMessage::Select(p).into()
             })
@@ -161,7 +163,8 @@ impl PresetBar {
                     .style(theme::text_input)
                     .width(Length::Fixed(150.0)),
                 word(tr!(save))
-                    .on_press(PresetMessage::Save(self.preset_name_input.clone()).into()),
+                    .on_press(PresetMessage::Save(self.preset_name_input.clone()).into())
+                    .style(theme::confirm_button),
                 word(tr!(cancel)).on_press(PresetMessage::Gui(PresetGuiMessage::CancelSave).into()),
             ]
             .spacing(SPACING_TIGHT)

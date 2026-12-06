@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
-use iced::widget::{button, checkbox, column, container, row, scrollable, slider, space, text};
+use iced::widget::{
+    button, checkbox, column, container, row, rule, scrollable, slider, space, stack, text,
+};
 use iced::{
     Alignment, Element, Length, Padding, Subscription, Task, keyboard, time, time::Duration,
 };
@@ -16,6 +18,7 @@ use crate::components::widgets::common::{
     HEADER_LEAD, SPACING_NORMAL, SPACING_TIGHT, StageViewState, TAB_BUTTON_PADDING, TEXT_SIZE_TAB,
     section_container, section_title, styled_pick_list, text_button,
 };
+use crate::font::HEAD_FONT;
 use crate::handlers::hotkey::HotkeyHandler;
 use crate::handlers::preset::PresetHandler;
 use crate::messages::{HotkeyMessage, Message, NamTabMessage, PresetMessage};
@@ -513,7 +516,12 @@ impl<B: ParamBackend> SharedApp<B> {
         header_row.into()
     }
 
+    /// Tabs as 12 px SemiBold capitals over a 2 px underline, on a hairline (H-3, H-11).
     fn view_tab_bar(&self) -> Element<'_, Message> {
+        // Word line, gap, underline: 4 + 16 + 4 + 2 = the 26 px row (RL-2 T-5).
+        const TAB_LINE_HEIGHT: f32 = 16.0;
+        const TAB_ROW_HEIGHT: f32 =
+            TAB_BUTTON_PADDING[0] + TAB_LINE_HEIGHT + SPACE_XS + theme::TAB_UNDERLINE;
         let tabs = [
             (Tab::Io, tr!(tab_io)),
             (Tab::Amp, tr!(tab_amp)),
@@ -526,9 +534,29 @@ impl<B: ParamBackend> SharedApp<B> {
 
         for (tab, label) in tabs {
             let is_active = self.active_tab == tab;
-            let btn = button(text(label).size(TEXT_SIZE_TAB))
+            // F-3: a 2 px bar as wide as the word, accent under the open tab only (H-3).
+            let underline: Element<'_, Message> = if is_active {
+                rule::horizontal(theme::TAB_UNDERLINE)
+                    .style(theme::tab_underline)
+                    .into()
+            } else {
+                space().height(theme::TAB_UNDERLINE).into()
+            };
+            let word = column![
+                text(label)
+                    .size(TEXT_SIZE_TAB)
+                    .font(HEAD_FONT)
+                    .line_height(text::LineHeight::Absolute(TAB_LINE_HEIGHT.into())),
+                space().height(SPACE_XS),
+                underline,
+            ]
+            .width(Length::Shrink);
+            let btn = button(word)
                 .on_press(Message::TabSelected(tab))
-                .padding(TAB_BUTTON_PADDING)
+                .padding(Padding {
+                    bottom: 0.0,
+                    ..Padding::from(TAB_BUTTON_PADDING)
+                })
                 .style(if is_active {
                     tab_button_active
                 } else {
@@ -537,10 +565,19 @@ impl<B: ParamBackend> SharedApp<B> {
             tab_row = tab_row.push(btn);
         }
 
-        container(tab_row)
-            .width(Length::Fill)
-            .center_x(Length::Fill)
-            .into()
+        // H-11: the full-width hairline under the row; the open tab's underline sits on it.
+        let hairline = column![
+            space().height(TAB_ROW_HEIGHT - theme::HAIRLINE),
+            rule::horizontal(theme::HAIRLINE).style(theme::hairline),
+        ];
+        stack![
+            hairline,
+            container(tab_row)
+                .width(Length::Fill)
+                .center_x(Length::Fill)
+        ]
+        .width(Length::Fill)
+        .into()
     }
 
     fn view_amp_tab(&self) -> Element<'_, Message> {

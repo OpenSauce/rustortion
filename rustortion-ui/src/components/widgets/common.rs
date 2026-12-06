@@ -1,9 +1,10 @@
-use crate::font::{EMBEDDED_FONT, Icon, icon};
+use crate::font::{EMBEDDED_FONT, HEAD_FONT, Icon, icon};
 use crate::messages::Message;
 use crate::theme::{
-    self, ColorTheme, GLYPH_OVERHANG, GLYPH_SIZE, GUTTER, ICON_CELL, ICON_FONT_SIZE, LABEL_COLUMN,
-    RAIL_GAP, RAIL_WIDTH, ROW_GAP, ROW_HEIGHT, SLIDER_HEIGHT, SPACE_L, SPACE_M, SPACE_S, SPACE_XS,
-    TITLE_EDGE, TYPE_BODY, TYPE_META, TYPE_TITLE, VALUE_COLUMN,
+    self, BODY_INSET, ColorTheme, GLYPH_OVERHANG, GLYPH_SIZE, GUTTER, HEADER_HEIGHT, ICON_CELL,
+    ICON_FONT_SIZE, LABEL_COLUMN, RAIL_GAP, RAIL_WIDTH, ROW_GAP, ROW_HEIGHT, SLIDER_HEIGHT,
+    SPACE_L, SPACE_M, SPACE_S, SPACE_XS, TITLE_EDGE, TYPE_BODY, TYPE_HEAD, TYPE_META, TYPE_TITLE,
+    VALUE_COLUMN,
 };
 use crate::tr;
 use iced::widget::text::Wrapping;
@@ -51,7 +52,10 @@ pub fn labeled_slider<'a, F: 'a + Fn(f32) -> Message>(
     step: f32,
 ) -> Element<'a, Message> {
     row![
-        text(label).width(LABEL_COLUMN).wrapping(Wrapping::None),
+        text(label)
+            .width(LABEL_COLUMN)
+            .wrapping(Wrapping::None)
+            .style(theme::text_label),
         slider(range, value, on_change)
             .width(Length::Fill)
             .height(SLIDER_HEIGHT)
@@ -60,7 +64,8 @@ pub fn labeled_slider<'a, F: 'a + Fn(f32) -> Message>(
         text(format(value))
             .width(VALUE_COLUMN)
             .align_x(Alignment::End)
-            .wrapping(Wrapping::None),
+            .wrapping(Wrapping::None)
+            .style(theme::text_title),
     ]
     .height(ROW_HEIGHT)
     .align_y(Alignment::Center)
@@ -77,13 +82,13 @@ pub fn labeled_vertical_slider<'a, F: 'a + Fn(f32) -> Message>(
     height: f32,
 ) -> Element<'a, Message> {
     column![
-        text(label).size(TYPE_META),
+        text(label).size(TYPE_META).style(theme::text_label),
         vertical_slider(range, value, on_change)
             .height(height)
             .width(SLIDER_HEIGHT)
             .step(step)
             .style(theme::slider),
-        text(format(value)).size(TYPE_META),
+        text(format(value)).size(TYPE_META).style(theme::text_title),
     ]
     .spacing(SPACE_XS)
     .align_x(Alignment::Center)
@@ -239,10 +244,11 @@ fn bypass_button<'a>(idx: usize, bypassed: bool) -> Element<'a, Message> {
     .into()
 }
 
-/// Small capitals (a no-op for scripts without case), then "BYPASSED" in the meta colour.
+/// The title in natural case, 14 px SemiBold (H-2), then "BYPASSED" in the meta colour.
 fn stage_title<'a>(title: &str, bypassed: bool, theme: ColorTheme) -> Element<'a, Message> {
-    let name = text(title.to_uppercase())
-        .size(TYPE_TITLE)
+    let name = text(title.to_owned())
+        .size(TYPE_HEAD)
+        .font(HEAD_FONT)
         .style(theme::text_title)
         .wrapping(Wrapping::WordOrGlyph);
     titled(name, bypassed, theme)
@@ -335,19 +341,41 @@ const fn header_padding() -> Padding {
     }
 }
 
-/// Body rows start on the text edge and end on the value edge; the header's × cell
-/// overhangs that edge by [`GLYPH_OVERHANG`].
+/// Body rows start on the text edge and end [`BODY_INSET`] inside the band's right edge.
 const fn body_padding() -> Padding {
     Padding {
         top: 0.0,
-        right: GLYPH_OVERHANG,
+        right: BODY_INSET,
         bottom: 0.0,
         left: RAIL_GAP,
     }
 }
 
+/// A list's content runs [`GLYPH_OVERHANG`] past the list edge; a stage gives it back, so
+/// its band and × cell end on that edge (780 at 800 wide).
+fn on_band_edge<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(content)
+        .padding(Padding {
+            right: GLYPH_OVERHANG,
+            ..Padding::ZERO
+        })
+        .into()
+}
+
+/// `header` on the stage band: [`HEADER_HEIGHT`] tall, from the rail to the band edge.
+fn on_stage_band<'a>(header: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(header)
+        .padding(header_padding())
+        .width(Length::Fill)
+        .height(HEADER_HEIGHT)
+        .align_y(Alignment::Center)
+        .style(theme::band_on_rail)
+        .into()
+}
+
 /// A stage drawn as one row with no body: [⏻] label [Open ›] [↑] [↓] [×], with the
-/// collapse cell left empty so ⏻ and the label line up with every stage header.
+/// collapse cell left empty so ⏻ and the label line up with every stage header. The rail
+/// plus its band (H-10).
 pub fn stage_link_row<'a>(
     label: String,
     idx: usize,
@@ -361,24 +389,26 @@ pub fn stage_link_row<'a>(
         Space::new().width(SPACE_S),
         titled(
             text(label)
+                .font(HEAD_FONT)
                 .style(theme::text_title)
                 .wrapping(Wrapping::WordOrGlyph),
             state.bypassed,
             state.theme,
         ),
-        text_button(text(format!("{open_label} \u{203a}")), Some(on_open)),
+        // Thinner than a word button's padding, so it fits the 24 px band.
+        text_button(text(format!("{open_label} \u{203a}")), Some(on_open))
+            .padding([theme::SPACE_XXS, SPACE_S]),
         header_slot(HeaderSlot::MoveUp, "", idx, state),
         header_slot(HeaderSlot::MoveDown, "", idx, state),
         header_slot(HeaderSlot::Remove, "", idx, state),
     ]
-    .align_y(Alignment::Center)
-    .padding(header_padding());
+    .align_y(Alignment::Center);
 
-    with_rail(state.bypassed, content)
+    on_band_edge(with_rail(state.bypassed, on_stage_band(content)))
 }
 
-/// A stage: rail, the K-2 header, then the body unless collapsed (K-4). A bypassed stage
-/// draws its body through the dim theme (K-5).
+/// A stage: rail, the K-2 header on its band, then the body unless collapsed (K-4). A
+/// bypassed stage draws its body through the dim theme (K-5).
 pub fn stage_card<'a>(
     stage_name: &'a str,
     idx: usize,
@@ -386,10 +416,13 @@ pub fn stage_card<'a>(
     body: impl FnOnce() -> Element<'a, Message>,
 ) -> Element<'a, Message> {
     let title = format!("{} {}", stage_name, idx + 1);
-    let mut content = column![
-        container(stage_header(&title, idx, &state, HeaderKind::Card)).padding(header_padding())
-    ]
-    .spacing(ROW_GAP);
+    let mut content = column![on_stage_band(stage_header(
+        &title,
+        idx,
+        &state,
+        HeaderKind::Card
+    ))]
+    .spacing(SPACE_XS);
 
     if !state.is_collapsed {
         content = content.push(
@@ -397,18 +430,40 @@ pub fn stage_card<'a>(
         );
     }
 
-    with_rail(state.bypassed, content)
+    on_band_edge(with_rail(state.bypassed, content))
 }
 
 // ── Shared helpers ──────────────────────────────────────────────────────────
 
-/// Section title: small capitals in the title colour.
+/// Section head: 14 px SemiBold, natural case, in the title colour (H-2).
 /// Used for IO tab sections, IR cabinet, dialog sub-sections, etc.
 pub fn section_title(label: &str) -> Element<'_, Message> {
-    text(label.to_uppercase())
-        .size(TYPE_TITLE)
+    text(label)
+        .size(TYPE_HEAD)
+        .font(HEAD_FONT)
         .style(theme::text_title)
         .into()
+}
+
+/// A section in variant B: its head on a band from the gutter to the band edge, the body
+/// below on the text edge, ending [`BODY_INSET`] inside the band (H-10).
+pub fn section<'a>(title: &'a str, body: Element<'a, Message>) -> Element<'a, Message> {
+    let text_edge = RAIL_WIDTH + RAIL_GAP;
+    let head = container(section_title(title))
+        .padding(Padding {
+            left: text_edge,
+            ..Padding::ZERO
+        })
+        .width(Length::Fill)
+        .height(HEADER_HEIGHT)
+        .align_y(Alignment::Center)
+        .style(theme::band);
+    let body = container(body).width(Length::Fill).padding(Padding {
+        left: text_edge,
+        right: BODY_INSET,
+        ..Padding::ZERO
+    });
+    on_band_edge(column![head, body].spacing(SPACE_XS))
 }
 
 /// A section with no surface: content on the stage text edge, ending on the value edge.
@@ -420,12 +475,14 @@ pub fn section_container(content: Element<'_, Message>) -> Element<'_, Message> 
         .into()
 }
 
-/// A stage body's padding plus the rail it has no use for.
+/// RL-1's section: the text edge on the left, the list's overhang on the right ([`section`]
+/// is the banded form).
 const fn section_padding() -> Padding {
-    let body = body_padding();
     Padding {
-        left: body.left + RAIL_WIDTH,
-        ..body
+        top: 0.0,
+        right: GLYPH_OVERHANG,
+        bottom: 0.0,
+        left: RAIL_GAP + RAIL_WIDTH,
     }
 }
 
@@ -466,7 +523,10 @@ where
     T: ToString + PartialEq + Clone + 'a,
 {
     row![
-        text(label).width(LABEL_COLUMN).wrapping(Wrapping::None),
+        text(label)
+            .width(LABEL_COLUMN)
+            .wrapping(Wrapping::None)
+            .style(theme::text_label),
         styled_pick_list(options, selected, on_change).width(Length::Fill),
     ]
     .align_y(Alignment::Center)
@@ -491,7 +551,23 @@ mod tests {
         // rail but keeps the edge.
         assert!((GUTTER + RAIL_WIDTH + body_padding().left - 30.0).abs() < f32::EPSILON);
         assert!((GUTTER + section_padding().left - 30.0).abs() < f32::EPSILON);
-        assert!((section_padding().right - body_padding().right).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn bands_end_on_780_and_values_on_773() {
+        // H-10/H-13 at 800 wide: a list's content runs to 786 (RL-1's × overhang); the band
+        // ends on 780 and body values 7 px inside it, at 773.
+        let list_content_edge = 800.0 - GUTTER + GLYPH_OVERHANG;
+        let band_edge = list_content_edge - GLYPH_OVERHANG;
+        assert!((band_edge - 780.0).abs() < f32::EPSILON);
+        assert!((band_edge - body_padding().right - 773.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn stage_header_cells_fit_the_band() {
+        // H-10: a 24 px band holds the 22 px icon cells.
+        const { assert!(HEADER_HEIGHT >= ICON_CELL) };
+        assert!((HEADER_HEIGHT - 24.0).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -502,7 +578,7 @@ mod tests {
 
     #[test]
     fn only_bypassed_stages_get_the_bypassed_tag() {
-        // DS-1 §0: the word after a bypassed title, in capitals like the title.
+        // DS-1 §0 and H-2: the word after a bypassed title stays in capitals.
         crate::i18n::set_language(crate::i18n::Language::English);
         assert_eq!(bypassed_tag(true).as_deref(), Some("BYPASSED"));
         assert_eq!(bypassed_tag(false), None);

@@ -12,7 +12,7 @@ use iced::{Background, Border, Color, Theme, theme};
 
 // ── Layout tokens (shared by every palette) ─────────────────────────────────
 
-/// Type: meta lines, small-capital titles and tabs, body.
+/// Type: meta lines, tabs, body.
 pub const TYPE_META: f32 = 11.0;
 pub const TYPE_TITLE: f32 = 12.0;
 pub const TYPE_BODY: f32 = 13.0;
@@ -36,7 +36,7 @@ pub const TEXT_EDGE: f32 = GUTTER + RAIL_WIDTH + RAIL_GAP;
 pub const TITLE_EDGE: f32 = 74.0;
 /// Text edge to the start of a row's control (slider, pick list): 30 → 174.
 pub const LABEL_COLUMN: f32 = 144.0;
-/// End of a slider to the right edge of its value: 704 → 780.
+/// End of a slider to the right edge of its value: 697 → 773.
 pub const VALUE_COLUMN: f32 = 76.0;
 
 /// One body row, and the gap that makes the 22 px row pitch.
@@ -45,14 +45,24 @@ pub const ROW_PITCH: f32 = 22.0;
 pub const ROW_GAP: f32 = ROW_PITCH - ROW_HEIGHT;
 /// A pick list inside a row.
 pub const FIELD_HEIGHT: f32 = 22.0;
-pub const STAGE_GAP: f32 = SPACE_L;
+pub const STAGE_GAP: f32 = 16.0;
+/// A stage header or section head, and the band behind it (H-10).
+pub const HEADER_HEIGHT: f32 = 24.0;
+/// Body text and values end this far inside the band's right edge.
+pub const BODY_INSET: f32 = 7.0;
+/// The output meter's bar.
+pub const METER_HEIGHT: f32 = 6.0;
+/// The open tab's underline, and the hairline under the tab row it sits on.
+pub const TAB_UNDERLINE: f32 = 2.0;
+pub const HAIRLINE: f32 = 1.0;
 
 pub const RADIUS: f32 = 2.0;
 pub const ICON_CELL: f32 = 22.0;
 pub const GLYPH_SIZE: f32 = 14.0;
 /// The shipped icon font's ⏻ and ⚙ are drawn small; 4 px over the body size evens them out.
 pub const ICON_FONT_SIZE: f32 = 17.0;
-/// How far the header's × cell hangs past the value edge, so the glyph ends on it (§3: 780).
+/// How far a list's content runs past the band's right edge (RL-1's × overhang); stages and
+/// sections pad it back, so the band ends on the list edge (780 at 800 wide).
 pub const GLYPH_OVERHANG: f32 = SPACE_S;
 
 pub const SLIDER_RAIL: f32 = 2.0;
@@ -78,11 +88,13 @@ pub struct Palette {
     pub raised: Color,
     /// Slider track and scrollbar thumb.
     pub track: Color,
-    /// Stage titles, active tab, slider handle.
+    /// Stage titles, active tab, values, slider handle, confirm words.
     pub title: Color,
-    /// Labels, values and button words.
+    /// Body text and button words.
     pub text: Color,
-    /// Quiet lines, idle glyphs, inactive tabs, a slider's fill at rest.
+    /// Parameter labels, a step dimmer than text.
+    pub label: Color,
+    /// Quiet lines, idle glyphs, inactive tabs.
     pub meta: Color,
     pub disabled: Color,
     /// On, selected and current value.
@@ -90,6 +102,10 @@ pub struct Palette {
     pub success: Color,
     pub warning: Color,
     pub danger: Color,
+    /// The tonal band behind stage headers and section heads.
+    pub band: Color,
+    /// The hairline under the tab row.
+    pub line: Color,
 }
 
 const fn rgb(hex: u32) -> Color {
@@ -105,29 +121,35 @@ pub const RAIL: Palette = Palette {
     track: rgb(0x3b_3b3f),
     title: rgb(0xec_ebe8),
     text: rgb(0xb9_b7b1),
+    label: rgb(0x9c_9a94),
     meta: rgb(0x8a_8882),
     disabled: rgb(0x57_5651),
     accent: rgb(0xe8_743b),
     success: rgb(0x8c_c265),
     warning: rgb(0xe3_c04a),
     danger: rgb(0xf0_506e),
+    band: rgb(0x1f_1f21),
+    line: rgb(0x2b_2b2e),
 };
 
-/// The Rail layout in Tokyo Night colours (DS-1 §1); hairline grey is the raised role and
-/// fields double as tracks, as §1 draws them.
+/// The Rail layout in Tokyo Night colours (DS-1 §1); hairline grey is the raised role. The
+/// slider track is lighter than the fields so an accent fill does not swallow it (H-11).
 pub const TOKYO_NIGHT: Palette = Palette {
     window: rgb(0x1a_1b26),
     field: rgb(0x24_283b),
     raised: rgb(0x2a_2e42),
-    track: rgb(0x24_283b),
+    track: rgb(0x30_354d),
     title: rgb(0xc0_caf5),
     text: rgb(0x9a_a5ce),
+    label: rgb(0x88_91bb),
     meta: rgb(0x7e_86b0),
     disabled: rgb(0x41_4868),
     accent: rgb(0x2a_c3de),
     success: rgb(0x9e_ce6a),
     warning: rgb(0xe0_af68),
     danger: rgb(0xf7_768e),
+    band: rgb(0x1f_2130),
+    line: rgb(0x2a_2e42),
 };
 
 impl Palette {
@@ -157,6 +179,10 @@ impl Palette {
         b.strong.text = self.title;
         b.stronger.color = self.track;
         b.stronger.text = self.title;
+        // Slots iced leaves free (H-12).
+        b.weakest.color = self.band;
+        b.weaker.color = self.line;
+        b.neutral.text = self.label;
         e.primary.base.color = self.accent;
         e.primary.base.text = self.window;
         e.secondary.strong.color = self.title;
@@ -179,12 +205,15 @@ impl Palette {
             track: b.stronger.color,
             title: e.secondary.strong.color,
             text: b.base.text,
+            label: b.neutral.text,
             meta: e.secondary.base.color,
             disabled: e.secondary.weak.color,
             accent: e.primary.base.color,
             success: e.success.base.color,
             warning: e.warning.base.color,
             danger: e.danger.base.color,
+            band: b.weakest.color,
+            line: b.weaker.color,
         }
     }
 }
@@ -251,7 +280,9 @@ pub fn dim_color(color: Color, toward: Color) -> Color {
 }
 
 /// `base` with every colour, extended pairs included, dimmed towards its window colour.
-/// Regenerating the extended palette from a dimmed base would undo the dim on pair texts.
+///
+/// The accent becomes the dimmed text, so a bypassed body carries none (H-8). Regenerating
+/// the extended palette from a dimmed base would undo the dim on pair texts.
 pub fn dim_theme(base: &Theme) -> Theme {
     let toward = base.extended_palette().background.base.color;
     let dim = |c: Color| dim_color(c, toward);
@@ -262,7 +293,7 @@ pub fn dim_theme(base: &Theme) -> Theme {
         theme::Palette {
             background: dim(p.background),
             text: dim(p.text),
-            primary: dim(p.primary),
+            primary: dim(p.text),
             success: dim(p.success),
             warning: dim(p.warning),
             danger: dim(p.danger),
@@ -287,6 +318,10 @@ fn dim_extended(e: &theme::palette::Extended, toward: Color) -> theme::palette::
             }
         };
     }
+    let grey = |p: palette::Pair| palette::Pair {
+        color: dim_color(b.base.text, toward),
+        ..pair(p)
+    };
     palette::Extended {
         background: palette::Background {
             base: pair(b.base),
@@ -298,7 +333,11 @@ fn dim_extended(e: &theme::palette::Extended, toward: Color) -> theme::palette::
             stronger: pair(b.stronger),
             strongest: pair(b.strongest),
         },
-        primary: trio!(Primary, primary),
+        primary: palette::Primary {
+            base: grey(e.primary.base),
+            weak: grey(e.primary.weak),
+            strong: grey(e.primary.strong),
+        },
         secondary: trio!(Secondary, secondary),
         success: trio!(Success, success),
         warning: trio!(Warning, warning),
@@ -345,6 +384,12 @@ pub fn text_button(theme: &Theme, status: button::Status) -> button::Style {
     ghost(&p, status, p.text, p.title)
 }
 
+/// A confirm word (Apply, Save, Confirm Mapping): the title colour at rest (H-7).
+pub fn confirm_button(theme: &Theme, status: button::Status) -> button::Style {
+    let p = Palette::of(theme);
+    ghost(&p, status, p.title, p.title)
+}
+
 /// A destructive word: red only once hovered.
 pub fn danger_button(theme: &Theme, status: button::Status) -> button::Style {
     let p = Palette::of(theme);
@@ -375,7 +420,7 @@ pub fn bypass_off_button(theme: &Theme, status: button::Status) -> button::Style
     ghost(&p, status, p.meta, p.title)
 }
 
-/// The open tab: title colour (the underline is RL-2).
+/// The open tab: title colour; the tab bar draws its accent underline.
 pub fn tab_active(theme: &Theme, _status: button::Status) -> button::Style {
     let p = Palette::of(theme);
     button::Style {
@@ -409,7 +454,7 @@ pub fn pick_list(theme: &Theme, status: widget::pick_list::Status) -> widget::pi
         widget::pick_list::Status::Opened { .. } => (p.field, square().color(p.accent).width(1.0)),
     };
     widget::pick_list::Style {
-        text_color: p.text,
+        text_color: p.title,
         placeholder_color: p.meta,
         handle_color: p.meta,
         background: Background::Color(background),
@@ -443,22 +488,22 @@ pub fn text_input(theme: &Theme, status: widget::text_input::Status) -> widget::
         value: if matches!(status, widget::text_input::Status::Disabled) {
             p.disabled
         } else {
-            p.text
+            p.title
         },
         selection: Color { a: 0.4, ..p.accent },
     }
 }
 
-/// 2 px rail and a 4 px tick: neutral at rest, accent only while dragged.
+/// 2 px rail and a 4 px tick: an accent fill, and the tick takes the accent while dragged (H-9).
 pub fn slider(theme: &Theme, status: widget::slider::Status) -> widget::slider::Style {
     let p = Palette::of(theme);
-    let (fill, handle) = match status {
-        widget::slider::Status::Dragged => (p.accent, p.accent),
-        _ => (p.meta, p.title),
+    let handle = match status {
+        widget::slider::Status::Dragged => p.accent,
+        _ => p.title,
     };
     widget::slider::Style {
         rail: widget::slider::Rail {
-            backgrounds: (Background::Color(fill), Background::Color(p.track)),
+            backgrounds: (Background::Color(p.accent), Background::Color(p.track)),
             width: SLIDER_RAIL,
             border: Border::default(),
         },
@@ -534,12 +579,32 @@ pub fn scrollbar(spacing: f32) -> widget::scrollable::Direction {
 }
 
 pub fn rule(theme: &Theme) -> rule::Style {
+    solid_rule(Palette::of(theme).raised)
+}
+
+/// A rule rather than a container, so its edge lands on a whole pixel.
+const fn solid_rule(color: Color) -> rule::Style {
     rule::Style {
-        color: Palette::of(theme).raised,
-        radius: 0.0.into(),
+        color,
+        radius: iced::border::Radius {
+            top_left: 0.0,
+            top_right: 0.0,
+            bottom_right: 0.0,
+            bottom_left: 0.0,
+        },
         fill_mode: rule::FillMode::Full,
         snap: true,
     }
+}
+
+/// The open tab's underline (H-3).
+pub fn tab_underline(theme: &Theme) -> rule::Style {
+    solid_rule(Palette::of(theme).accent)
+}
+
+/// The hairline under the tab row (H-11).
+pub fn hairline(theme: &Theme) -> rule::Style {
+    solid_rule(Palette::of(theme).line)
 }
 
 // ── Containers ──────────────────────────────────────────────────────────────
@@ -552,6 +617,23 @@ pub fn rail_on(theme: &Theme) -> container::Style {
 /// A bypassed stage's rail.
 pub fn rail_off(theme: &Theme) -> container::Style {
     container::Style::default().background(Palette::of(theme).raised)
+}
+
+/// The tonal band behind a section head (H-10).
+pub fn band(theme: &Theme) -> container::Style {
+    container::Style::default()
+        .background(Palette::of(theme).band)
+        .border(square())
+}
+
+/// The band behind a stage header: square where it meets the rail, rounded on the free side.
+pub fn band_on_rail(theme: &Theme) -> container::Style {
+    let mut border = square();
+    border.radius.top_left = 0.0;
+    border.radius.bottom_left = 0.0;
+    container::Style::default()
+        .background(Palette::of(theme).band)
+        .border(border)
 }
 
 /// A meter's or bar's empty track.
@@ -587,6 +669,11 @@ const fn text_in(color: Color) -> text::Style {
 
 pub fn text_title(theme: &Theme) -> text::Style {
     text_in(Palette::of(theme).title)
+}
+
+/// Parameter labels, "Output" / "Preset", EQ band names, detail keys (H-4).
+pub fn text_label(theme: &Theme) -> text::Style {
+    text_in(Palette::of(theme).label)
 }
 
 pub fn text_meta(theme: &Theme) -> text::Style {
@@ -657,6 +744,10 @@ mod tests {
             (p.success, 0x8c_c265, "green"),
             (p.warning, 0xe3_c04a, "yellow"),
             (p.danger, 0xf0_506e, "red"),
+            // RL-2 spec H-4, H-10, H-11.
+            (p.label, 0x9c_9a94, "label"),
+            (p.band, 0x1f_1f21, "band"),
+            (p.line, 0x2b_2b2e, "tab hairline"),
         ] {
             assert_hex(c, hex, what);
         }
@@ -677,8 +768,50 @@ mod tests {
             (p.success, 0x9e_ce6a, "green"),
             (p.warning, 0xe0_af68, "amber"),
             (p.danger, 0xf7_768e, "red"),
+            // RL-2 spec H-4, H-10, H-11 (the track no longer doubles as the field).
+            (p.track, 0x30_354d, "slider track"),
+            (p.label, 0x88_91bb, "label"),
+            (p.band, 0x1f_2130, "band"),
+            (p.line, 0x2a_2e42, "tab hairline"),
         ] {
             assert_hex(c, hex, what);
+        }
+    }
+
+    #[test]
+    fn hierarchy_contrasts_match_the_rl2_spec() {
+        // RL-2 spec H-4, H-8, H-10: label on window, band vs window, dimmed label and value.
+        for (kind, label, band, dim_label, dim_value) in [
+            (ColorTheme::Rail, 6.4, 1.10, 3.1, 6.1),
+            (ColorTheme::TokyoNight, 5.5, 1.07, 2.9, 4.6),
+        ] {
+            let p = kind.palette();
+            let d = Palette::of(kind.dimmed());
+            for (actual, expected, what) in [
+                (contrast(p.label, p.window), label, "label"),
+                (contrast(p.band, p.window), band, "band"),
+                (contrast(d.label, d.window), dim_label, "dimmed label"),
+                (contrast(d.title, d.window), dim_value, "dimmed value"),
+            ] {
+                assert!(
+                    (actual - expected).abs() <= 0.1,
+                    "{kind:?} {what}: {actual:.3} is not {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn new_roles_survive_the_trip_through_an_iced_theme() {
+        // The three H-12 slots must come back as written, not as iced's generated colours.
+        for (kind, label, band, line) in [
+            (ColorTheme::Rail, 0x9c_9a94, 0x1f_1f21, 0x2b_2b2e),
+            (ColorTheme::TokyoNight, 0x88_91bb, 0x1f_2130, 0x2a_2e42),
+        ] {
+            let p = Palette::of(&kind.palette().to_theme("round trip"));
+            assert_hex(p.label, label, "label");
+            assert_hex(p.band, band, "band");
+            assert_hex(p.line, line, "line");
         }
     }
 
@@ -711,11 +844,30 @@ mod tests {
         // 0.6 × colour + 0.4 × #161617, worked out by hand.
         let p = Palette::of(ColorTheme::Rail.dimmed());
         assert_hex(p.text, 0x78_7773, "text");
-        assert_hex(p.accent, 0x94_4e2d, "accent");
+        assert_hex(p.danger, 0x99_394b, "danger");
         assert_hex(p.window, 0x16_1617, "window stays put");
         // Tokyo Night text #9aa5ce over #1a1b26.
         let t = Palette::of(ColorTheme::TokyoNight.dimmed());
         assert_hex(t.text, 0x67_6e8b, "tokyo text");
+    }
+
+    #[test]
+    fn dim_theme_accent_is_the_dimmed_text() {
+        // H-8: a bypassed body carries no accent; fills and ticks take the dimmed text
+        // (#787773 Rail, #676e8b Tokyo Night, the RL-2 mockups' dim palettes).
+        for (kind, grey) in [
+            (ColorTheme::Rail, 0x78_7773),
+            (ColorTheme::TokyoNight, 0x67_6e8b),
+        ] {
+            let d = Palette::of(kind.dimmed());
+            assert_hex(d.accent, grey, "accent");
+            assert_eq!(d.accent, d.text, "{kind:?}");
+            let fill = slider(kind.dimmed(), widget::slider::Status::Active)
+                .rail
+                .backgrounds
+                .0;
+            assert_eq!(fill, Background::Color(d.text), "{kind:?} slider fill");
+        }
     }
 
     #[test]
@@ -730,7 +882,8 @@ mod tests {
         for (o, d) in [
             (orig.background.weak.text, dim.background.weak.text),
             (orig.background.weakest.color, dim.background.weakest.color),
-            (orig.primary.strong.color, dim.primary.strong.color),
+            // The accent row dims the text colour instead (H-8).
+            (orig.background.base.text, dim.primary.strong.color),
             (orig.danger.weak.text, dim.danger.weak.text),
         ] {
             for (o, d, s) in [
@@ -745,13 +898,15 @@ mod tests {
     }
 
     #[test]
-    fn slider_is_neutral_at_rest_and_accent_while_dragged() {
+    fn slider_fill_is_the_accent_at_rest_and_the_tick_takes_it_while_dragged() {
+        // H-9: fill #e8743b at rest, tick in the title colour, accent tick while dragged.
         let theme = ColorTheme::Rail.theme();
         let rest = slider(&theme, widget::slider::Status::Active);
         let drag = slider(&theme, widget::slider::Status::Dragged);
-        assert_eq!(rest.rail.backgrounds.0, Background::Color(rgb(0x8a_8882)));
+        assert_eq!(rest.rail.backgrounds.0, Background::Color(rgb(0xe8_743b)));
         assert_eq!(rest.rail.backgrounds.1, Background::Color(rgb(0x3b_3b3f)));
         assert_eq!(rest.handle.background, Background::Color(rgb(0xec_ebe8)));
+        assert_eq!(drag.rail.backgrounds.0, Background::Color(rgb(0xe8_743b)));
         assert_eq!(drag.handle.background, Background::Color(rgb(0xe8_743b)));
         assert!(matches!(
             rest.handle.shape,
@@ -785,12 +940,55 @@ mod tests {
     }
 
     #[test]
-    fn fields_show_their_value_in_the_label_colour() {
-        // The DS-1 Rail mockup draws pick-list values in #b9b7b1, not the title colour.
+    fn fields_show_their_value_in_the_title_colour() {
+        // H-5: pick-list and text-input values in #ecebe8; placeholders stay meta.
         let theme = ColorTheme::Rail.theme();
         let style = pick_list(&theme, widget::pick_list::Status::Active);
-        assert_eq!(style.text_color, rgb(0xb9_b7b1));
+        assert_eq!(style.text_color, rgb(0xec_ebe8));
+        assert_eq!(style.placeholder_color, rgb(0x8a_8882));
         assert_eq!(style.background, Background::Color(rgb(0x24_2426)));
+        let input = text_input(&theme, widget::text_input::Status::Active);
+        assert_eq!(input.value, rgb(0xec_ebe8));
+        assert_eq!(input.placeholder, rgb(0x8a_8882));
+    }
+
+    #[test]
+    fn confirm_words_are_in_the_title_colour_at_rest() {
+        // H-7: Apply, Save, Confirm Mapping idle in #ecebe8; other words stay #b9b7b1.
+        let theme = ColorTheme::Rail.theme();
+        let confirm = confirm_button(&theme, button::Status::Active);
+        assert_eq!(confirm.text_color, rgb(0xec_ebe8));
+        assert_eq!(confirm.background, None);
+        assert_eq!(
+            text_button(&theme, button::Status::Active).text_color,
+            rgb(0xb9_b7b1)
+        );
+        assert_eq!(
+            confirm_button(&theme, button::Status::Disabled).text_color,
+            rgb(0x57_5651)
+        );
+    }
+
+    #[test]
+    fn bands_and_lines_take_their_roles() {
+        // H-10, H-11 in Tokyo Night: band #1f2130, hairline #2a2e42, underline the accent.
+        let theme = ColorTheme::TokyoNight.theme();
+        let bg = |s: container::Style| s.background;
+        assert_eq!(bg(band(&theme)), Some(Background::Color(rgb(0x1f_2130))));
+        assert_eq!(
+            bg(band_on_rail(&theme)),
+            Some(Background::Color(rgb(0x1f_2130)))
+        );
+        assert_eq!(hairline(&theme).color, rgb(0x2a_2e42));
+        assert_eq!(tab_underline(&theme).color, rgb(0x2a_c3de));
+        assert!(hairline(&theme).snap && tab_underline(&theme).snap);
+        // Square against the rail, radius 2 on the free corners.
+        let r = band_on_rail(&theme).border.radius;
+        assert!(r.top_left == 0.0 && r.bottom_left == 0.0);
+        assert!(
+            (r.top_right - 2.0).abs() < f32::EPSILON && (r.bottom_right - 2.0).abs() < f32::EPSILON
+        );
+        assert_eq!(text_label(&theme).color, Some(rgb(0x88_91bb)));
     }
 
     #[test]
@@ -808,9 +1006,27 @@ mod tests {
 
     #[test]
     fn the_text_edge_is_the_gutter_rail_and_gap() {
-        // §3: rail at 20, stage text at 30, controls 174–704, values to 780 at 800 wide.
+        // §3 and H-13: rail at 20, stage text at 30, controls 174–697, values to 773 at 800
+        // wide (7 px inside the band's right edge at 780).
         assert!((TEXT_EDGE - 30.0).abs() < f32::EPSILON);
         assert!((TEXT_EDGE + LABEL_COLUMN - 174.0).abs() < f32::EPSILON);
-        assert!((800.0 - GUTTER - VALUE_COLUMN - 704.0).abs() < f32::EPSILON);
+        assert!((800.0 - GUTTER - BODY_INSET - VALUE_COLUMN - 697.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn hierarchy_tokens_are_the_h13_values() {
+        for (token, expected) in [
+            (TYPE_HEAD, 14.0),
+            (TYPE_DIALOG_TITLE, 16.0),
+            (HEADER_HEIGHT, 24.0),
+            (STAGE_GAP, 16.0),
+            (METER_HEIGHT, 6.0),
+            (BODY_INSET, 7.0),
+        ] {
+            assert!(
+                (token - expected).abs() < f32::EPSILON,
+                "{token} != {expected}"
+            );
+        }
     }
 }

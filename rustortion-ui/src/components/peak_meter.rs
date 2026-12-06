@@ -3,13 +3,11 @@ use iced::{Color, Element, Length, Theme};
 
 use crate::components::widgets::common::{SPACING_NORMAL, TEXT_SIZE_INFO};
 use crate::messages::Message;
-use crate::theme::{self, Palette, TYPE_META};
+use crate::theme::{self, METER_HEIGHT, Palette, TYPE_META};
 use crate::tr;
 use rustortion_core::audio::peak_meter::PeakMeterInfo;
 
 const METER_WIDTH: f32 = 200.0;
-/// DS-1 §0: 4–6 px bars, no border.
-const METER_HEIGHT: f32 = 4.0;
 
 /// Which semantic colour a reading takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,7 +90,9 @@ impl PeakMeterDisplay {
         .style(theme::track);
 
         row![
-            text(tr!(output)).width(Length::Fixed(50.0)),
+            text(tr!(output))
+                .width(Length::Fixed(50.0))
+                .style(theme::text_label),
             meter,
             text(db_text)
                 .size(TYPE_META)
