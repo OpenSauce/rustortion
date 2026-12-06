@@ -10,7 +10,7 @@ crate-type = ["cdylib"]
 rustortion-core = { path = "../rustortion-core" }
 # nih-plug always set FTZ/DAZ around process()/reset(); nice-plug does so only with this feature.
 nice-plug = { version = "0.4.2", features = ["unsafe_flush_denormals"] }
-# No `fira-sans`: keeps iced's default font, as the old fork and the standalone do.
+# No `fira-sans`: the editor embeds Inter (rustortion_ui::font), as the standalone does.
 nice-plug-iced = { version = "0.5.0", default-features = false, features = [
     "wgpu",
     "tiny-skia",

@@ -21,6 +21,7 @@ use rustortion_ui::components::ir_cabinet_control::IrCabinetControl;
 use rustortion_ui::components::nam_browser::NamBrowser;
 use rustortion_ui::components::peak_meter::PeakMeterDisplay;
 use rustortion_ui::components::pitch_shift_control::PitchShiftControl;
+use rustortion_ui::font::{EMBEDDED_FONT, EMBEDDED_FONT_BYTES, ICON_FONT_BYTES};
 use rustortion_ui::handlers::hotkey::HotkeyHandler;
 use rustortion_ui::handlers::preset::PresetHandler;
 use rustortion_ui::hotkey::HotkeySettings;
@@ -109,6 +110,15 @@ fn store_after_resize(
     size_to_store(current, stored)
 }
 
+/// Inter as the default font plus the icon font, matching the standalone.
+fn iced_settings() -> iced::Settings {
+    iced::Settings {
+        fonts: vec![EMBEDDED_FONT_BYTES.into(), ICON_FONT_BYTES.into()],
+        default_font: EMBEDDED_FONT,
+        ..iced::Settings::default()
+    }
+}
+
 /// What the editor needs from the plugin, handed to every window it opens.
 struct EditorFlags {
     params: Arc<RustortionParams>,
@@ -137,6 +147,7 @@ pub fn create(
         settings,
         |flags, ctx| {
             Ok(application(flags, ctx, boot, update, view)
+                .settings(iced_settings())
                 .theme(theme)
                 .subscription(subscription)
                 .run())
@@ -482,5 +493,14 @@ mod tests {
         let mut phase = Some(RestorePhase::new(MIN, None));
         assert_eq!(store_after_resize((900.4, 700.3), None, &mut phase), None);
         assert!(phase.is_some());
+    }
+
+    #[test]
+    fn editor_loads_inter_and_the_icon_font_with_inter_as_default() {
+        let settings = iced_settings();
+        let has = |bytes: &[u8]| settings.fonts.iter().any(|f| f.as_ref() == bytes);
+        assert!(has(rustortion_ui::font::EMBEDDED_FONT_BYTES));
+        assert!(has(rustortion_ui::font::ICON_FONT_BYTES));
+        assert_eq!(settings.default_font, iced::Font::with_name("Inter"));
     }
 }
