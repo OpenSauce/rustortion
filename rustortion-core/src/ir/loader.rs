@@ -99,7 +99,8 @@ impl IrLoader {
                 .collect::<Result<Vec<_>, _>>()
                 .context("Failed to read float samples")?
         } else {
-            let max_val = (1 << (spec.bits_per_sample - 1)) as f32;
+            // i64: `1 << 31` is negative as an i32, which inverted 32-bit files.
+            let max_val = (1_i64 << (spec.bits_per_sample - 1)) as f32;
             reader
                 .into_samples::<i32>()
                 .map(|s| s.map(|v| v as f32 / max_val))
@@ -116,14 +117,17 @@ impl IrLoader {
             samples
         };
 
+        // Trim before resampling: afterwards the resampler's pre-ring hides the silence.
+        let mono = skip_leading_silence(&mono)?;
+
         let resampled = if spec.sample_rate != self.target_sample_rate as u32 {
             debug!(
                 "Resampling IR from {} Hz to {} Hz",
                 spec.sample_rate, self.target_sample_rate
             );
-            resample(&mono, spec.sample_rate, self.target_sample_rate as u32)?
+            resample(mono, spec.sample_rate, self.target_sample_rate as u32)?
         } else {
-            mono
+            mono.to_vec()
         };
 
         prepare_ir(&resampled, self.target_sample_rate)
@@ -160,7 +164,10 @@ impl IrLoader {
 
             if path.is_dir() {
                 self.scan_recursive(&path, base_dir)?;
-            } else if path.extension().and_then(|s| s.to_str()) == Some("wav") {
+            } else if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+            {
                 let relative_path = path
                     .strip_prefix(base_dir)
                     .unwrap_or(&path)
@@ -178,26 +185,18 @@ impl IrLoader {
 /// `DEFAULT_MAX_IR_MS`, then scale to unity gain across `UNITY_BAND_HZ` (not to a sample
 /// peak, which says nothing about how loud the cab is).
 fn prepare_ir(samples: &[f32], sample_rate: usize) -> Result<Vec<f32>> {
-    let peak = samples.iter().fold(0.0_f32, |m, x| m.max(x.abs()));
-    if !peak.is_finite() || peak <= 0.0 {
-        return Err(anyhow!("IR is silent or contains invalid samples"));
-    }
+    let samples = skip_leading_silence(samples)?;
+    let threshold = peak_of(samples) * SILENCE_RATIO;
 
-    let threshold = peak * SILENCE_RATIO;
-    let start = samples
-        .iter()
-        .position(|x| x.abs() > threshold)
-        .unwrap_or(0);
     let max_len = sample_rate * DEFAULT_MAX_IR_MS / 1000;
-    let end = samples.len().min(start + max_len);
-    if end < samples.len() {
+    if samples.len() > max_len {
         info!(
             "IR truncated from {} to {max_len} samples ({DEFAULT_MAX_IR_MS} ms)",
-            samples.len() - start
+            samples.len()
         );
     }
 
-    let mut ir = samples[start..end].to_vec();
+    let mut ir = samples[..samples.len().min(max_len)].to_vec();
     while ir.last().is_some_and(|x| x.abs() <= threshold) {
         ir.pop();
     }
@@ -218,6 +217,25 @@ fn prepare_ir(samples: &[f32], sample_rate: usize) -> Result<Vec<f32>> {
     }
 
     Ok(ir)
+}
+
+fn peak_of(samples: &[f32]) -> f32 {
+    samples.iter().fold(0.0_f32, |m, x| m.max(x.abs()))
+}
+
+/// Drop the samples ahead of the first one above `SILENCE_RATIO` of the peak.
+fn skip_leading_silence(samples: &[f32]) -> Result<&[f32]> {
+    let peak = peak_of(samples);
+    if !peak.is_finite() || peak <= 0.0 {
+        return Err(anyhow!("IR is silent or contains invalid samples"));
+    }
+
+    let threshold = peak * SILENCE_RATIO;
+    let start = samples
+        .iter()
+        .position(|x| x.abs() > threshold)
+        .unwrap_or(0);
+    Ok(&samples[start..])
 }
 
 /// RMS magnitude of the IR's frequency response across `UNITY_BAND_HZ`.
@@ -510,6 +528,59 @@ mod tests {
 
         assert!(ir[0] != 0.0, "leading silence should be trimmed");
         assert_eq!(ir.len(), 48_000 * DEFAULT_MAX_IR_MS / 1000);
+    }
+
+    /// Silence ahead of the impulse is latency. Trimming it after resampling left
+    /// most of it in, because the resampler's pre-ring is not silent.
+    #[test]
+    fn leading_silence_is_trimmed_at_every_engine_rate() {
+        let mut samples = vec![0.0_f32; 220]; // 5 ms at 44.1 kHz
+        samples.extend(cab_ir(44_100));
+        let file = wav_bytes(&samples, 44_100);
+
+        for sample_rate in [44_100, 48_000, 96_000] {
+            let (_tmp, loader) = loader_at(sample_rate);
+            let ir = loader.load_ir_from_bytes(&file).unwrap();
+            let peak = ir.iter().fold(0.0_f32, |m, x| m.max(x.abs()));
+            let onset = ir.iter().position(|x| x.abs() > 0.1 * peak).unwrap();
+            assert!(
+                onset <= 2,
+                "{sample_rate} Hz: IR starts {onset} samples late"
+            );
+        }
+    }
+
+    /// `1 << 31` as an `i32` is negative, which used to flip 32-bit integer files.
+    #[test]
+    fn int32_wav_keeps_its_polarity() {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        let mut writer = hound::WavWriter::new(&mut cursor, spec).unwrap();
+        for n in 0..512 {
+            let decay = (-(n as f32) / 40.0).exp();
+            writer.write_sample((decay * 1.0e9) as i32).unwrap();
+        }
+        writer.finalize().unwrap();
+
+        let (_tmp, loader) = loader_at(48_000);
+        let ir = loader.load_ir_from_bytes(&cursor.into_inner()).unwrap();
+        assert!(ir[0] > 0.0, "positive impulse loaded as {}", ir[0]);
+    }
+
+    #[test]
+    fn scan_finds_uppercase_wav_extension() -> anyhow::Result<()> {
+        let tmp = TempDir::new()?;
+        std::fs::write(tmp.path().join("loud.WAV"), "")?;
+        std::fs::write(tmp.path().join("notes.txt"), "")?;
+
+        let loader = IrLoader::new(tmp.path(), 48_000)?;
+        assert_eq!(loader.available_ir_names(), vec!["loud.WAV"]);
+        Ok(())
     }
 
     #[test]
