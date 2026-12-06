@@ -19,11 +19,15 @@ intends the change.
 
 Check: `cargo test -p rustortion-ui --features render` renders every scene again and compares both
 the fresh render and the committed PNG with `HASHES` (`scenes::hashes::tests::committed_scenes_match_hashes`).
-`make test` runs it too, since it builds with `--all-features`.
+`make test` runs it too, since it builds with `--all-features`, so CI checks the renders on every
+PR (intended). On failure the fresh render of every scene is kept in `target/scene-check/<id>/rustortion.png`,
+and the message names those paths with the expected and actual hashes. The HASHES were made on
+x86_64; whether aarch64 (tiny-skia's NEON path) gives the same bytes is unverified.
 
 Fonts: renders use the embedded Inter and iced's embedded faces only, so they are the same on
 every machine. A glyph Inter lacks (`⏻`, `▾`, `▸`) shows as a box here even where the real app
-finds it in a system font. To see what this machine's fonts give, write elsewhere:
+finds it in a system font. The plugin editor installs no font, so plugin scenes show Inter where
+the shipped plugin shows the system sans-serif. To see what this machine's fonts give, write elsewhere:
 `render-scenes --system-fonts --out-dir target/scenes-system --all`.
 
 Known renderer difference: tiny-skia does not clip text that straddles the edge of a scrollable
