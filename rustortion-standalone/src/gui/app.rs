@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use anyhow::{Context, Result};
 use iced::widget::container;
 use iced::{Element, Length, Subscription, Task, Theme, time, time::Duration};
-use log::{debug, error};
+use log::{debug, error, warn};
 
 use crate::audio::manager::Manager;
 use crate::backend::StandaloneBackend;
@@ -12,6 +12,7 @@ use crate::gui::handlers::settings::SettingsHandler;
 use crate::gui::handlers::tuner::TunerHandler;
 use crate::midi::start_midi_manager;
 use crate::settings::Settings;
+use rustortion_core::audio::engine::{newly_rejected, rejected_messages_warning};
 use rustortion_ui::app::{SharedApp, UpdateResult};
 use rustortion_ui::backend::ParamBackend;
 use rustortion_ui::components::ir_cabinet_control::IrCabinetControl;
@@ -35,6 +36,8 @@ pub struct AmplifierApp {
     settings_handler: SettingsHandler,
     tuner_handler: TunerHandler,
     midi_handler: MidiHandler,
+    /// Engine refusal count as of the last warning; read on the peak-meter tick.
+    rejected_seen: u32,
 }
 
 impl AmplifierApp {
@@ -164,6 +167,7 @@ impl AmplifierApp {
             settings_handler,
             tuner_handler: TunerHandler::new(),
             midi_handler,
+            rejected_seen: 0,
         })
     }
 
@@ -228,6 +232,7 @@ impl AmplifierApp {
         );
 
         let is_preset_delete = matches!(message, Message::Preset(PresetMessage::Delete(_)));
+        let is_meter_tick = matches!(message, Message::PeakMeterUpdate);
 
         // Clone preset name for persistence if needed
         let preset_name_for_persist = match &message {
@@ -262,6 +267,13 @@ impl AmplifierApp {
             UpdateResult::Handled(task) => task,
             UpdateResult::Unhandled(msg) => self.handle_standalone(msg),
         };
+
+        if is_meter_tick {
+            let now = self.shared.backend.manager().engine().rejected_messages();
+            if let Some(text) = rejected_warning(&mut self.rejected_seen, now) {
+                warn!("{text}");
+            }
+        }
 
         // Post-update persistence
         if needs_collapse_persist {
@@ -453,6 +465,13 @@ const fn startup_ir_bypassed(preset_ir_enabled: Option<bool>, persisted_bypassed
     }
 }
 
+/// The warning to log when the engine has refused more messages since `last_seen`; advances it.
+fn rejected_warning(last_seen: &mut u32, now: u32) -> Option<String> {
+    let count = newly_rejected(*last_seen, now)?;
+    *last_seen = now;
+    Some(rejected_messages_warning(count))
+}
+
 const fn needs_collapse_persist(message: &Message) -> bool {
     matches!(
         message,
@@ -561,6 +580,27 @@ mod tests {
 
     fn hotkey(app: &mut SharedApp<NullBackend>, msg: HotkeyMessage) {
         let _ = app.update(Message::Hotkey(msg));
+    }
+
+    #[test]
+    fn meter_tick_warns_once_per_move_of_the_refusal_counter() {
+        let mut seen = 0;
+        let warnings: Vec<String> = [0, 2, 2, 2, 5, 5]
+            .into_iter()
+            .filter_map(|now| rejected_warning(&mut seen, now))
+            .collect();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings[0].contains("refused 2 message(s)"),
+            "{}",
+            warnings[0]
+        );
+        assert!(
+            warnings[1].contains("refused 3 message(s)"),
+            "{}",
+            warnings[1]
+        );
+        assert_eq!(seen, 5);
     }
 
     #[test]
