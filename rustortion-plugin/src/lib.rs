@@ -2607,6 +2607,383 @@ mod tests {
         }
     }
 
+    // --- PS-2: activation reuses its resources; IR picks decode off the GUI thread ---
+
+    /// A WAV file: `format` 1 = PCM, 3 = IEEE float; `data` is interleaved little-endian.
+    fn wav_bytes(format: u16, channels: u16, sample_rate: u32, bits: u16, data: &[u8]) -> Vec<u8> {
+        let block_align = channels * bits / 8;
+        let data_len = u32::try_from(data.len()).unwrap();
+        let mut wav = Vec::with_capacity(44 + data.len());
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&format.to_le_bytes());
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * u32::from(block_align)).to_le_bytes());
+        wav.extend_from_slice(&block_align.to_le_bytes());
+        wav.extend_from_slice(&bits.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.extend_from_slice(data);
+        wav
+    }
+
+    /// A fresh folder under the build directory (never /tmp), emptied first.
+    fn test_dir(name: &str) -> std::path::PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/ps2-tests")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Echo lags of the two test cabinets at 48 kHz.
+    const ECHO_A: usize = 10;
+    const ECHO_B: usize = 40;
+
+    /// A 48 kHz mono cabinet: a unit impulse plus a half-level echo `lag` samples later.
+    fn write_echo_wav(path: &Path, lag: usize) {
+        let mut samples = [0_i16; 64];
+        samples[0] = i16::MAX;
+        samples[lag] = i16::MAX / 2;
+        let data: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        std::fs::write(path, wav_bytes(1, 1, 48_000, 16, &data)).unwrap();
+    }
+
+    /// A user IR folder holding `a.wav` (echo at `ECHO_A`) and `b.wav` (echo at `ECHO_B`).
+    fn ir_folder(name: &str) -> std::path::PathBuf {
+        let dir = test_dir(name);
+        write_echo_wav(&dir.join("a.wav"), ECHO_A);
+        write_echo_wav(&dir.join("b.wav"), ECHO_B);
+        dir
+    }
+
+    fn peak_index(samples: &[f32]) -> usize {
+        (0..samples.len())
+            .max_by(|&a, &b| samples[a].abs().total_cmp(&samples[b].abs()))
+            .unwrap()
+    }
+
+    /// Level `lag` samples after the peak of an impulse through `engine`, relative to the
+    /// peak: about 0.5 at the loaded cabinet's echo, 0 with no cabinet.
+    fn echo(engine: &mut Engine, lag: usize) -> f32 {
+        let silence = [0.0_f32; 256];
+        let mut out = [0.0_f32; 256];
+        // Flush what earlier calls left ringing.
+        for _ in 0..4 {
+            engine.process(&silence, &mut out).unwrap();
+        }
+        let mut impulse = [0.0_f32; 256];
+        impulse[0] = 1.0;
+        engine.process(&impulse, &mut out).unwrap();
+        let peak = peak_index(&out);
+        out[peak + lag].abs() / out[peak].abs()
+    }
+
+    /// Which test cabinet `engine` plays at 48 kHz: `Some('a')`, `Some('b')`, or `None`.
+    fn playing(engine: &mut Engine) -> Option<char> {
+        let (a, b) = (echo(engine, ECHO_A), echo(engine, ECHO_B));
+        match (a > 0.3, b > 0.3) {
+            (true, false) => Some('a'),
+            (false, true) => Some('b'),
+            (false, false) => None,
+            (true, true) => panic!("both echoes: {a} {b}"),
+        }
+    }
+
+    /// Record every task the editor queues on `shared`'s background executor.
+    fn record_tasks(shared: &SharedState) -> Arc<Mutex<Vec<PluginTask>>> {
+        let queued = Arc::new(Mutex::new(Vec::new()));
+        let sink = queued.clone();
+        let executor = AsyncExecutor::new(
+            Arc::new(move |task| sink.lock().unwrap().push(task)),
+            Arc::new(|_| {}),
+        );
+        assert!(shared.task_executor.set(executor).is_ok());
+        queued
+    }
+
+    /// The `LoadIr` requests queued since the last call; any other task fails the test.
+    fn take_ir_requests(queued: &Mutex<Vec<PluginTask>>) -> Vec<u64> {
+        queued
+            .lock()
+            .unwrap()
+            .drain(..)
+            .map(|task| match task {
+                PluginTask::LoadIr { request } => request,
+                other => panic!("unexpected task {other:?}"),
+            })
+            .collect()
+    }
+
+    /// Shared state as a 48 kHz activation leaves it over [`ir_folder`], with a cabinet in
+    /// the engine and the editor's background queue recorded.
+    struct IrRig {
+        shared: Arc<SharedState>,
+        params: Arc<RustortionParams>,
+        engine: Engine,
+        handle: EngineHandle,
+        queued: Arc<Mutex<Vec<PluginTask>>>,
+        host: Arc<TestHost>,
+        _rt_drop: rustortion_core::audio::rt_drop::RtDropReceiver,
+    }
+
+    impl IrRig {
+        fn new(name: &str) -> Self {
+            let dir = ir_folder(name);
+            let shared = Arc::new(activated_shared());
+            let loader = IrLoader::new(&dir, 48_000).unwrap();
+            *shared.ir_loader.lock().unwrap() = Some(Arc::new(loader));
+            let cabinet = rustortion_core::ir::cabinet::IrCabinet::new(
+                rustortion_core::ir::cabinet::ConvolverType::Fir,
+                48_000 * DEFAULT_MAX_IR_MS / 1000,
+            );
+            let (engine, handle, rt_drop) =
+                Engine::new_for_plugin(48_000, 256, Some(cabinet), 1.0).unwrap();
+            shared.set_engine(Some(handle.clone()));
+            let queued = record_tasks(&shared);
+            Self {
+                shared,
+                params: Arc::new(RustortionParams::default()),
+                engine,
+                handle,
+                queued,
+                host: Arc::new(TestHost::default()),
+                _rt_drop: rt_drop,
+            }
+        }
+
+        /// Factory presets replaced by one preset whose cabinet is `b.wav`.
+        fn with_preset_using_b(name: &str) -> Self {
+            let rig = Self::new(name);
+            let preset = rustortion_core::preset::Preset {
+                name: "Uses B".to_owned(),
+                ir_name: Some("b.wav".to_owned()),
+                ..rustortion_core::preset::Preset::default()
+            };
+            let manager = rustortion_core::preset::Manager::new_from_presets(vec![preset]);
+            *rig.shared.preset_manager.lock().unwrap() = Some(Arc::new(manager));
+            rig
+        }
+
+        fn backend(&self) -> backend::PluginBackend {
+            backend::PluginBackend::new(
+                self.params.clone(),
+                nice_plug::context::gui::GuiContext::new(self.host.clone()),
+                self.shared.clone(),
+            )
+        }
+
+        fn take_ir_requests(&self) -> Vec<u64> {
+            take_ir_requests(&self.queued)
+        }
+
+        fn playing(&mut self) -> Option<char> {
+            playing(&mut self.engine)
+        }
+    }
+
+    #[test]
+    fn set_ir_queues_the_decode_and_keeps_name_and_dirty_synchronous() {
+        let mut rig = IrRig::new("set_ir_queues");
+        rig.backend().set_ir("a.wav");
+
+        assert_eq!(saved_ir(&rig.params).as_deref(), Some("a.wav"));
+        assert_eq!(rig.host.writes.load(Ordering::Relaxed), 1, "one dirty mark");
+        let requests = rig.take_ir_requests();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(rig.playing(), None, "the GUI thread decoded the IR");
+
+        assert!(load_ir_task(&rig.shared, requests[0]));
+        assert_eq!(rig.playing(), Some('a'));
+    }
+
+    #[test]
+    fn a_slow_earlier_decode_never_overrides_a_later_pick() {
+        let mut rig = IrRig::new("slow_decode");
+        let backend = rig.backend();
+        backend.set_ir("a.wav");
+        let [a] = rig.take_ir_requests()[..] else {
+            panic!("one request")
+        };
+        // A's worker gets as far as a finished decode, then stalls before installing.
+        let epoch = rig.shared.epoch.load(Ordering::Acquire);
+        let name = rig.shared.pending_ir(a).unwrap();
+        let slow_a = ir_helper::decode_ir(&rig.shared.ir_loader().unwrap(), &name).unwrap();
+
+        backend.set_ir("b.wav");
+        let [b] = rig.take_ir_requests()[..] else {
+            panic!("one request")
+        };
+        assert!(load_ir_task(&rig.shared, b));
+        assert!(!rig.shared.install_ir(a, epoch, &rig.handle, Some(slow_a)));
+        assert!(!load_ir_task(&rig.shared, a), "a superseded pick installed");
+
+        assert_eq!(rig.playing(), Some('b'));
+        assert_eq!(saved_ir(&rig.params).as_deref(), Some("b.wav"));
+    }
+
+    #[test]
+    fn a_preset_load_after_a_pick_wins_over_its_pending_decode() {
+        let mut rig = IrRig::with_preset_using_b("preset_after_pick");
+        rig.backend().set_ir("a.wav");
+        let [a] = rig.take_ir_requests()[..] else {
+            panic!("one request")
+        };
+
+        load_preset_task(&rig.handle, &rig.shared, &rig.params, 0);
+        assert!(
+            !load_ir_task(&rig.shared, a),
+            "the pick overrode the preset"
+        );
+
+        assert_eq!(saved_ir(&rig.params).as_deref(), Some("b.wav"));
+        assert_eq!(rig.playing(), Some('b'));
+    }
+
+    #[test]
+    fn a_pick_during_a_preset_load_wins_and_the_saved_name_matches() {
+        let mut rig = IrRig::new("pick_during_preset");
+        // A preset load takes its request and writes its cabinet's name...
+        let epoch = rig.shared.epoch.load(Ordering::Acquire);
+        let (preset_request, ()) = rig.shared.ir_request(None, || {
+            *rig.params.ir_name.lock().unwrap() = Some("b.wav".to_owned());
+        });
+        // ...the user picks while it decodes, and its install comes last.
+        rig.backend().set_ir("a.wav");
+        install_ir_named(
+            &rig.shared,
+            &rig.handle,
+            preset_request,
+            epoch,
+            Some("b.wav"),
+        );
+        let [a] = rig.take_ir_requests()[..] else {
+            panic!("one request")
+        };
+        assert!(load_ir_task(&rig.shared, a));
+
+        assert_eq!(saved_ir(&rig.params).as_deref(), Some("a.wav"));
+        assert_eq!(rig.playing(), Some('a'));
+    }
+
+    /// `activate` at `rate` over test folders; a `nam_scanned` already set skips the NAM parse.
+    fn activate_from(
+        plugin: &mut RustortionPlugin,
+        rate: f32,
+        ir_dir: &Path,
+        nam_dir: &Path,
+        nam_scanned: &Mutex<bool>,
+    ) {
+        let probe = ActivateProbe::default();
+        assert!(
+            plugin.activate_with(&bench_config(rate), &probe, |p, config| {
+                p.load_resources_from(ir_dir, nam_dir, nam_scanned, config.sample_rate);
+            })
+        );
+        plugin.reset();
+    }
+
+    /// Samples from a cabinet's peak to its echo.
+    fn echo_lag(samples: &[f32]) -> usize {
+        let peak = peak_index(samples);
+        // Skip the peak's own resampling ripple.
+        let after = &samples[peak + 4..];
+        peak_index(after) + 4
+    }
+
+    #[test]
+    fn reactivation_keeps_the_presets_and_rebuilds_the_ir_loader_at_the_new_rate() {
+        let ir_dir = ir_folder("reactivation_resources");
+        let nam_skipped = Mutex::new(true);
+        let mut plugin = plugin_with_params(0, 0);
+        activate_from(&mut plugin, 48_000.0, &ir_dir, &ir_dir, &nam_skipped);
+        let presets = plugin.shared.preset_manager.lock().unwrap().clone();
+        let presets = presets.expect("factory presets");
+        let names = plugin.preset_names.clone();
+        plugin.deactivate();
+
+        write_echo_wav(&ir_dir.join("c.wav"), ECHO_A);
+        activate_from(&mut plugin, 96_000.0, &ir_dir, &ir_dir, &nam_skipped);
+        let again = plugin.shared.preset_manager.lock().unwrap().clone();
+        assert!(Arc::ptr_eq(&presets, &again.expect("presets kept")));
+        assert_eq!(plugin.preset_names, names);
+
+        let loader = plugin.shared.ir_loader().expect("a loader");
+        assert!(loader.available_ir_names().contains(&"c.wav".to_owned()));
+        // Resampled to 96 kHz: the 48 kHz echo sits twice as many samples out.
+        let lag = echo_lag(&loader.load_by_name("a.wav").unwrap());
+        assert!(lag.abs_diff(2 * ECHO_A) <= 1, "echo lag {lag}");
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn activation_drops_an_ir_decode_that_started_before_it() {
+        let ir_dir = ir_folder("activation_drops");
+        let nam_skipped = Mutex::new(true);
+        let mut plugin = plugin_with_chain(1, 0);
+        activate_from(&mut plugin, 48_000.0, &ir_dir, &ir_dir, &nam_skipped);
+        let queued = record_tasks(&plugin.shared);
+        gui_backend(&plugin).set_ir("a.wav");
+        let [request] = take_ir_requests(&queued)[..] else {
+            panic!("one request")
+        };
+
+        // The worker reads its epoch, name and loader; then the host reactivates at 96 kHz...
+        let epoch = plugin.shared.epoch.load(Ordering::Acquire);
+        let name = plugin.shared.pending_ir(request).unwrap();
+        let old_loader = plugin.shared.ir_loader().unwrap();
+        plugin.deactivate();
+        activate_from(&mut plugin, 96_000.0, &ir_dir, &ir_dir, &nam_skipped);
+        // ...and the handle it reads now is the new engine's, paired with a 48 kHz decode.
+        let handle = plugin.shared.engine_handle().unwrap();
+        let stale = ir_helper::decode_ir(&old_loader, &name).unwrap();
+        assert!(
+            !plugin
+                .shared
+                .install_ir(request, epoch, &handle, Some(stale))
+        );
+        assert!(!load_ir_task(&plugin.shared, request));
+
+        // The restore installed the pick at 96 kHz, and nothing replaced it.
+        let engine = plugin.engine.as_mut().unwrap();
+        let (at_96k, at_48k) = (echo(engine, 2 * ECHO_A), echo(engine, ECHO_A));
+        assert!(at_96k > 0.3 && at_48k < 0.1, "{at_96k} {at_48k}");
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn reactivation_does_not_reparse_the_nam_folder_but_rescan_does() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../rustortion-core/tests/fixtures/reference_standard.nam");
+        let nam_dir = test_dir("nam_once");
+        let ir_dir = test_dir("nam_once_irs");
+        std::fs::copy(&fixture, nam_dir.join("ps2_first.nam")).unwrap();
+        let has = |model: &str| {
+            rustortion_core::nam::registry::available_names()
+                .iter()
+                .any(|n| n.contains(model))
+        };
+        let scanned = Mutex::new(false);
+        let mut plugin = plugin_with_params(0, 0);
+
+        activate_from(&mut plugin, SR, &ir_dir, &nam_dir, &scanned);
+        assert!(has("ps2_first"));
+        plugin.deactivate();
+
+        std::fs::copy(&fixture, nam_dir.join("ps2_second.nam")).unwrap();
+        activate_from(&mut plugin, SR, &ir_dir, &nam_dir, &scanned);
+        assert!(!has("ps2_second"), "reactivation re-parsed the NAM folder");
+        plugin.deactivate();
+
+        // The NAM browser's Rescan (`PluginBackend::rescan_nam_models`) still finds it.
+        assert_eq!(load_nam_models(&nam_dir), Ok(2));
+        assert!(has("ps2_second"));
+    }
+
     // --- PS-2 benches: `--release --ignored --exact`, with XDG_CONFIG_HOME under the build slot ---
 
     fn bench_config(sample_rate: f32) -> BufferConfig {
@@ -2619,7 +2996,7 @@ mod tests {
     }
 
     /// A 5 s decaying-noise IR as a 32-bit float WAV (the loader's length limit).
-    fn write_float_wav(path: &std::path::Path, sample_rate: u32, channels: u16) {
+    fn write_float_wav(path: &Path, sample_rate: u32, channels: u16) {
         let frames = sample_rate * 5;
         let mut data = Vec::with_capacity(frames as usize * usize::from(channels) * 4);
         let mut seed: u32 = 0x1234_5678;
@@ -2632,22 +3009,7 @@ mod tests {
                 data.extend_from_slice(&(noise * decay).to_le_bytes());
             }
         }
-        let block_align = channels * 4;
-        let mut wav = Vec::with_capacity(44 + data.len());
-        wav.extend_from_slice(b"RIFF");
-        wav.extend_from_slice(&(36 + u32::try_from(data.len()).unwrap()).to_le_bytes());
-        wav.extend_from_slice(b"WAVEfmt ");
-        wav.extend_from_slice(&16_u32.to_le_bytes());
-        wav.extend_from_slice(&3_u16.to_le_bytes()); // IEEE float
-        wav.extend_from_slice(&channels.to_le_bytes());
-        wav.extend_from_slice(&sample_rate.to_le_bytes());
-        wav.extend_from_slice(&(sample_rate * u32::from(block_align)).to_le_bytes());
-        wav.extend_from_slice(&block_align.to_le_bytes());
-        wav.extend_from_slice(&32_u16.to_le_bytes());
-        wav.extend_from_slice(b"data");
-        wav.extend_from_slice(&u32::try_from(data.len()).unwrap().to_le_bytes());
-        wav.extend_from_slice(&data);
-        std::fs::write(path, wav).unwrap();
+        std::fs::write(path, wav_bytes(3, channels, sample_rate, 32, &data)).unwrap();
     }
 
     fn median(mut times: Vec<std::time::Duration>) -> std::time::Duration {
