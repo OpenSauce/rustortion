@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::amp::stages::Stage;
+use crate::amp::stages::common::finite_or;
 
 // Freeverb tuning constants (reference values at 44100 Hz)
 const COMB_DELAYS: [usize; 8] = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617];
@@ -124,9 +125,10 @@ pub struct ReverbStage {
 
 impl ReverbStage {
     pub fn new(room_size: f32, damping: f32, mix: f32, sample_rate: f32) -> Self {
-        let room_size = room_size.clamp(0.0, 1.0);
-        let damping = damping.clamp(0.0, 1.0);
-        let mix = mix.clamp(0.0, 1.0);
+        let d = ReverbConfig::DEFAULT;
+        let room_size = finite_or(room_size, d.room_size).clamp(0.0, 1.0);
+        let damping = finite_or(damping, d.damping).clamp(0.0, 1.0);
+        let mix = finite_or(mix, d.mix).clamp(0.0, 1.0);
 
         let combs = COMB_DELAYS.map(|d| CombFilter::new(scale_delay(d, sample_rate)));
         let allpasses = ALLPASS_DELAYS.map(|d| AllpassFilter::new(scale_delay(d, sample_rate)));
@@ -530,16 +532,19 @@ pub struct ReverbConfig {
 
 impl Default for ReverbConfig {
     fn default() -> Self {
-        Self {
-            room_size: 0.5,
-            damping: 0.5,
-            mix: 0.2,
-            bypassed: false,
-        }
+        Self::DEFAULT
     }
 }
 
 impl ReverbConfig {
+    /// Also the fallback for non-finite constructor arguments.
+    pub const DEFAULT: Self = Self {
+        room_size: 0.5,
+        damping: 0.5,
+        mix: 0.2,
+        bypassed: false,
+    };
+
     pub fn to_stage(&self, sample_rate: f32) -> ReverbStage {
         ReverbStage::new(self.room_size, self.damping, self.mix, sample_rate)
     }

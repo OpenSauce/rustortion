@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::amp::stages::Stage;
 use crate::amp::stages::clipper::ClipperType;
-use crate::amp::stages::common::{DcBlocker, OnePoleLP};
+use crate::amp::stages::common::{DcBlocker, OnePoleLP, finite_or};
 
 pub struct PreampStage {
     gain: f32,      // 0..10
@@ -15,9 +15,10 @@ pub struct PreampStage {
 
 impl PreampStage {
     pub fn new(gain: f32, bias: f32, clipper: ClipperType, sample_rate: f32) -> Self {
-        let bias = bias.clamp(-1.0, 1.0);
+        let d = PreampConfig::DEFAULT;
+        let bias = finite_or(bias, d.bias).clamp(-1.0, 1.0);
         Self {
-            gain,
+            gain: finite_or(gain, d.gain),
             bias,
             bias_comp: bias.cosh().powi(2).min(4.0),
             clipper_type: clipper,
@@ -403,16 +404,19 @@ pub struct PreampConfig {
 
 impl Default for PreampConfig {
     fn default() -> Self {
-        Self {
-            gain: 5.0,
-            bias: 0.0,
-            clipper_type: ClipperType::Soft,
-            bypassed: false,
-        }
+        Self::DEFAULT
     }
 }
 
 impl PreampConfig {
+    /// Also the fallback for non-finite constructor arguments.
+    pub const DEFAULT: Self = Self {
+        gain: 5.0,
+        bias: 0.0,
+        clipper_type: ClipperType::Soft,
+        bypassed: false,
+    };
+
     pub fn to_stage(&self, sample_rate: f32) -> PreampStage {
         PreampStage::new(self.gain, self.bias, self.clipper_type, sample_rate)
     }

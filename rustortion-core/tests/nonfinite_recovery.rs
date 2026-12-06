@@ -6,10 +6,18 @@
 use rustortion_core::amp::chain::AmplifierChain;
 use rustortion_core::amp::stages::Stage;
 use rustortion_core::amp::stages::clipper::ClipperType;
-use rustortion_core::amp::stages::delay::DelayStage;
+use rustortion_core::amp::stages::delay::{DelayConfig, DelayStage};
+use rustortion_core::amp::stages::eq::{EqConfig, EqStage, NUM_BANDS};
 use rustortion_core::amp::stages::filter::{FilterStage, FilterType};
-use rustortion_core::amp::stages::preamp::PreampStage;
-use rustortion_core::amp::stages::reverb::ReverbStage;
+use rustortion_core::amp::stages::multiband_saturator::{
+    MultibandSaturatorConfig, MultibandSaturatorStage,
+};
+use rustortion_core::amp::stages::nam::NamConfig;
+use rustortion_core::amp::stages::poweramp::{PowerAmpConfig, PowerAmpStage, PowerAmpType};
+use rustortion_core::amp::stages::preamp::{PreampConfig, PreampStage};
+use rustortion_core::amp::stages::reverb::{ReverbConfig, ReverbStage};
+use rustortion_core::amp::stages::tonestack::{ToneStackConfig, ToneStackModel, ToneStackStage};
+use rustortion_core::amp::stages::tremolo::{TremoloConfig, TremoloStage};
 use rustortion_core::audio::engine::{Engine, EngineHandle, PITCH_SHIFTER_LATENCY_FRAMES};
 use rustortion_core::audio::rt_drop::RtDropReceiver;
 use rustortion_core::audio::samplers::Samplers;
@@ -460,6 +468,152 @@ fn every_stage_parameter_ignores_nonfinite_values() {
             assert!(
                 block.iter().all(|s| s.is_finite()),
                 "{kind} went non-finite after {name} was set non-finite"
+            );
+        }
+    }
+}
+
+/// Stage name, the stage built from non-finite arguments, and `(param, default)` pairs.
+type ConstructorCase = (&'static str, Box<dyn Stage>, Vec<(&'static str, f32)>);
+
+/// Every constructor that clamps takes a non-finite argument as that
+/// parameter's default from the stage's config `Default`.
+#[test]
+fn clamping_constructors_fall_back_to_the_default() {
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let preamp = PreampConfig::default();
+        let poweramp = PowerAmpConfig::default();
+        let tonestack = ToneStackConfig::default();
+        let multiband = MultibandSaturatorConfig::default();
+        let delay = DelayConfig::default();
+        let reverb = ReverbConfig::default();
+        let tremolo = TremoloConfig::default();
+        let eq = EqConfig::default();
+        let nam = NamConfig::default();
+
+        let cases: Vec<ConstructorCase> = vec![
+            (
+                "Preamp",
+                Box::new(PreampStage::new(bad, bad, ClipperType::Soft, SR_F32)),
+                vec![("gain", preamp.gain), ("bias", preamp.bias)],
+            ),
+            (
+                "PowerAmp",
+                Box::new(PowerAmpStage::new(
+                    bad,
+                    PowerAmpType::ClassAB,
+                    bad,
+                    bad,
+                    SR_F32,
+                )),
+                vec![
+                    ("drive", poweramp.drive),
+                    ("sag", poweramp.sag),
+                    ("sag_release", poweramp.sag_release),
+                ],
+            ),
+            (
+                "ToneStack",
+                Box::new(ToneStackStage::new(
+                    ToneStackModel::Modern,
+                    bad,
+                    bad,
+                    bad,
+                    bad,
+                    SR_F32,
+                )),
+                vec![
+                    ("bass", tonestack.bass),
+                    ("mid", tonestack.mid),
+                    ("treble", tonestack.treble),
+                    ("presence", tonestack.presence),
+                ],
+            ),
+            (
+                "MultibandSaturator",
+                Box::new(MultibandSaturatorStage::new(
+                    bad, bad, bad, bad, bad, bad, bad, bad, SR_F32,
+                )),
+                vec![
+                    ("low_drive", multiband.low_drive),
+                    ("mid_drive", multiband.mid_drive),
+                    ("high_drive", multiband.high_drive),
+                    ("low_level", multiband.low_level),
+                    ("mid_level", multiband.mid_level),
+                    ("high_level", multiband.high_level),
+                    ("low_freq", multiband.low_freq),
+                    ("high_freq", multiband.high_freq),
+                ],
+            ),
+            (
+                "Delay",
+                Box::new(DelayStage::new(bad, bad, bad, SR_F32)),
+                vec![
+                    ("delay_time", delay.delay_ms),
+                    ("feedback", delay.feedback),
+                    ("mix", delay.mix),
+                ],
+            ),
+            (
+                "Reverb",
+                Box::new(ReverbStage::new(bad, bad, bad, SR_F32)),
+                vec![
+                    ("room_size", reverb.room_size),
+                    ("damping", reverb.damping),
+                    ("mix", reverb.mix),
+                ],
+            ),
+            (
+                "Tremolo",
+                Box::new(TremoloStage::new(bad, bad, bad, SR_F32)),
+                vec![
+                    ("rate", tremolo.rate_hz),
+                    ("depth", tremolo.depth),
+                    ("shape", tremolo.shape),
+                ],
+            ),
+            (
+                "Eq",
+                Box::new(EqStage::new([bad; NUM_BANDS], SR_F32)),
+                vec![
+                    ("band_0", eq.gains[0]),
+                    ("band_7", eq.gains[7]),
+                    ("band_15", eq.gains[15]),
+                ],
+            ),
+            (
+                "Nam",
+                Box::new(
+                    NamConfig {
+                        input_gain_db: bad,
+                        output_gain_db: bad,
+                        mix: bad,
+                        ..NamConfig::default()
+                    }
+                    .to_stage(SR_F32),
+                ),
+                vec![
+                    ("input_gain_db", nam.input_gain_db),
+                    ("output_gain_db", nam.output_gain_db),
+                    ("mix", nam.mix),
+                ],
+            ),
+        ];
+
+        for (kind, mut stage, expected) in cases {
+            for (name, want) in expected {
+                let got = stage.get_parameter(name).unwrap();
+                // NAM gains read back through 20·log10, hence the tolerance.
+                assert!(
+                    (got - want).abs() < 1e-4,
+                    "{kind}::new({bad}) set {name} to {got}, default is {want}"
+                );
+            }
+            let mut block = sine_block(0);
+            stage.process_block(&mut block);
+            assert!(
+                block.iter().all(|s| s.is_finite()),
+                "{kind}::new({bad}) produced non-finite output"
             );
         }
     }

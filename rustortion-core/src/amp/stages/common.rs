@@ -19,6 +19,15 @@ pub const fn finite(value: f32) -> Result<f32, &'static str> {
     }
 }
 
+/// `value` if finite, else `fallback`: constructors have no previous value to keep.
+#[inline]
+pub const fn finite_or(value: f32, fallback: f32) -> f32 {
+    match finite(value) {
+        Ok(v) => v,
+        Err(_) => fallback,
+    }
+}
+
 /// Calculate a one-pole smoothing coefficient from a time constant in milliseconds.
 ///
 /// Returns `exp(-1 / (sample_rate * time_ms * 0.001))`.

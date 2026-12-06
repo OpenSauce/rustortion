@@ -4,7 +4,7 @@ use std::sync::Arc;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use rustfft::num_complex::Complex;
 
-use crate::amp::stages::common::finite;
+use crate::amp::stages::common::{finite, finite_or};
 
 /// Interpolate between two phases using shortest-path unwrapping.
 fn lerp_phase(ph0: f64, ph1: f64, t: f64) -> f64 {
@@ -69,8 +69,9 @@ pub struct PitchShifter {
 }
 
 impl PitchShifter {
+    /// Non-finite `semitones` falls back to 0 (no shift), the preset default.
     pub fn new(semitones: f32) -> Self {
-        let ratio = (semitones as f64 / 12.0).exp2();
+        let ratio = (finite_or(semitones, 0.0) as f64 / 12.0).exp2();
 
         let mut planner = RealFftPlanner::<f32>::new();
         let r2c = planner.plan_fft_forward(FFT_SIZE);
@@ -406,6 +407,14 @@ impl PitchShifter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_with_nonfinite_semitones_does_not_shift() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let shifter = PitchShifter::new(bad);
+            assert!(shifter.ratio == 1.0, "{bad} gave ratio {}", shifter.ratio);
+        }
+    }
 
     #[test]
     fn set_semitones_ignores_nonfinite() {
