@@ -118,6 +118,8 @@ make plugin-install   # 复制到 ~/.clap 与 ~/.vst3
 
 Rustortion 正在积极开发中，使用风险自负。
 
+内置字体（Inter 和 Rustortion Icons）采用 SIL Open Font License 1.1 授权；详见 `Inter-OFL.txt` 和 `RustortionIcons-OFL.txt`（源码中位于 `rustortion-ui/assets/`，发布压缩包中与程序或插件文件位于同一目录）。
+
 ### 脉冲响应
 
 #### Science Amplification
