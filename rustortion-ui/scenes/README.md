@@ -33,5 +33,7 @@ icons where the shipped plugin shows the system sans-serif and whatever icon gly
 To see what this machine's fonts give, write elsewhere:
 `render-scenes --system-fonts --out-dir target/scenes-system --all`.
 
-Known renderer difference: tiny-skia does not clip text that straddles the edge of a scrollable
-(the Amp tab's last visible pick list draws over the Add Stage bar). The wgpu window clips it.
+Known renderer difference: tiny-skia does not clip pick-list text (drawn through `fill_text`, a
+`Text::Cached` primitive) at the edge of a scrollable, so the Amp tab's last visible pick list can
+draw past the list's bottom edge. Plain `text` labels in the same row are clipped. The wgpu window
+clips both.
