@@ -711,8 +711,8 @@ mod ir_cabinet {
     #[test]
     fn fir_convolver_does_not_allocate() {
         // Covers: IrCabinet + FirConvolver process_block on the hot path.
-        // Uses the plugin engine so peak_meter (which does allocate) is
-        // out of scope — see extras::peak_meter_does_not_allocate.
+        // Uses the plugin engine so the IR convolver is the only thing under
+        // test; the meters are covered by extras::full_engine_does_not_allocate.
         let max_ir_samples = (SAMPLE_RATE * DEFAULT_MAX_IR_MS) / 1000;
         let mut cabinet = IrCabinet::new(ConvolverType::Fir, max_ir_samples);
         cabinet.set_convolver(make_fir_convolver());
@@ -792,11 +792,7 @@ mod extras {
     #[test]
     fn full_engine_does_not_allocate() {
         // Covers: Engine::new path with tuner (disabled), metronome
-        // (disabled), and peak meter (always-on once present).
-        //
-        // The peak meter does allocate per block; engine.rs gates that call
-        // with permit_alloc + FIXME (peak_meter.rs:62). This test asserts the
-        // *rest* of the full-engine path is alloc-free given that gate.
+        // (disabled), and the output and input peak meters (always on).
         let (mut engine, _handle) = full_engine(1.0, None);
         let (input, mut output) = buffers();
         assert_engine_alloc_free(&mut engine, &input, &mut output, 32);
@@ -805,7 +801,7 @@ mod extras {
     #[test]
     fn input_filters_do_not_allocate() {
         // Covers: SetInputFilters + apply_input_filters on the hot path.
-        // Uses plugin engine so the peak meter is out of scope (see
+        // Uses plugin engine so the meters are out of scope (see
         // full_engine_does_not_allocate). FilterStage::new runs at
         // construction time (init-only, fine).
         let (mut engine, handle, _rx) = plugin_engine(1.0);
@@ -1209,6 +1205,29 @@ mod message_arms {
             }
         });
         assert_eq!(violations, 0, "tuner allocated {violations} time(s)");
+    }
+
+    #[test]
+    fn input_meter_does_not_allocate_with_tuner_off_or_on() {
+        let (mut engine, handle) = full_engine(1.0, None);
+        let input_meter = engine.input_meter_handle().expect("Engine::new builds it");
+        let (input, mut output) = buffers();
+        engine.process(&input, &mut output).unwrap();
+
+        let violations = check_no_alloc(|| {
+            for _ in 0..32 {
+                engine.process(&input, &mut output).unwrap();
+            }
+            handle.set_tuner_enabled(true);
+            for _ in 0..32 {
+                engine.process(&input, &mut output).unwrap();
+            }
+            engine.reset();
+            engine.process(&input, &mut output).unwrap();
+        });
+        assert_eq!(violations, 0, "input meter allocated {violations} time(s)");
+        // The meter really ran (0.5 in -> ~-6 dB), not silently skipped.
+        assert!((input_meter.get_info().peak_linear - 0.5).abs() < 1e-6);
     }
 }
 
