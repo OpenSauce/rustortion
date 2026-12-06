@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 const CLIP_THRESHOLD: f32 = 0.95;
+const SILENCE_DB: f32 = -100.0;
 
 /// Lock-free, allocation-free shared peak-meter readout.
 ///
@@ -20,12 +21,12 @@ struct PeakMeterShared {
 }
 
 impl PeakMeterShared {
-    fn new() -> Self {
-        let default = PeakMeterInfo::default();
+    const fn new() -> Self {
+        let silence = PeakMeterInfo::silence();
         Self {
-            peak_db: AtomicU32::new(default.peak_db.to_bits()),
-            peak_linear: AtomicU32::new(default.peak_linear.to_bits()),
-            is_clipping: AtomicBool::new(default.is_clipping),
+            peak_db: AtomicU32::new(silence.peak_db.to_bits()),
+            peak_linear: AtomicU32::new(silence.peak_linear.to_bits()),
+            is_clipping: AtomicBool::new(silence.is_clipping),
         }
     }
 
@@ -52,6 +53,8 @@ pub struct PeakMeter {
     shared: Arc<PeakMeterShared>,
 }
 
+/// Cloning shares the same readout (an `Arc` clone).
+#[derive(Clone)]
 pub struct PeakMeterHandle {
     shared: Arc<PeakMeterShared>,
 }
@@ -63,19 +66,46 @@ pub struct PeakMeterInfo {
     pub is_clipping: bool,
 }
 
+impl PeakMeterInfo {
+    /// The reading of a silent or reset meter. `default()` is 0 dB, a full bar.
+    pub const fn silence() -> Self {
+        Self {
+            peak_db: SILENCE_DB,
+            peak_linear: 0.0,
+            is_clipping: false,
+        }
+    }
+}
+
 impl PeakMeter {
     pub fn new(sample_rate: usize) -> (Self, PeakMeterHandle) {
+        Self::with_hold_samples(sample_rate * 2) // 2 seconds
+    }
+
+    fn with_hold_samples(peak_hold_samples: usize) -> (Self, PeakMeterHandle) {
         let shared = Arc::new(PeakMeterShared::new());
 
         (
             Self {
                 current_peak: 0.0,
                 samples_since_peak: 0,
-                peak_hold_samples: sample_rate * 2, // 2 Seconds
+                peak_hold_samples,
                 shared: Arc::clone(&shared),
             },
             PeakMeterHandle { shared },
         )
+    }
+
+    /// A new, independent meter with this one's hold time (so the same sample rate).
+    pub(crate) fn new_like(&self) -> (Self, PeakMeterHandle) {
+        Self::with_hold_samples(self.peak_hold_samples)
+    }
+
+    /// Another handle onto this meter's readout.
+    pub fn handle(&self) -> PeakMeterHandle {
+        PeakMeterHandle {
+            shared: Arc::clone(&self.shared),
+        }
     }
 
     pub fn process(&mut self, samples: &[f32]) {
@@ -96,7 +126,7 @@ impl PeakMeter {
         let peak_db = if self.current_peak > 1e-10 {
             20.0 * self.current_peak.log10()
         } else {
-            -100.0
+            SILENCE_DB
         };
 
         let is_clipping = self.current_peak >= CLIP_THRESHOLD;
@@ -107,9 +137,9 @@ impl PeakMeter {
     pub fn reset(&mut self) {
         self.current_peak = 0.0;
         self.samples_since_peak = 0;
-        let default = PeakMeterInfo::default();
+        let silence = PeakMeterInfo::silence();
         self.shared
-            .store(default.peak_db, default.peak_linear, default.is_clipping);
+            .store(silence.peak_db, silence.peak_linear, silence.is_clipping);
     }
 }
 
@@ -148,6 +178,43 @@ mod tests {
         let info = handle.get_info();
         assert!(info.is_clipping);
         assert!(info.peak_linear > 0.95);
+    }
+
+    fn assert_silent(info: &PeakMeterInfo) {
+        assert_eq!(
+            info.peak_db, -100.0,
+            "silence is -100 dB, got {}",
+            info.peak_db
+        );
+        assert_eq!(info.peak_linear, 0.0);
+        assert!(!info.is_clipping);
+    }
+
+    #[test]
+    fn reset_reads_silence() {
+        let (mut meter, handle) = PeakMeter::new(TEST_SAMPLE_RATE);
+        meter.process(&[0.99f32; 128]);
+        assert!(handle.get_info().is_clipping);
+
+        meter.reset();
+        assert_silent(&handle.get_info());
+    }
+
+    #[test]
+    fn new_meter_reads_silence_before_first_block() {
+        let (_meter, handle) = PeakMeter::new(TEST_SAMPLE_RATE);
+        assert_silent(&handle.get_info());
+    }
+
+    #[test]
+    fn handle_clone_reads_the_same_meter() {
+        let (mut meter, handle) = PeakMeter::new(TEST_SAMPLE_RATE);
+        let from_meter = meter.handle();
+        let cloned = handle.clone();
+        meter.process(&[0.5f32; 64]);
+        assert_eq!(from_meter.get_info().peak_linear, 0.5);
+        assert_eq!(cloned.get_info().peak_linear, 0.5);
+        assert_eq!(handle.get_info().peak_linear, 0.5);
     }
 
     #[test]

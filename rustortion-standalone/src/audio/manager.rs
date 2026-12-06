@@ -27,6 +27,7 @@ pub struct Manager {
     tuner_handle: TunerHandle,
     engine_handle: EngineHandle,
     peak_meter_handle: PeakMeterHandle,
+    input_meter_handle: PeakMeterHandle,
     xrun_count: Arc<AtomicU64>,
     available_irs: Vec<String>,
     ir_load_handle: Option<IrLoadHandle>,
@@ -91,6 +92,9 @@ impl Manager {
             metronome,
             rt_drop_handle,
         )?;
+        let input_meter_handle = engine
+            .input_meter_handle()
+            .context("standalone engine has no input meter")?;
 
         let _rt_drop_thread = std::thread::Builder::new()
             .name("rt-drop-service".into())
@@ -118,6 +122,7 @@ impl Manager {
             tuner_handle,
             engine_handle,
             peak_meter_handle,
+            input_meter_handle,
             xrun_count,
             available_irs,
             ir_load_handle,
@@ -160,6 +165,11 @@ impl Manager {
 
     pub const fn peak_meter(&self) -> &PeakMeterHandle {
         &self.peak_meter_handle
+    }
+
+    /// Raw input level, measured before the tuner and the input filters.
+    pub const fn input_meter(&self) -> &PeakMeterHandle {
+        &self.input_meter_handle
     }
 
     pub fn xrun_count(&self) -> u64 {

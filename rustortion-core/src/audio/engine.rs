@@ -4,7 +4,7 @@ use log::{debug, error};
 
 use crate::amp::chain::AmplifierChain;
 use crate::amp::stages::Stage;
-use crate::audio::peak_meter::PeakMeter;
+use crate::audio::peak_meter::{PeakMeter, PeakMeterHandle};
 use crate::audio::pitch_shifter::PitchShifter;
 use crate::audio::recorder::Recorder;
 use crate::audio::rt_drop::RtDropHandle;
@@ -126,6 +126,8 @@ pub struct Engine {
     tuner: Option<Tuner>,
     recorder: Option<Box<Recorder>>,
     peak_meter: Option<PeakMeter>,
+    /// Raw input level, measured before the tuner and the input filters. Standalone only.
+    input_meter: Option<PeakMeter>,
     metronome: Option<Metronome>,
     pitch_shifter: Option<Box<PitchShifter>>,
     input_highpass: Option<Box<dyn Stage>>,
@@ -168,6 +170,7 @@ impl Engine {
         rt_drop: RtDropHandle,
     ) -> Result<(Self, EngineHandle)> {
         let (engine_sender, engine_receiver) = bounded::<EngineMessage>(128);
+        let (input_meter, _) = peak_meter.new_like();
 
         let mut engine = Self {
             chain: Box::new(AmplifierChain::new()),
@@ -178,6 +181,7 @@ impl Engine {
             tuner: Some(tuner),
             recorder: None,
             peak_meter: Some(peak_meter),
+            input_meter: Some(input_meter),
             metronome: Some(metronome),
             pitch_shifter: None,
             input_highpass: None,
@@ -220,6 +224,7 @@ impl Engine {
             tuner: None,
             recorder: None,
             peak_meter: None,
+            input_meter: None,
             metronome: None,
             pitch_shifter: None,
             input_highpass: None,
@@ -247,22 +252,28 @@ impl Engine {
 
         self.handle_messages();
 
+        // Work in the output buffer to avoid allocation; skip the copy when
+        // input and output alias (same base pointer).
+        if !std::ptr::eq(input.as_ptr(), output.as_ptr()) {
+            output.copy_from_slice(input);
+        }
+        // A bad host/driver sample must never reach a meter, the tuner, a filter or a stage.
+        self.nonfinite_seen |= replace_nonfinite(output);
+
+        // Before the tuner's early return, so the input keeps metering while the tuner mutes.
+        if let Some(ref mut input_meter) = self.input_meter {
+            input_meter.process(output);
+        }
+
         if let Some(ref mut tuner) = self.tuner
             && tuner.is_enabled()
         {
-            tuner.process(input);
+            tuner.process(output);
             output.fill(0.0);
             return Ok(());
         }
 
-        // Apply input filters in-place via output buffer to avoid allocation.
-        // Skip copy when input and output alias (same base pointer).
-        if !std::ptr::eq(input.as_ptr(), output.as_ptr()) {
-            output[..input.len()].copy_from_slice(input);
-        }
-        // A bad host/driver sample must never reach filter or stage state.
-        self.nonfinite_seen |= replace_nonfinite(&mut output[..input.len()]);
-        self.apply_input_filters(&mut output[..input.len()]);
+        self.apply_input_filters(output);
 
         if self.samplers.get_oversample_factor() == 1.0 {
             self.process_without_upsampling(output)?;
@@ -317,12 +328,27 @@ impl Engine {
     /// **not** the engine-rebuild path (`SetAmpChain` and friends), which
     /// allocates. `tests/no_alloc.rs::reset` enforces this.
     ///
+    /// The output and input meters drop their held peak and read silence (-100 dB).
+    ///
     /// Deliberately left alone: the reported latency (nothing here changes it,
-    /// and the audio thread cannot re-report it anyway); the tuner, peak meter,
-    /// metronome and recorder, none of which feed the processed signal path;
+    /// and the audio thread cannot re-report it anyway); the tuner, metronome
+    /// and recorder, none of which feed the processed signal path;
     /// and the diagnostic latches (`nonfinite_seen` and the one-shot event
     /// fields), which describe the session rather than the audio.
     pub fn reset(&mut self) {
+        self.reset_signal_path();
+
+        if let Some(ref mut meter) = self.peak_meter {
+            meter.reset();
+        }
+        if let Some(ref mut meter) = self.input_meter {
+            meter.reset();
+        }
+    }
+
+    /// [`Engine::reset`] minus the meters: NaN recovery must not blank a reading
+    /// the input meter took earlier in the same block.
+    fn reset_signal_path(&mut self) {
         if let Some(ref mut hp) = self.input_highpass {
             hp.reset();
         }
@@ -341,8 +367,14 @@ impl Engine {
         }
     }
 
+    /// Readout of the raw input level (before the tuner and the input filters).
+    /// `None` for the plugin engine, which meters in its own `process()`.
+    pub fn input_meter_handle(&self) -> Option<PeakMeterHandle> {
+        self.input_meter.as_ref().map(PeakMeter::handle)
+    }
+
     /// Safety net, run after the chain and on the master bus: replace any
-    /// non-finite sample with silence and, if there was one, [`Engine::reset`].
+    /// non-finite sample with silence and, if there was one, reset the signal path.
     ///
     /// The input is sanitised on entry, so a NaN here was made inside the signal
     /// path (delay/reverb/EQ feedback at extreme settings) and is wedged in that
@@ -357,7 +389,7 @@ impl Engine {
     /// Flag the event and flush the NaN out of every stage's state.
     fn recover_from_nonfinite(&mut self) {
         self.nonfinite_seen = true;
-        self.reset();
+        self.reset_signal_path();
     }
 
     /// The fixed number of frames the oversampling resamplers work in. Host
@@ -897,5 +929,130 @@ impl EngineHandle {
 
     pub fn set_samplers(&self, samplers: Samplers) {
         self.send(EngineMessage::SetSamplers(Box::new(samplers)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::amp::stages::level::LevelStage;
+
+    const SR: usize = 48_000;
+    const BLOCK: usize = 128;
+    /// Linear amplitude of a -6 dBFS sine: 10^(-6/20).
+    const MINUS_6_DBFS: f32 = 0.501_187_2;
+
+    /// 1 kHz at 48 kHz: sample 12 lands exactly on the crest, so the block peak is the amplitude.
+    fn sine_block(amplitude: f32) -> Vec<f32> {
+        (0..BLOCK)
+            .map(|n| amplitude * (std::f32::consts::TAU * 1000.0 * n as f32 / SR as f32).sin())
+            .collect()
+    }
+
+    fn standalone_engine() -> (Engine, EngineHandle, PeakMeterHandle) {
+        let (tuner, _) = Tuner::new(SR);
+        let (peak_meter, output_meter) = PeakMeter::new(SR);
+        let samplers = Samplers::new(BLOCK, 1.0, SR).unwrap();
+        let metronome = Metronome::new(120.0, SR);
+        let (engine, handle) = Engine::new(
+            tuner,
+            samplers,
+            None,
+            peak_meter,
+            metronome,
+            RtDropHandle::new().0,
+        )
+        .unwrap();
+        (engine, handle, output_meter)
+    }
+
+    fn assert_db(actual: f32, expected: f32, what: &str) {
+        assert!(
+            (actual - expected).abs() < 0.05,
+            "{what}: expected {expected} dB, got {actual} dB"
+        );
+    }
+
+    #[test]
+    fn input_meter_reads_the_input_not_the_chain_output() {
+        let (mut engine, handle, output_meter) = standalone_engine();
+        let input_meter = engine
+            .input_meter_handle()
+            .expect("standalone has an input meter");
+        handle.add_stage(0, Box::new(LevelStage::new(0.5)));
+
+        let input = sine_block(MINUS_6_DBFS);
+        let mut output = vec![0.0; BLOCK];
+        engine.process(&input, &mut output).unwrap();
+
+        assert_db(input_meter.get_info().peak_db, -6.0, "input meter");
+        // Gain 0.5 (-6.02 dB) after the input: the output meter proves the chain ran.
+        assert_db(output_meter.get_info().peak_db, -12.02, "output meter");
+    }
+
+    #[test]
+    fn input_meter_keeps_measuring_while_the_tuner_mutes() {
+        let (mut engine, handle, _) = standalone_engine();
+        let input_meter = engine.input_meter_handle().unwrap();
+        handle.set_tuner_enabled(true);
+
+        let input = sine_block(MINUS_6_DBFS);
+        let mut output = vec![1.0; BLOCK];
+        engine.process(&input, &mut output).unwrap();
+
+        assert!(output.iter().all(|&s| s == 0.0), "tuner mutes the output");
+        assert_db(
+            input_meter.get_info().peak_db,
+            -6.0,
+            "input meter, tuner on",
+        );
+    }
+
+    #[test]
+    fn input_meter_ignores_nonfinite_input_samples() {
+        let (mut engine, _, _) = standalone_engine();
+        let input_meter = engine.input_meter_handle().unwrap();
+
+        let mut input = vec![0.5; BLOCK];
+        input[3] = f32::NAN;
+        input[7] = f32::INFINITY;
+        input[9] = f32::NEG_INFINITY;
+        let mut output = vec![0.0; BLOCK];
+        engine.process(&input, &mut output).unwrap();
+
+        // 20 * log10(0.5)
+        assert_db(input_meter.get_info().peak_db, -6.0206, "input meter");
+        assert!(!input_meter.get_info().is_clipping);
+    }
+
+    #[test]
+    fn engine_reset_silences_both_meters() {
+        let (mut engine, _, output_meter) = standalone_engine();
+        let input_meter = engine.input_meter_handle().unwrap();
+        let input = sine_block(MINUS_6_DBFS);
+        let mut output = vec![0.0; BLOCK];
+        engine.process(&input, &mut output).unwrap();
+        assert_db(
+            input_meter.get_info().peak_db,
+            -6.0,
+            "input meter before reset",
+        );
+
+        engine.reset();
+
+        for (what, info) in [
+            ("input", input_meter.get_info()),
+            ("output", output_meter.get_info()),
+        ] {
+            assert_eq!(info.peak_db, -100.0, "{what} meter after reset");
+            assert_eq!(info.peak_linear, 0.0, "{what} meter after reset");
+            assert!(!info.is_clipping, "{what} meter after reset");
+        }
+    }
+
+    #[test]
+    fn plugin_engine_has_no_input_meter() {
+        let (engine, _, _rx) = Engine::new_for_plugin(SR, BLOCK, None, 1.0).unwrap();
+        assert!(engine.input_meter_handle().is_none());
     }
 }
