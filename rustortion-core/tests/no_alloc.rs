@@ -779,7 +779,7 @@ mod extras {
         let mut impulse = vec![0.0_f32; 4096];
         impulse[0] = 1.0;
 
-        let mut cases = vec![
+        let mut cases = [
             ("noise +7 st", PitchShifter::new(7.0), noise.clone()),
             ("noise -1 st", PitchShifter::new(-1.0), noise),
             ("impulse +7 st", PitchShifter::new(7.0), impulse),

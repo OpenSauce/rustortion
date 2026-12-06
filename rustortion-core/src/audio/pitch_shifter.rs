@@ -23,7 +23,7 @@ const OUTPUT_SIZE: usize = FFT_SIZE * 2;
 /// within each spectral peak, eliminating the "phasiness" / doubled quality
 /// of basic phase vocoders.
 ///
-/// Adds ~`FFT_SIZE / sample_rate` latency (≈42 ms at 48 kHz).
+/// Adds exactly `FFT_SIZE` (2048) frames of latency (≈42.7 ms at 48 kHz).
 pub struct PitchShifter {
     ratio: f64,
 
@@ -122,7 +122,8 @@ impl PitchShifter {
             shifted_mag: vec![0.0; NUM_BINS],
             shifted_phase: vec![0.0; NUM_BINS],
             peak_bin: vec![0; NUM_BINS],
-            peaks: Vec::with_capacity(64),
+            // Worst case: DC + every interior bin (flat spectrum, `>=` test) + Nyquist.
+            peaks: Vec::with_capacity(NUM_BINS),
             first_frame: true,
         }
     }
@@ -191,13 +192,16 @@ impl PitchShifter {
         }
     }
 
+    /// Analyse one zero-phase frame (rotated by N/2), shift it, and overlap-add the result.
+    /// Zero-phase frames keep adjacent-bin phases coherent for the polar interpolation and locking.
     fn process_frame(&mut self) {
         let expected_step = 2.0 * PI * HOP_SIZE as f64 / FFT_SIZE as f64;
 
         // --- Analysis ---
+        // Window in time order, then rotate by N/2 so the window centre lands at frame[0].
         for i in 0..FFT_SIZE {
             let idx = (self.input_pos + i) % FFT_SIZE;
-            self.frame[i] = self.input_ring[idx] * self.window[i];
+            self.frame[(i + FFT_SIZE / 2) % FFT_SIZE] = self.input_ring[idx] * self.window[i];
         }
 
         if self
@@ -327,11 +331,13 @@ impl PitchShifter {
             return;
         }
 
+        // Undo the analysis rotation before the synthesis window.
         let scale = self.output_scale;
         for i in 0..FFT_SIZE {
             let pos = (self.output_write + i) % OUTPUT_SIZE;
-            self.output_accum[pos] =
-                (self.synth_frame[i] * self.window[i]).mul_add(scale, self.output_accum[pos]);
+            self.output_accum[pos] = (self.synth_frame[(i + FFT_SIZE / 2) % FFT_SIZE]
+                * self.window[i])
+                .mul_add(scale, self.output_accum[pos]);
         }
         self.output_write = (self.output_write + HOP_SIZE) % OUTPUT_SIZE;
     }
