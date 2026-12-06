@@ -65,6 +65,10 @@ pub struct RustortionParams {
     /// Editor tab, so reopening the editor (or the project) lands where it closed.
     #[persist = "active_tab"]
     pub active_tab: Arc<Mutex<Tab>>,
+
+    /// Logical editor size (width, height) the user resized to; `None` = the 900×700 default.
+    #[persist = "editor_size"]
+    pub editor_size: Arc<Mutex<Option<(f32, f32)>>>,
 }
 
 impl RustortionParams {
@@ -155,6 +159,7 @@ impl Default for RustortionParams {
             ir_name: Arc::new(Mutex::new(None)),
             chain_state: PersistedChain::default(),
             active_tab: Arc::new(Mutex::new(Tab::default())),
+            editor_size: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -236,11 +241,13 @@ mod tests {
             [
                 "active_tab",
                 "chain_state",
+                "editor_size",
                 "ir_name",
                 "oversampling_factor"
             ]
         );
         assert_eq!(fields["chain_state"], "null");
+        assert_eq!(fields["editor_size"], "null");
 
         params
             .chain_state
@@ -278,5 +285,32 @@ mod tests {
         params.deserialize_fields(&without_chain);
         assert_eq!(params.chain_state.generation(), 2);
         assert!(params.chain_state.get().is_none());
+    }
+
+    #[test]
+    fn editor_size_round_trips_through_persisted_state() {
+        let saved = RustortionParams::default();
+        *saved.editor_size.lock().unwrap() = Some((1200.0, 950.5));
+        let fields = saved.serialize_fields();
+        assert_eq!(fields["editor_size"], "[1200.0,950.5]");
+
+        let restored = RustortionParams::default();
+        restored.deserialize_fields(&fields);
+        assert_eq!(*restored.editor_size.lock().unwrap(), Some((1200.0, 950.5)));
+    }
+
+    #[test]
+    fn a_state_without_editor_size_leaves_the_current_size_untouched() {
+        // nice-plug only visits keys present in the state, so an absent key keeps the instance's value.
+        let params = RustortionParams::default();
+        *params.editor_size.lock().unwrap() = Some((1200.0, 900.0));
+        let old_state: BTreeMap<String, String> = [
+            ("active_tab".to_owned(), r#""Cabinet""#.to_owned()),
+            ("ir_name".to_owned(), "null".to_owned()),
+        ]
+        .into();
+        params.deserialize_fields(&old_state);
+        assert_eq!(*params.active_tab.lock().unwrap(), Tab::Cabinet);
+        assert_eq!(*params.editor_size.lock().unwrap(), Some((1200.0, 900.0)));
     }
 }
