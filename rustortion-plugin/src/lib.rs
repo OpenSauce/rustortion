@@ -1907,6 +1907,30 @@ mod tests {
         params.ir_name.lock().unwrap().clone()
     }
 
+    /// Index of the shipped preset `name`. Debug builds also embed any user preset in
+    /// `presets/`, so tests never assume a factory preset's position or the count.
+    fn factory_idx(name: &str) -> usize {
+        factory::load_factory_presets()
+            .iter()
+            .position(|p| p.name == name)
+            .unwrap_or_else(|| panic!("no factory preset named {name:?}"))
+    }
+
+    /// The preset fresh test instances start on: shipped, with no pitch shift.
+    fn base_idx() -> usize {
+        let idx = factory_idx("Clean");
+        assert_eq!(
+            factory::load_factory_presets()[idx].pitch_shift_semitones,
+            0
+        );
+        idx
+    }
+
+    /// [`base_idx`] as the host param's value.
+    fn base_param() -> i32 {
+        i32::try_from(base_idx()).unwrap()
+    }
+
     #[test]
     fn preset_load_yields_to_a_pending_host_load() {
         let (shared, params) = (activated_shared(), RustortionParams::default());
@@ -2191,17 +2215,18 @@ mod tests {
 
     #[test]
     fn host_preset_change_queues_its_load_without_allocating() {
-        let mut plugin = plugin_with_params(0, 0);
+        let mut plugin = plugin_with_params(0, base_param());
         activate_at(&mut plugin, 512);
         let mut host = Host::new(512);
         host.block(&mut plugin);
         host.take_tasks();
 
-        host_sets(&plugin.params.preset_idx, 1);
+        let other = factory_idx("Crunch");
+        host_sets(&plugin.params.preset_idx, i32::try_from(other).unwrap());
         assert_eq!(host.block(&mut plugin), 0, "preset change allocated");
         let tasks = host.take_tasks();
         assert!(
-            matches!(tasks[..], [PluginTask::LoadPreset(1)]),
+            matches!(tasks[..], [PluginTask::LoadPreset(i)] if i == other),
             "{tasks:?}"
         );
         plugin.deactivate();
@@ -2209,7 +2234,8 @@ mod tests {
 
     #[test]
     fn oversampling_change_queues_its_reload_without_allocating() {
-        let mut plugin = plugin_with_params(0, 0);
+        let base = base_idx();
+        let mut plugin = plugin_with_params(0, i32::try_from(base).unwrap());
         activate_at(&mut plugin, 512);
         let mut host = Host::new(512);
         host.block(&mut plugin);
@@ -2226,8 +2252,8 @@ mod tests {
                 tasks[..],
                 [PluginTask::ChangeOversamplingAndReload {
                     factor: 2,
-                    preset_idx: Some(0)
-                }]
+                    preset_idx: Some(i)
+                }] if i == base
             ),
             "{tasks:?}"
         );
@@ -2351,9 +2377,9 @@ mod tests {
 
     // --- QF-3 item 3: host automation of pitch and the input filters ---
 
-    /// A fresh instance on preset 0 at 1x, activated and one block in.
+    /// A fresh instance on [`base_idx`] at 1x, activated and one block in.
     fn running_plugin() -> (RustortionPlugin, Host) {
-        let mut plugin = plugin_with_params(0, 0);
+        let mut plugin = plugin_with_params(0, base_param());
         activate_at(&mut plugin, 512);
         let mut host = Host::new(512);
         host.block(&mut plugin);
@@ -2642,6 +2668,7 @@ mod tests {
         *params.ir_name.lock().unwrap() = Some("Kept".to_owned());
         shared.host_owns_pitch.store(true, Ordering::Relaxed);
 
+        assert!(factory::load_factory_presets().len() < 200);
         load_preset_task(&handle, &shared, &params, 200);
         assert_eq!(saved_ir(&params).as_deref(), Some("Kept"));
         assert!(shared.host_owns_pitch.load(Ordering::Relaxed));
@@ -2771,9 +2798,9 @@ mod tests {
     fn opening_the_editor_shows_the_running_chain_and_sends_nothing() {
         let pitched = factory::load_factory_presets()
             .iter()
-            .position(|p| p.pitch_shift_semitones != 0)
-            .expect("a factory preset with a pitch shift");
-        for idx in [0, pitched] {
+            .position(|p| p.pitch_shift_semitones != 0 && !p.stages.is_empty())
+            .expect("a factory preset with a pitch shift and stages");
+        for idx in [base_idx(), pitched] {
             let mut plugin = plugin_with_params(0, i32::try_from(idx).unwrap());
             activate_at(&mut plugin, 512);
             let preset = factory::load_factory_presets().remove(idx);
@@ -2859,7 +2886,7 @@ mod tests {
     /// A running plugin whose chain is one muting stage, restored at activation (on main
     /// that also seeded the session chain).
     fn plugin_with_silent_chain() -> (RustortionPlugin, Host) {
-        let mut plugin = plugin_with_params(0, 0);
+        let mut plugin = plugin_with_params(0, base_param());
         editor_store(&plugin.params, &[level(0.0)]);
         activate_at(&mut plugin, 512);
         let mut host = Host::new(512);
@@ -2974,9 +3001,13 @@ mod tests {
             nice_plug::context::gui::GuiContext::new(gui.clone()),
             plugin.shared.clone(),
         );
-        backend.set_preset_index(1);
+        let (picked, hosted) = (factory_idx("Crunch"), factory_idx("High Gain"));
+        backend.set_preset_index(picked);
         gui.flush();
-        assert_eq!(plugin.params.preset_idx.value(), 1);
+        assert_eq!(
+            plugin.params.preset_idx.value(),
+            i32::try_from(picked).unwrap()
+        );
         assert_eq!(host.block(&mut plugin), 0, "the echo check allocated");
         let tasks = host.take_tasks();
         assert!(
@@ -2985,9 +3016,9 @@ mod tests {
         );
 
         // A host change afterwards still loads.
-        host_sets(&plugin.params.preset_idx, 2);
+        host_sets(&plugin.params.preset_idx, i32::try_from(hosted).unwrap());
         host.block(&mut plugin);
-        assert!(matches!(host.take_tasks()[..], [PluginTask::LoadPreset(2)]));
+        assert!(matches!(host.take_tasks()[..], [PluginTask::LoadPreset(i)] if i == hosted));
         plugin.deactivate();
     }
 
@@ -2996,14 +3027,17 @@ mod tests {
         let (mut plugin, mut host) = running_plugin();
         let gui = TestHost::deferring();
         let mut app = editor_on(&plugin, &gui);
-        let presets = factory::load_factory_presets();
+        let idx = factory_idx("Crunch");
+        let preset = factory::load_factory_presets().remove(idx);
         // What a pick does: select and write the index, then deliver the preset's stages.
-        let _ = app.update(Message::Preset(PresetMessage::Select(
-            presets[1].name.clone(),
-        )));
-        let _ = app.update(Message::SetStages(presets[1].stages.clone()));
+        let _ = app.update(Message::Preset(PresetMessage::Select(preset.name)));
+        let _ = app.update(Message::SetStages(preset.stages));
         gui.flush();
-        assert_eq!(plugin.params.preset_idx.value(), 1, "the pick was reverted");
+        assert_eq!(
+            plugin.params.preset_idx.value(),
+            i32::try_from(idx).unwrap(),
+            "the pick was reverted"
+        );
         host.block(&mut plugin);
         plugin.deactivate();
     }
@@ -3018,18 +3052,19 @@ mod tests {
             nice_plug::context::gui::GuiContext::new(gui.clone()),
             plugin.shared.clone(),
         );
-        // Pick 1, then back to 0, inside one period: the audio thread never sees the 1.
-        backend.set_preset_index(1);
-        backend.set_preset_index(0);
+        // Pick another, then back, inside one period: the audio thread never sees the other.
+        let other = factory_idx("Crunch");
+        backend.set_preset_index(other);
+        backend.set_preset_index(base_idx());
         gui.flush();
         host.block(&mut plugin);
         assert!(host.take_tasks().is_empty());
 
-        host_sets(&plugin.params.preset_idx, 1);
+        host_sets(&plugin.params.preset_idx, i32::try_from(other).unwrap());
         host.block(&mut plugin);
         let tasks = host.take_tasks();
         assert!(
-            matches!(tasks[..], [PluginTask::LoadPreset(1)]),
+            matches!(tasks[..], [PluginTask::LoadPreset(i)] if i == other),
             "{tasks:?}"
         );
         plugin.deactivate();
@@ -3039,10 +3074,11 @@ mod tests {
     fn a_host_load_consumes_a_pending_echo() {
         let (mut plugin, mut host) = running_plugin();
         host.take_tasks();
+        let (picked, loaded) = (factory_idx("Crunch"), factory_idx("High Gain"));
         // A GUI write the host never applies leaves its echo armed.
-        gui_backend_on(&plugin, &Arc::new(TestHost::default())).set_preset_index(1);
+        gui_backend_on(&plugin, &Arc::new(TestHost::default())).set_preset_index(picked);
         host_load(&plugin.params, r#"[{"Level":{"gain":0.7}}]"#);
-        host_sets(&plugin.params.preset_idx, 2);
+        host_sets(&plugin.params.preset_idx, i32::try_from(loaded).unwrap());
         host.block(&mut plugin);
         let tasks = host.take_tasks();
         assert!(
@@ -3051,11 +3087,11 @@ mod tests {
         );
         execute(&mut plugin, tasks);
 
-        host_sets(&plugin.params.preset_idx, 1);
+        host_sets(&plugin.params.preset_idx, i32::try_from(picked).unwrap());
         host.block(&mut plugin);
         let tasks = host.take_tasks();
         assert!(
-            matches!(tasks[..], [PluginTask::LoadPreset(1)]),
+            matches!(tasks[..], [PluginTask::LoadPreset(i)] if i == picked),
             "{tasks:?}"
         );
         plugin.deactivate();
@@ -3071,7 +3107,7 @@ mod tests {
 
     /// A running unfiltered plugin playing `[Level 1.0]`, with an editor open on it.
     fn plugin_with_open_editor() -> (RustortionPlugin, Host, SharedApp<backend::PluginBackend>) {
-        let mut plugin = plugin_with_params(0, 0);
+        let mut plugin = plugin_with_params(0, base_param());
         host_sets(&plugin.params.hp_enabled, false);
         host_sets(&plugin.params.lp_enabled, false);
         editor_store(&plugin.params, &[level(1.0)]);
@@ -3691,6 +3727,7 @@ mod tests {
         // only the activation's own checks stand between the stale decode and the engine.
         let ir_dir = ir_folder("activation_drops_no_restore");
         let nam_skipped = Mutex::new(true);
+        assert!(factory::load_factory_presets().len() < 200);
         let mut plugin = plugin_with_params(0, 200);
         activate_from(&mut plugin, 48_000.0, &ir_dir, &ir_dir, &nam_skipped);
         let queued = record_tasks(&plugin.shared);
@@ -3987,7 +4024,7 @@ mod tests {
     #[test]
     fn a_chainless_ir_pick_survives_reactivation() {
         let (mut plugin, _host) = running_plugin();
-        let preset_ir = factory::load_factory_presets()[0].ir_name.clone();
+        let preset_ir = factory::load_factory_presets()[base_idx()].ir_name.clone();
         let pick = another_ir(preset_ir.as_deref());
         gui_backend(&plugin).set_ir(&pick);
         plugin.deactivate();
@@ -4000,14 +4037,14 @@ mod tests {
     #[test]
     fn a_chainless_ir_pick_survives_a_project_reload() {
         let (mut plugin, _host) = running_plugin();
-        let preset_ir = factory::load_factory_presets()[0].ir_name.clone();
+        let preset_ir = factory::load_factory_presets()[base_idx()].ir_name.clone();
         let pick = another_ir(preset_ir.as_deref());
         gui_backend(&plugin).set_ir(&pick);
         let fields = plugin.params.serialize_fields();
         assert_eq!(fields["chain_state"], "null");
         plugin.deactivate();
 
-        let mut reopened = plugin_with_params(0, 0);
+        let mut reopened = plugin_with_params(0, base_param());
         reopened.params.deserialize_fields(&fields);
         activate_at(&mut reopened, 512);
         assert_eq!(saved_ir(&reopened.params).as_deref(), Some(pick.as_str()));
