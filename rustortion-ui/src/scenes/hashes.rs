@@ -17,6 +17,29 @@ pub fn default_scenes_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("scenes")
 }
 
+/// `<workspace>/target/scene-check`: where a failing HASHES check keeps its fresh renders.
+pub fn check_dir() -> PathBuf {
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    crate_dir
+        .parent()
+        .unwrap_or(crate_dir)
+        .join("target/scene-check")
+}
+
+/// Replaces `out` with `<out>/<id>/rustortion.png` for every `(id, png)`.
+pub fn write_renders(out: &Path, renders: &[(&str, Vec<u8>)]) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(out) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    for (id, png) in renders {
+        let dir = out.join(id);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join(PNG_NAME), png)?;
+    }
+    Ok(())
+}
+
 /// Lowercase hex sha256 of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
@@ -105,8 +128,28 @@ mod tests {
         assert!(dup.contains("duplicate"), "{dup}");
     }
 
+    #[test]
+    fn write_renders_replaces_the_output_dir() {
+        let out = check_dir().with_file_name("scene-check-selftest");
+        let stale = out.join("gone").join(PNG_NAME);
+        fs::create_dir_all(stale.parent().expect("parent")).expect("mkdir");
+        fs::write(&stale, b"old").expect("write");
+
+        write_renders(&out, &[("a-1x1", vec![1, 2]), ("b-1x1", vec![3])]).expect("write_renders");
+        assert_eq!(
+            fs::read(out.join("a-1x1").join(PNG_NAME)).ok(),
+            Some(vec![1, 2])
+        );
+        assert_eq!(
+            fs::read(out.join("b-1x1").join(PNG_NAME)).ok(),
+            Some(vec![3])
+        );
+        assert!(!stale.exists(), "stale render kept");
+        fs::remove_dir_all(&out).expect("cleanup");
+    }
+
     /// The CI gate: every scene has a HASHES line, and both a fresh render and the
-    /// committed png hash to it.
+    /// committed png hash to it. On failure the fresh renders go to `check_dir()`.
     #[test]
     fn committed_scenes_match_hashes() {
         let dir = default_scenes_dir();
@@ -117,7 +160,9 @@ mod tests {
         let hashed: BTreeSet<&str> = want.keys().map(String::as_str).collect();
         assert_eq!(hashed, ids, "HASHES and the scene list disagree");
 
+        let out = check_dir();
         let mut problems = Vec::new();
+        let mut renders = Vec::new();
         for scene in all() {
             let png = render::render(&scene)
                 .and_then(|r| render::encode_png(&r))
@@ -126,10 +171,12 @@ mod tests {
             let committed = fs::read(dir.join(scene.id).join(PNG_NAME))
                 .map_or_else(|e| format!("unreadable ({e})"), |b| sha256_hex(&b));
             let expected = &want[scene.id];
+            let fresh = out.join(scene.id).join(PNG_NAME);
             if &rendered != expected {
                 problems.push(format!(
-                    "{}: rendered {rendered} != HASHES {expected}",
-                    scene.id
+                    "{}: rendered {rendered} != HASHES {expected} (fresh render: {})",
+                    scene.id,
+                    fresh.display()
                 ));
             }
             if &committed != expected {
@@ -138,6 +185,14 @@ mod tests {
                     scene.id
                 ));
             }
+            renders.push((scene.id, png));
+        }
+        if !problems.is_empty() {
+            let kept = write_renders(&out, &renders).map_or_else(
+                |e| format!("could not keep fresh renders in {}: {e}", out.display()),
+                |()| format!("fresh renders of every scene in {}", out.display()),
+            );
+            problems.push(kept);
         }
         assert!(
             problems.is_empty(),
