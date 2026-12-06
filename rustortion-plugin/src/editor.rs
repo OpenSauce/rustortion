@@ -178,7 +178,7 @@ fn boot(
     }
     let restore = Some(RestorePhase::new(boot_size, requested));
 
-    let (shared, init_task) = startup(&params, &shared_state, ctx.nice_context.clone());
+    let shared = startup(&params, &shared_state, ctx.nice_context.clone());
 
     (
         PluginApp {
@@ -187,16 +187,19 @@ fn boot(
             ctx,
             restore,
         },
-        init_task.map(EditorMessage::Ui),
+        Task::none(),
     )
 }
 
-/// The editor's app state and the start-up task that loads the chain the engine runs.
+/// The editor's state, seeded from what the plugin already applied.
+///
+/// Opening the editor sends nothing to the engine or the host: a preset replay here
+/// would rebuild the chain while it plays and overwrite host-set params.
 pub fn startup(
     params: &Arc<RustortionParams>,
     shared_state: &Arc<SharedState>,
     gui_context: GuiContext,
-) -> (SharedApp<PluginBackend>, Task<Message>) {
+) -> SharedApp<PluginBackend> {
     // NOTE: no engine state is captured here — not the engine handle, not
     // the IR loader, not the sample rate. All three are owned by the engine,
     // all three are replaced by a `deactivate()`/`activate()` cycle, and
@@ -227,9 +230,8 @@ pub fn startup(
     let mut ir_cabinet = IrCabinetControl::new(ir_bypassed, ir_gain);
     ir_cabinet.set_available_irs(available_irs);
 
-    // Check if we have previously stored stages (from a prior editor session
-    // or from DAW-persisted chain state). If so, restore them directly instead
-    // of reloading from the preset file on disk.
+    // The chain the restore applied: the session or DAW-persisted chain if there is
+    // one, else the preset at `preset_idx` (as `restore_state` and `LoadPreset` do).
     let stored_stages = shared_state
         .take_gui_stages()
         .or_else(|| backend.persisted_chain_state());
@@ -244,29 +246,38 @@ pub fn startup(
         preset_handler.get_available_presets().first().cloned()
     };
 
-    // Restoring: show the IR the engine is running. `set_available_irs` picked
-    // the first one, and no preset load is coming to correct it.
-    if stored_stages.is_some() {
-        let preset_ir = initial_preset_name
-            .as_ref()
-            .and_then(|name| preset_handler.get_preset_by_name(name))
-            .and_then(|preset| preset.ir_name.clone());
-        ir_cabinet.set_selected_ir(params.saved_ir_or(preset_ir));
-    }
+    let initial_preset = initial_preset_name
+        .as_ref()
+        .and_then(|name| preset_handler.get_preset_by_name(name))
+        .cloned();
 
-    // If we have stored stages, pre-select the preset in the handler
-    // (for display) without reloading its stages from disk.
-    if stored_stages.is_some()
-        && let Some(name) = &initial_preset_name
-    {
+    // Show the IR the engine is running. `set_available_irs` picked the first one.
+    let preset_ir = initial_preset.as_ref().and_then(|p| p.ir_name.clone());
+    ir_cabinet.set_selected_ir(params.saved_ir_or(preset_ir));
+
+    // Select the preset for display only; `Select` would load it again.
+    if let Some(name) = &initial_preset_name {
         preset_handler.load_preset_by_name(name);
     }
 
+    let stages = stored_stages
+        .or_else(|| initial_preset.map(|p| p.stages))
+        .unwrap_or_default();
+
+    // What the engine was last sent; the params differ on a chainless instance,
+    // which plays the preset's pitch and filters.
+    let pitch = shared_state
+        .applied_pitch()
+        .unwrap_or_else(|| params.pitch_shift.value());
+    let input_filters = shared_state
+        .applied_filters()
+        .unwrap_or_else(|| params.input_filters());
+
     let oversampling_factor = backend.oversampling_factor();
-    let shared = SharedApp {
+    SharedApp {
         backend,
-        stages: Vec::new(),
-        collapsed_stages: Vec::new(),
+        collapsed_stages: vec![false; stages.len()],
+        stages,
         dirty_params: HashMap::new(),
         active_tab: params
             .active_tab
@@ -274,30 +285,15 @@ pub fn startup(
             .map_or_else(|_| Tab::default(), |t| *t),
         selected_stage_type: StageType::ALL.first().copied().unwrap_or(StageType::Preamp),
         ir_cabinet_control: ir_cabinet,
-        pitch_shift_control: PitchShiftControl::new(params.pitch_shift.value()),
+        pitch_shift_control: PitchShiftControl::new(pitch),
         preset_handler,
         peak_meter_display: PeakMeterDisplay::default(),
         hotkey_handler: HotkeyHandler::new(HotkeySettings::default()),
-        input_filter_config: params.input_filters(),
+        input_filter_config: input_filters,
         oversampling_factor,
         is_recording: false,
         nam_browser: NamBrowser::default(),
-    };
-
-    // If we have stored stages, restore them directly.
-    // Otherwise, fire a preset select to load from disk.
-    let init_task = stored_stages.map_or_else(
-        || {
-            initial_preset_name.map_or_else(Task::none, |name| {
-                Task::done(Message::Preset(
-                    rustortion_ui::messages::PresetMessage::Select(name),
-                ))
-            })
-        },
-        |stages| Task::done(Message::SetStages(stages)),
-    );
-
-    (shared, init_task)
+    }
 }
 
 fn update(app: &mut PluginApp, message: EditorMessage) -> Task<EditorMessage> {

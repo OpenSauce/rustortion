@@ -34,15 +34,13 @@ impl PresetHandler {
 
     /// Create a read-only preset handler from a pre-loaded list of presets.
     /// Used by the plugin to serve embedded factory presets without filesystem access.
-    ///
-    /// Nothing is selected: unlike [`Self::new`], no caller has loaded a preset yet, and a
-    /// pre-selection would make the first `Select` of that preset a no-op.
     pub fn new_from_presets(presets: Vec<Preset>) -> Self {
         let available_presets: Vec<String> = presets.iter().map(|p| p.name.clone()).collect();
+        let selected_preset = available_presets.first().cloned();
         Self {
             available_presets,
             preset_manager: Manager::new_from_presets(presets),
-            selected_preset: None,
+            selected_preset,
             preset_bar: PresetBar::new(),
         }
     }
@@ -250,39 +248,4 @@ fn build_preset_load_tasks(preset: Preset) -> Task<Message> {
         set_pitch_shift_task,
         set_input_filters_task,
     ])
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::messages::PresetMessage;
-
-    fn preset(name: &str) -> Preset {
-        Preset {
-            name: name.to_owned(),
-            ..Preset::default()
-        }
-    }
-
-    fn select(handler: &mut PresetHandler, name: &str) -> Task<Message> {
-        handler.handle(
-            PresetMessage::Select(name.to_owned()),
-            Vec::new(),
-            None,
-            1.0,
-            0,
-            InputFilterConfig::default(),
-        )
-    }
-
-    #[test]
-    fn first_select_after_new_from_presets_loads_the_first_preset() {
-        let mut handler = PresetHandler::new_from_presets(vec![preset("A"), preset("B")]);
-        assert_eq!(handler.selected_preset_name(), None);
-
-        assert!(select(&mut handler, "A").units() > 0, "loads A");
-        assert_eq!(handler.selected_preset_name(), Some("A"));
-        // Re-selecting the loaded preset is still a no-op, so edits survive.
-        assert_eq!(select(&mut handler, "A").units(), 0);
-    }
 }
