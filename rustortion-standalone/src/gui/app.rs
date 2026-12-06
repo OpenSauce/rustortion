@@ -239,8 +239,9 @@ impl AmplifierApp {
             _ => None,
         };
 
-        // Block key events when standalone dialogs are open
-        if matches!(message, Message::KeyPressed(..)) && self.any_dialog_visible() {
+        if matches!(message, Message::KeyPressed(..))
+            && key_press_blocked(self.other_dialog_visible(), &self.shared.hotkey_handler)
+        {
             return Task::none();
         }
 
@@ -392,11 +393,11 @@ impl AmplifierApp {
         task
     }
 
-    const fn any_dialog_visible(&self) -> bool {
+    /// Dialogs other than the hotkey dialog; any of them swallows every key press.
+    const fn other_dialog_visible(&self) -> bool {
         self.settings_handler.is_visible()
             || self.tuner_handler.is_visible()
             || self.midi_handler.is_visible()
-            || self.shared.hotkey_handler.is_visible()
             // A preset-switch hotkey fired between Save and Yes would swap the
             // whole chain out from under the pending confirmation, which then
             // writes the newly loaded chain over the confirmed name.
@@ -433,6 +434,12 @@ impl AmplifierApp {
     }
 }
 
+/// Whether a key press is kept from the shared update. The hotkey dialog passes keys only
+/// while learning, where the shared update captures them instead of firing mapped hotkeys.
+const fn key_press_blocked(other_dialog_visible: bool, hotkeys: &HotkeyHandler) -> bool {
+    other_dialog_visible || (hotkeys.is_visible() && !hotkeys.is_learning())
+}
+
 const fn needs_collapse_persist(message: &Message) -> bool {
     matches!(
         message,
@@ -449,6 +456,154 @@ const fn needs_collapse_persist(message: &Message) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iced::keyboard::{Key, Modifiers};
+    use rustortion_core::preset::InputFilterConfig;
+    use rustortion_core::preset::stage_config::StageConfig;
+    use rustortion_ui::backend::{Capabilities, ExternalEvent};
+    use rustortion_ui::hotkey::{HotkeyMapping, HotkeySettings};
+    use rustortion_ui::tabs::Tab;
+
+    struct NullBackend(Capabilities);
+
+    impl ParamBackend for NullBackend {
+        fn set_parameter(&self, _: usize, _: &'static str, _: f32) {}
+        fn rebuild_stage(&self, _: usize, _: &StageConfig) {}
+        fn set_amp_chain(&self, _: &[StageConfig]) {}
+        fn set_bypass(&self, _: usize, _: bool) {}
+        fn add_stage(&self, _: usize, _: &StageConfig) {}
+        fn remove_stage(&self, _: usize) {}
+        fn swap_stages(&self, _: usize, _: usize) {}
+        fn set_ir(&self, _: &str) {}
+        fn set_ir_bypass(&self, _: bool) {}
+        fn set_ir_gain(&self, _: f32) {}
+        fn set_input_filter(&self, _: &InputFilterConfig) {}
+        fn set_pitch_shift(&self, _: i32) {}
+        fn set_oversampling(&self, _: u32) {}
+        fn sample_rate(&self) -> u32 {
+            48_000
+        }
+        fn oversampling_factor(&self) -> u32 {
+            1
+        }
+        fn capabilities(&self) -> &Capabilities {
+            &self.0
+        }
+        fn get_available_irs(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn get_peak_meter_info(&self) -> Option<ExternalEvent> {
+            None
+        }
+        fn nam_models_dir(&self) -> Option<std::path::PathBuf> {
+            None
+        }
+        fn rescan_nam_models(&self) -> Result<usize, String> {
+            Ok(0)
+        }
+    }
+
+    /// Shared app whose hotkeys map `k` to the preset "Lead".
+    fn shared_with_k_mapped() -> SharedApp<NullBackend> {
+        let hotkeys = HotkeySettings {
+            mappings: vec![HotkeyMapping::new("k".into(), vec![], "Lead".into())],
+        };
+        SharedApp {
+            backend: NullBackend(Capabilities::standalone()),
+            stages: Vec::new(),
+            collapsed_stages: Vec::new(),
+            dirty_params: HashMap::new(),
+            active_tab: Tab::default(),
+            selected_stage_type: StageType::default(),
+            ir_cabinet_control: IrCabinetControl::default(),
+            pitch_shift_control: PitchShiftControl::new(0),
+            preset_handler: PresetHandler::new_from_presets(Vec::new()),
+            peak_meter_display: PeakMeterDisplay::default(),
+            hotkey_handler: HotkeyHandler::new(hotkeys),
+            input_filter_config: InputFilterConfig::default(),
+            oversampling_factor: 1,
+            is_recording: false,
+            nam_browser: NamBrowser::default(),
+        }
+    }
+
+    /// The key path of `AmplifierApp::update`: `None` if the guard swallowed the
+    /// press, otherwise the task the shared update returned.
+    fn press(
+        app: &mut SharedApp<NullBackend>,
+        other_dialog_visible: bool,
+        key: &str,
+    ) -> Option<Task<Message>> {
+        if key_press_blocked(other_dialog_visible, &app.hotkey_handler) {
+            return None;
+        }
+        match app.update(Message::KeyPressed(
+            Key::Character(key.into()),
+            Modifiers::empty(),
+        )) {
+            UpdateResult::Handled(task) => Some(task),
+            UpdateResult::Unhandled(msg) => panic!("shared update left {msg:?} unhandled"),
+        }
+    }
+
+    fn hotkey(app: &mut SharedApp<NullBackend>, msg: HotkeyMessage) {
+        let _ = app.update(Message::Hotkey(msg));
+    }
+
+    #[test]
+    fn hotkey_dialog_learning_captures_the_pressed_key() {
+        let mut app = shared_with_k_mapped();
+        hotkey(&mut app, HotkeyMessage::Open);
+        hotkey(&mut app, HotkeyMessage::StartLearning);
+        let task = press(&mut app, false, "j").expect("learn mode must see the key");
+        assert_eq!(task.units(), 0, "learning must not fire a mapped hotkey");
+        hotkey(&mut app, HotkeyMessage::PresetSelected("Clean".into()));
+        hotkey(&mut app, HotkeyMessage::ConfirmMapping);
+
+        let learned = app
+            .hotkey_handler
+            .settings()
+            .mappings
+            .iter()
+            .find(|m| m.preset_name == "Clean")
+            .expect("the learned mapping was saved");
+        assert_eq!(learned.key, "j");
+        assert!(learned.modifiers.is_empty());
+    }
+
+    #[test]
+    fn learning_a_mapped_key_does_not_fire_its_hotkey() {
+        let mut app = shared_with_k_mapped();
+        hotkey(&mut app, HotkeyMessage::Open);
+        hotkey(&mut app, HotkeyMessage::StartLearning);
+        let task = press(&mut app, false, "k").expect("learn mode must see the key");
+        assert_eq!(task.units(), 0, "the preset switch for k must not fire");
+    }
+
+    #[test]
+    fn hotkey_dialog_open_and_idle_swallows_mapped_keys() {
+        let mut app = shared_with_k_mapped();
+        hotkey(&mut app, HotkeyMessage::Open);
+        assert!(press(&mut app, false, "k").is_none());
+    }
+
+    #[test]
+    fn other_dialogs_still_swallow_every_key() {
+        let mut app = shared_with_k_mapped();
+        assert!(press(&mut app, true, "k").is_none());
+        // Even with the hotkey dialog learning underneath another dialog.
+        hotkey(&mut app, HotkeyMessage::Open);
+        hotkey(&mut app, HotkeyMessage::StartLearning);
+        assert!(press(&mut app, true, "j").is_none());
+    }
+
+    #[test]
+    fn with_no_dialog_a_mapped_key_fires_its_hotkey() {
+        let mut app = shared_with_k_mapped();
+        let fired = press(&mut app, false, "k").expect("no dialog: key reaches shared");
+        assert_eq!(fired.units(), 1, "k selects its mapped preset");
+        let unmapped = press(&mut app, false, "x").expect("no dialog: key reaches shared");
+        assert_eq!(unmapped.units(), 0, "an unmapped key does nothing");
+    }
 
     #[test]
     fn chain_layout_changes_persist_the_collapsed_state() {
