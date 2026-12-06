@@ -30,15 +30,19 @@ pub fn user_nam_dir() -> std::path::PathBuf {
         .join("nam")
 }
 
+/// Work `process()` hands to the background thread. `Copy`, so queueing one
+/// from the audio thread can never allocate; names are resolved in the task.
+#[derive(Debug, Clone, Copy)]
 enum PluginTask {
-    LoadPreset(String),
+    /// Load the preset at this index of the factory list.
+    LoadPreset(usize),
     /// Apply a host state load (preset menu, A/B, undo) to the running engine.
     RestoreHostState,
     /// Combined task: create new samplers at the given factor, then reload the
     /// preset so time-based stages are rebuilt at the correct effective rate.
     ChangeOversamplingAndReload {
         factor: u32,
-        preset_name: Option<String>,
+        preset_idx: Option<usize>,
     },
     /// Report a problem detected on the audio thread. The audio thread only
     /// hands over a `&'static str` (no formatting, no allocation); the logging
@@ -539,7 +543,7 @@ fn load_preset_task(
     handle: &EngineHandle,
     shared: &SharedState,
     params: &RustortionParams,
-    name: &str,
+    preset_idx: usize,
 ) {
     if host_load_pending(
         params.chain_state.generation(),
@@ -548,6 +552,14 @@ fn load_preset_task(
         return;
     }
     let mgr = shared.preset_manager.lock().ok().and_then(|g| g.clone());
+    // `preset_names`, which `process()` indexed, is built from this same list.
+    let Some(name) = mgr
+        .as_deref()
+        .and_then(|m| m.get_presets().get(preset_idx))
+        .map(|p| p.name.clone())
+    else {
+        return;
+    };
     let loader = shared.ir_loader.lock().ok().and_then(|g| g.clone());
     let sample_rate = f32::from_bits(shared.sample_rate.load(Ordering::Relaxed));
     let os_factor = shared.active_oversampling.load(Ordering::Relaxed);
@@ -557,7 +569,7 @@ fn load_preset_task(
         loader.as_deref(),
         sample_rate,
         os_factor,
-        name,
+        &name,
         &params.ir_name,
     );
 }
@@ -586,7 +598,6 @@ impl RustortionPlugin {
     ///
     /// The load costs one atomic load and a compare per block. Its own `preset_idx`
     /// must not also queue `LoadPreset`, which would reload the preset over it.
-    #[allow(clippy::cast_sign_loss)]
     fn queue_state_tasks(&mut self, context: &impl ProcessContext<Self>) {
         let generation = self.params.chain_state.generation();
         let idx = self.params.preset_idx.value();
@@ -600,8 +611,10 @@ impl RustortionPlugin {
                 context.execute_background(PluginTask::RestoreHostState);
             }
             BlockAction::LoadPreset => {
-                if let Some(name) = self.preset_names.get(idx as usize) {
-                    context.execute_background(PluginTask::LoadPreset(name.clone()));
+                if let Ok(i) = usize::try_from(idx)
+                    && i < self.preset_names.len()
+                {
+                    context.execute_background(PluginTask::LoadPreset(i));
                 }
             }
             BlockAction::Nothing => {}
@@ -895,6 +908,8 @@ impl RustortionPlugin {
         context: &impl ActivateContext<Self>,
         load: impl FnOnce(&mut Self),
     ) -> bool {
+        // Build the Triode table here, not on first use inside `process()`. Idempotent.
+        rustortion_core::amp::stages::clipper::init();
         // Before `install_engine` overwrites the config the memory is keyed by.
         self.remember_fifo();
         if !self.install_engine(buffer_config) {
@@ -994,12 +1009,9 @@ impl Plugin for RustortionPlugin {
                 PluginTask::LogRuntimeIssue(_) | PluginTask::LogOversamplingMode { .. } => {
                     unreachable!("handled above")
                 }
-                PluginTask::LoadPreset(name) => load_preset_task(&handle, &shared, &params, &name),
+                PluginTask::LoadPreset(idx) => load_preset_task(&handle, &shared, &params, idx),
                 PluginTask::RestoreHostState => restore_host_state(&handle, &shared, &params),
-                PluginTask::ChangeOversamplingAndReload {
-                    factor,
-                    preset_name,
-                } => {
+                PluginTask::ChangeOversamplingAndReload { factor, preset_idx } => {
                     let sample_rate = f32::from_bits(shared.sample_rate.load(Ordering::Relaxed));
                     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                     let sample_rate_usize = sample_rate as usize;
@@ -1023,8 +1035,8 @@ impl Plugin for RustortionPlugin {
                             let stages = shared.take_gui_stages().or_else(|| {
                                 shared.preset_manager.lock().ok().and_then(|g| {
                                     g.as_ref().and_then(|mgr| {
-                                        preset_name.as_deref().and_then(|name| {
-                                            mgr.get_preset_by_name(name).map(|p| p.stages.clone())
+                                        preset_idx.and_then(|i| {
+                                            mgr.get_presets().get(i).map(|p| p.stages.clone())
                                         })
                                     })
                                 })
@@ -1088,14 +1100,12 @@ impl Plugin for RustortionPlugin {
             .load(Ordering::Relaxed)
             .clamp(1, 16);
         if requested_os != self.active_oversampling {
-            #[allow(clippy::cast_sign_loss)]
-            let preset_name = self
-                .preset_names
-                .get(self.last_preset_idx as usize)
-                .cloned();
+            let preset_idx = usize::try_from(self.last_preset_idx)
+                .ok()
+                .filter(|&i| i < self.preset_names.len());
             context.execute_background(PluginTask::ChangeOversamplingAndReload {
                 factor: requested_os,
-                preset_name,
+                preset_idx,
             });
             self.active_oversampling = requested_os;
         }
@@ -1264,6 +1274,7 @@ mod tests {
     use rustortion_core::amp::stages::level::LevelConfig;
     use rustortion_ui::app::{SharedApp, UpdateResult};
     use rustortion_ui::messages::Message;
+    use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
 
@@ -1376,27 +1387,22 @@ mod tests {
     fn preset_load_yields_to_a_pending_host_load() {
         let (shared, params) = (activated_shared(), RustortionParams::default());
         let (_engine, handle, _rt_drop) = Engine::new_for_plugin(48_000, 64, None, 1.0).unwrap();
-        let preset = shared
-            .preset_manager
-            .lock()
-            .unwrap()
-            .as_deref()
-            .unwrap()
-            .get_presets()
+        let presets = factory::load_factory_presets();
+        let idx = presets
             .iter()
-            .find(|p| p.ir_name.is_some())
-            .cloned()
+            .position(|p| p.ir_name.is_some())
             .expect("a factory preset with a cabinet");
+        let preset = &presets[idx];
         *params.ir_name.lock().unwrap() = Some("Loaded".to_owned());
         host_load(&params, r#"[{"Level":{"gain":0.7}}]"#);
 
-        load_preset_task(&handle, &shared, &params, &preset.name);
+        load_preset_task(&handle, &shared, &params, idx);
         assert_eq!(saved_ir(&params).as_deref(), Some("Loaded"));
 
         shared
             .applied_generation
             .store(params.chain_state.generation(), Ordering::Release);
-        load_preset_task(&handle, &shared, &params, &preset.name);
+        load_preset_task(&handle, &shared, &params, idx);
         assert_eq!(saved_ir(&params), preset.ir_name);
     }
 
@@ -1464,17 +1470,31 @@ mod tests {
         fn set_current_voice_capacity(&self, _capacity: u32) {}
     }
 
-    /// Records every latency `process` re-reports.
+    /// Records every latency `process` re-reports and every background task it queues.
     struct ProcessProbe {
         transport: Transport,
         latencies: RefCell<Vec<u32>>,
+        tasks: RefCell<Vec<PluginTask>>,
+    }
+
+    impl ProcessProbe {
+        /// Pre-sized so recording inside `process` never allocates.
+        fn new() -> Self {
+            Self {
+                transport: Transport::new(SR),
+                latencies: RefCell::new(Vec::with_capacity(64)),
+                tasks: RefCell::new(Vec::with_capacity(256)),
+            }
+        }
     }
 
     impl ProcessContext<RustortionPlugin> for ProcessProbe {
         fn plugin_api(&self) -> PluginApi {
             PluginApi::Clap
         }
-        fn execute_background(&self, _task: PluginTask) {}
+        fn execute_background(&self, task: PluginTask) {
+            self.tasks.borrow_mut().push(task);
+        }
         fn execute_gui(&self, _task: PluginTask) {}
         fn transport(&self) -> &Transport {
             &self.transport
@@ -1524,27 +1544,37 @@ mod tests {
         };
         let probe = ActivateProbe::default();
         assert!(plugin.activate_with(&config, &probe, |p| {
-            let manager =
-                rustortion_core::preset::Manager::new_from_presets(factory::load_factory_presets());
+            let presets = factory::load_factory_presets();
+            p.preset_names = presets.iter().map(|preset| preset.name.clone()).collect();
+            let manager = rustortion_core::preset::Manager::new_from_presets(presets);
             *p.shared.preset_manager.lock().unwrap() = Some(Arc::new(manager));
         }));
         plugin.reset();
         probe.latency.get().expect("activate must report a latency")
     }
 
-    /// Run `blocks` stereo host blocks of `len` frames; returns every latency re-reported.
-    fn process_blocks(plugin: &mut RustortionPlugin, len: usize, blocks: usize) -> Vec<u32> {
-        let mut probe = ProcessProbe {
-            transport: Transport::new(SR),
-            latencies: RefCell::new(Vec::new()),
-        };
-        let mut channels = vec![vec![0.1_f32; len]; 2];
-        for _ in 0..blocks {
+    /// A host running stereo blocks of `len` frames through one plugin.
+    struct Host {
+        probe: ProcessProbe,
+        channels: Vec<Vec<f32>>,
+    }
+
+    impl Host {
+        fn new(len: usize) -> Self {
+            Self {
+                probe: ProcessProbe::new(),
+                channels: vec![vec![0.1_f32; len]; 2],
+            }
+        }
+
+        /// One block; returns the heap operations `process` made.
+        fn block(&mut self, plugin: &mut RustortionPlugin) -> u32 {
+            let len = self.channels[0].len();
             let mut buffer = Buffer::default();
             // SAFETY: both slices are `len` long and outlive `buffer`.
             unsafe {
                 buffer.set_slices(len, |slices| {
-                    let (left, right) = channels.split_at_mut(1);
+                    let (left, right) = self.channels.split_at_mut(1);
                     *slices = vec![&mut left[0][..], &mut right[0][..]];
                 });
             }
@@ -1552,9 +1582,132 @@ mod tests {
                 inputs: &mut [],
                 outputs: &mut [],
             };
-            plugin.process(&mut buffer, &mut aux, &mut probe);
+            let probe = &mut self.probe;
+            heap_ops(|| {
+                plugin.process(&mut buffer, &mut aux, probe);
+            })
         }
-        probe.latencies.into_inner()
+
+        /// The tasks queued since the last call, keeping the probe's capacity.
+        fn take_tasks(&self) -> Vec<PluginTask> {
+            self.probe.tasks.borrow_mut().drain(..).collect()
+        }
+    }
+
+    /// Run `blocks` stereo host blocks of `len` frames; returns every latency re-reported.
+    fn process_blocks(plugin: &mut RustortionPlugin, len: usize, blocks: usize) -> Vec<u32> {
+        let mut host = Host::new(len);
+        for _ in 0..blocks {
+            host.block(plugin);
+        }
+        host.probe.latencies.into_inner()
+    }
+
+    // --- Heap accounting for the audio-thread checks ---
+
+    /// Counts heap allocations and frees on the current thread while counting is on.
+    struct CountingAlloc;
+
+    thread_local! {
+        static COUNTING: Cell<bool> = const { Cell::new(false) };
+        static HEAP_OPS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    fn note_heap_op() {
+        // `try_with`: the allocator also runs while thread-locals are torn down.
+        let _ = COUNTING.try_with(|on| {
+            if on.get() {
+                HEAP_OPS.with(|n| n.set(n.get() + 1));
+            }
+        });
+    }
+
+    // SAFETY: every call forwards unchanged to `System`; the counting touches only
+    // const-initialised thread-locals, which never allocate.
+    unsafe impl GlobalAlloc for CountingAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            note_heap_op();
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            note_heap_op();
+            unsafe { System.alloc_zeroed(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            note_heap_op();
+            unsafe { System.dealloc(ptr, layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            note_heap_op();
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: CountingAlloc = CountingAlloc;
+
+    /// Heap allocations and frees `f` makes on this thread.
+    fn heap_ops(f: impl FnOnce()) -> u32 {
+        HEAP_OPS.with(|n| n.set(0));
+        COUNTING.with(|on| on.set(true));
+        f();
+        COUNTING.with(|on| on.set(false));
+        HEAP_OPS.with(Cell::get)
+    }
+
+    /// Set a host param as the wrapper does on a host change (atomic stores only).
+    fn host_sets<P: nice_plug::params::InternalParamMut>(param: &P, value: P::Plain) {
+        // SAFETY: the setter only stores atomics; no wrapper is running alongside.
+        unsafe {
+            param._internal_set_plain_value(value);
+        }
+    }
+
+    // --- QF-3 item 2: `process()` neither allocates nor lazily initialises ---
+
+    #[test]
+    fn host_preset_change_queues_its_load_without_allocating() {
+        let mut plugin = plugin_with_params(0, 0);
+        activate_at(&mut plugin, 512);
+        let mut host = Host::new(512);
+        host.block(&mut plugin);
+        host.take_tasks();
+
+        host_sets(&plugin.params.preset_idx, 1);
+        assert_eq!(host.block(&mut plugin), 0, "preset change allocated");
+        let tasks = host.take_tasks();
+        assert!(
+            matches!(tasks[..], [PluginTask::LoadPreset(1)]),
+            "{tasks:?}"
+        );
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn oversampling_change_queues_its_reload_without_allocating() {
+        let mut plugin = plugin_with_params(0, 0);
+        activate_at(&mut plugin, 512);
+        let mut host = Host::new(512);
+        host.block(&mut plugin);
+        host.take_tasks();
+
+        plugin
+            .shared
+            .requested_oversampling
+            .store(2, Ordering::Relaxed);
+        assert_eq!(host.block(&mut plugin), 0, "oversampling change allocated");
+        let tasks = host.take_tasks();
+        assert!(
+            matches!(
+                tasks[..],
+                [PluginTask::ChangeOversamplingAndReload {
+                    factor: 2,
+                    preset_idx: Some(0)
+                }]
+            ),
+            "{tasks:?}"
+        );
+        plugin.deactivate();
     }
 
     fn engine_fifo_engaged(plugin: &RustortionPlugin) -> bool {
