@@ -290,6 +290,69 @@ mod variable_block_and_guards {
         }
     }
 
+    /// Engaging up front (a plugin reactivating at a config whose FIFO had engaged)
+    /// reports the same figure a ragged block would, before any audio.
+    #[test]
+    fn engage_fifo_reports_the_engaged_latency_before_any_block() {
+        let (mut engine, _handle, _rx) =
+            Engine::new_for_plugin(SR, MAX_BLOCK, None, 2.0).expect("engine should construct");
+        assert_eq!(engine.oversample_factor(), 2.0);
+        assert!(!engine.fifo_engaged());
+
+        engine.engage_fifo();
+        assert!(engine.fifo_engaged());
+        assert_eq!(
+            engine.latency_frames(),
+            640,
+            "512 max block: 64 frames of resampler delay + a 576 frame prefill"
+        );
+
+        engine.engage_fifo();
+        assert_eq!(
+            engine.latency_frames(),
+            640,
+            "engaging twice must not add a prefill"
+        );
+
+        let (mut ragged, _h, _r) =
+            Engine::new_for_plugin(SR, MAX_BLOCK, None, 2.0).expect("engine should construct");
+        ragged.process(&[0.0; 100], &mut [0.0; 100]).unwrap();
+        assert_eq!(engine.latency_frames(), ragged.latency_frames());
+    }
+
+    /// A pre-engaged engine is correct from its first block: it produces exactly
+    /// what an engine engaged by a ragged first block produces.
+    #[test]
+    fn pre_engaged_fifo_matches_a_ragged_first_block() {
+        let build = || {
+            let (engine, handle, rx) =
+                Engine::new_for_plugin(SR, MAX_BLOCK, None, 4.0).expect("engine should construct");
+            let mut chain = AmplifierChain::new();
+            chain.add_stage(Box::new(LevelStage::new(0.5)));
+            handle.set_amp_chain(chain);
+            (engine, handle, rx)
+        };
+        let (mut pre, _h1, _r1) = build();
+        let (mut ragged, _h2, _r2) = build();
+        pre.engage_fifo();
+
+        let input = sine(12_000);
+        let out_pre = run_blocks(&mut pre, &input, 100);
+        let out_ragged = run_blocks(&mut ragged, &input, 100);
+
+        assert!(ragged.fifo_engaged());
+        assert_eq!(pre.latency_frames(), ragged.latency_frames());
+        let first_diff = out_pre
+            .iter()
+            .zip(&out_ragged)
+            .position(|(a, b)| a.to_bits() != b.to_bits());
+        assert_eq!(first_diff, None, "outputs must match sample for sample");
+        assert!(
+            out_pre.iter().any(|&s| s != 0.0),
+            "the comparison must carry audio"
+        );
+    }
+
     /// A `max_buffer_size` that is not a multiple of the chunk must engage the
     /// FIFO on the first block rather than misbehaving.
     #[test]
