@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nice_plug::context::gui::GuiContext;
 use nice_plug::editor::ResizeHint;
@@ -12,9 +12,10 @@ use nice_plug_iced::{
 };
 
 use crate::SharedState;
-use crate::backend::PluginBackend;
+use crate::backend::{PluginBackend, gains_match};
 use crate::params::RustortionParams;
 
+use rustortion_core::preset::{InputFilterConfig, Preset};
 use rustortion_ui::app::{SharedApp, UpdateResult};
 use rustortion_ui::backend::ParamBackend;
 use rustortion_ui::components::ir_cabinet_control::IrCabinetControl;
@@ -159,6 +160,8 @@ pub fn create(
 enum EditorMessage {
     Ui(Message),
     WindowResized,
+    /// The plugin may have changed what plays; see [`host_sync`].
+    HostSync,
 }
 
 struct PluginApp {
@@ -215,9 +218,12 @@ pub fn startup(
     // the IR loader, not the sample rate. All three are owned by the engine,
     // all three are replaced by a `deactivate()`/`activate()` cycle, and
     // this window outlives that cycle. `PluginBackend` resolves each of them
-    // from `SharedState` per call instead. `restored_preset_idx` is safe to
-    // read once: it is the DAW's restored value at open time, not engine
-    // state.
+    // from `SharedState` per call instead; `host_sync` follows later changes.
+
+    // The chain that plays and its revision in one read, then the preset index: a load
+    // landing in between moves the counters, and the next sync catches it.
+    let generation = params.chain_state.generation();
+    let (stored_stages, revision) = params.chain_state.get_with_revision();
     let restored_preset_idx = params.preset_idx.value();
 
     // Read the live IR parameters. These are what `process()` actually runs on —
@@ -240,12 +246,6 @@ pub fn startup(
     // the parameter already held.
     let mut ir_cabinet = IrCabinetControl::new(ir_bypassed, ir_gain);
     ir_cabinet.set_available_irs(available_irs);
-
-    // The chain the restore applied: the session or DAW-persisted chain if there is
-    // one, else the preset at `preset_idx` (as `restore_state` and `LoadPreset` do).
-    let stored_stages = shared_state
-        .take_gui_stages()
-        .or_else(|| backend.persisted_chain_state());
 
     // Determine which preset to load on editor open.
     // If DAW restored a saved preset index, use that; otherwise use the first preset.
@@ -285,6 +285,7 @@ pub fn startup(
         .unwrap_or_else(|| params.input_filters());
 
     let oversampling_factor = backend.oversampling_factor();
+    backend.adopt_view(generation, revision);
     SharedApp {
         backend,
         collapsed_stages: vec![false; stages.len()],
@@ -307,9 +308,88 @@ pub fn startup(
     }
 }
 
+/// The preset at `idx` in the editor's list.
+fn preset_at(handler: &PresetHandler, idx: i32) -> Option<Preset> {
+    let name = handler
+        .get_available_presets()
+        .get(usize::try_from(idx).ok()?)?;
+    handler.get_preset_by_name(name).cloned()
+}
+
+/// Input filters equal up to the host's cutoff rounding.
+fn filters_match(a: &InputFilterConfig, b: &InputFilterConfig) -> bool {
+    a.hp_enabled == b.hp_enabled
+        && a.lp_enabled == b.lp_enabled
+        && (a.hp_cutoff - b.hp_cutoff).abs() < 0.01
+        && (a.lp_cutoff - b.lp_cutoff).abs() < 0.01
+}
+
+/// Bring an open editor in line with what the plugin plays, telling the plugin nothing.
+///
+/// Cheap and idempotent: the chain is re-read only when its counters moved, and each
+/// control only when its value differs. A host param the GUI just wrote is left alone
+/// until the host echoes it (or [`crate::backend::PENDING_WRITE_TIMEOUT`] passes).
+pub fn host_sync(app: &mut SharedApp<PluginBackend>, now: Instant) {
+    let params = app.backend.params().clone();
+    let shared = app.backend.shared_state().clone();
+    let generation = params.chain_state.generation();
+    if app
+        .backend
+        .view_is_stale(generation, params.chain_state.revision())
+    {
+        let (chain, revision) = params.chain_state.get_with_revision();
+        let preset = preset_at(&app.preset_handler, params.preset_idx.value());
+        let preset_ir = preset.as_ref().and_then(|p| p.ir_name.clone());
+        app.show_stages(
+            chain
+                .or_else(|| preset.map(|p| p.stages))
+                .unwrap_or_default(),
+        );
+        app.ir_cabinet_control
+            .set_selected_ir(params.saved_ir_or(preset_ir));
+        app.backend.adopt_view(generation, revision);
+    }
+
+    let pending = app.backend.pending_writes(now);
+    let gain = params.ir_gain.value();
+    if !pending.ir_gain && !gains_match(gain, app.ir_cabinet_control.get_gain()) {
+        app.ir_cabinet_control.set_gain(gain);
+    }
+    let bypassed = params.ir_bypass.value();
+    if !pending.ir_bypass && bypassed != app.ir_cabinet_control.is_bypassed() {
+        app.ir_cabinet_control.set_bypassed(bypassed);
+    }
+    let idx = params.preset_idx.value();
+    if !pending.preset_idx
+        && usize::try_from(idx).ok() != app.preset_handler.selected_preset_index()
+        && let Some(preset) = preset_at(&app.preset_handler, idx)
+    {
+        app.preset_handler.load_preset_by_name(&preset.name);
+    }
+    // What the engine was last sent; nothing to follow while it is deactivated.
+    if let Some(pitch) = shared.applied_pitch()
+        && pitch != app.pitch_shift_control.get_semitones()
+    {
+        app.pitch_shift_control.set_semitones(pitch);
+    }
+    if let Some(filters) = shared.applied_filters()
+        && !filters_match(&filters, &app.input_filter_config)
+    {
+        app.input_filter_config = filters;
+    }
+}
+
 fn update(app: &mut PluginApp, message: EditorMessage) -> Task<EditorMessage> {
     let message = match message {
         EditorMessage::Ui(message) => message,
+        EditorMessage::HostSync => {
+            host_sync(&mut app.shared, Instant::now());
+            // Poll again next tick until every GUI write is echoed or timed out (bounded).
+            if app.shared.backend.has_pending_writes() {
+                app.shared.backend.shared_state().notify_editor();
+            }
+            return Task::none();
+        }
         EditorMessage::WindowResized => {
             app.ctx.sync_window_size();
             if let Ok(mut stored) = app.params.editor_size.lock()
@@ -353,6 +433,8 @@ fn subscription(app: &PluginApp) -> Subscription<EditorMessage> {
     Subscription::batch([
         app.shared.subscription().map(EditorMessage::Ui),
         iced::window_resized().map(|()| EditorMessage::WindowResized),
+        // Woken by host state loads, host param moves and background tasks (the notifier).
+        iced::poll_events().map(|()| EditorMessage::HostSync),
     ])
 }
 

@@ -75,10 +75,7 @@ impl<B: ParamBackend> SharedApp<B> {
                 }
             }
             Message::SetStages(stages) => {
-                self.collapsed_stages.resize(stages.len(), false);
-                self.stages = stages;
-                self.dirty_params.clear();
-                self.nam_browser.chain_edited(ChainEdit::Replaced);
+                self.show_stages(stages);
                 self.update_processor_chain();
                 self.backend.persist_chain_state(&self.stages);
             }
@@ -258,6 +255,15 @@ impl<B: ParamBackend> SharedApp<B> {
         }
 
         UpdateResult::Handled(Task::none())
+    }
+
+    /// Show `stages` as the chain without telling the backend (a chain the engine
+    /// already runs, such as one a plugin host loaded).
+    pub fn show_stages(&mut self, stages: Vec<StageConfig>) {
+        self.collapsed_stages.resize(stages.len(), false);
+        self.stages = stages;
+        self.dirty_params.clear();
+        self.nam_browser.chain_edited(ChainEdit::Replaced);
     }
 
     fn handle_nam(&mut self, msg: NamTabMessage) {
