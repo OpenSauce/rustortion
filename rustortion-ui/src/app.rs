@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 
-use iced::widget::{
-    button, checkbox, column, container, pick_list, row, scrollable, slider, space, text,
+use iced::widget::{button, checkbox, column, container, row, scrollable, slider, space, text};
+use iced::{
+    Alignment, Element, Length, Padding, Subscription, Task, keyboard, time, time::Duration,
 };
-use iced::{Alignment, Element, Length, Subscription, Task, keyboard, time, time::Duration};
 
 use crate::backend::{ExternalEvent, ParamBackend};
 use crate::components::ir_cabinet_control::IrCabinetControl;
@@ -13,8 +13,8 @@ use crate::components::nam_browser::{NamBrowser, NamViewContext};
 use crate::components::peak_meter::PeakMeterDisplay;
 use crate::components::pitch_shift_control::PitchShiftControl;
 use crate::components::widgets::common::{
-    PADDING_LARGE, PADDING_NORMAL, SPACING_NORMAL, SPACING_TIGHT, StageViewState,
-    TAB_BUTTON_PADDING, TEXT_SIZE_TAB, section_container, section_title,
+    HEADER_LEAD, SPACING_NORMAL, SPACING_TIGHT, StageViewState, TAB_BUTTON_PADDING, TEXT_SIZE_TAB,
+    section_container, section_title, styled_pick_list, text_button,
 };
 use crate::handlers::hotkey::HotkeyHandler;
 use crate::handlers::preset::PresetHandler;
@@ -25,6 +25,11 @@ use crate::stages::{
     view_stage_config,
 };
 use crate::tabs::Tab;
+use crate::theme::{
+    self, ColorTheme, GLYPH_SIZE, GUTTER, ICON_CELL, LABEL_COLUMN, ROW_HEIGHT, SCROLLBAR_INSET,
+    SCROLLBAR_WIDTH, SLIDER_HEIGHT, SPACE_S, SPACE_XS, STAGE_GAP, VALUE_COLUMN,
+};
+pub use crate::theme::{tab_active as tab_button_active, tab_inactive as tab_button_inactive};
 use crate::tr;
 use rustortion_core::amp::chain::DEFAULT_CHAIN_CAPACITY;
 use rustortion_core::amp::stages::nam::NamConfig;
@@ -59,9 +64,41 @@ pub struct SharedApp<B: ParamBackend> {
     /// Whether recording is active — set by standalone, displayed in header.
     pub is_recording: bool,
     pub nam_browser: NamBrowser,
+    /// The palette the GUI draws with (TH-1 adds the picker and its persistence).
+    pub theme: ColorTheme,
+}
+
+/// Rows outside a list stop this far short of the window's right padding, so they end on
+/// the same edge as the list, whose scrollbar sits in the gutter.
+const RIGHT_OF_LIST: f32 = GUTTER - SCROLLBAR_INSET;
+/// List content to its scrollbar: the content ends on the value edge plus the glyph overhang.
+const LIST_TO_SCROLLBAR: f32 = RIGHT_OF_LIST - SCROLLBAR_WIDTH - theme::GLYPH_OVERHANG;
+
+/// `content` ending on the list's right edge (see [`RIGHT_OF_LIST`]).
+fn on_list_edge<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(content)
+        .width(Length::Fill)
+        .padding(Padding {
+            right: RIGHT_OF_LIST,
+            ..Padding::ZERO
+        })
+        .into()
+}
+
+/// A tab's scrolling list: 4 px thumb in the gutter, no track.
+fn list<'a>(content: impl Into<Element<'a, Message>>) -> scrollable::Scrollable<'a, Message> {
+    scrollable(content)
+        .direction(theme::scrollbar(LIST_TO_SCROLLBAR))
+        .style(theme::scrollable)
+        .height(Length::Fill)
 }
 
 impl<B: ParamBackend> SharedApp<B> {
+    /// The iced theme both shells hand to iced.
+    pub fn iced_theme(&self) -> iced::Theme {
+        self.theme.theme()
+    }
+
     pub fn update(&mut self, message: Message) -> UpdateResult {
         match message {
             Message::TabSelected(tab) => {
@@ -397,23 +434,31 @@ impl<B: ParamBackend> SharedApp<B> {
         }
         footer = footer.push(signal_minimap);
 
+        // The right padding is the scrollbar's inset; rows outside lists add the rest.
         column![
-            header,
-            self.preset_handler
-                .view(!self.backend.capabilities().has_preset_management),
-            tab_bar,
+            on_list_edge(header),
+            on_list_edge(
+                self.preset_handler
+                    .view(!self.backend.capabilities().has_preset_management)
+            ),
+            on_list_edge(tab_bar),
             tab_content,
-            footer,
+            on_list_edge(footer),
         ]
         .spacing(SPACING_NORMAL)
-        .padding(PADDING_LARGE)
+        .padding(Padding {
+            top: GUTTER,
+            right: SCROLLBAR_INSET,
+            bottom: GUTTER,
+            left: GUTTER,
+        })
         .into()
     }
 
     fn view_header(&self) -> Element<'_, Message> {
         let caps = self.backend.capabilities();
 
-        let mut header_row = row![].spacing(SPACING_TIGHT).align_y(Alignment::Center);
+        let mut header_row = row![].spacing(SPACE_XS).align_y(Alignment::Center);
 
         if caps.has_peak_meter {
             header_row = header_row.push(self.peak_meter_display.view());
@@ -423,47 +468,45 @@ impl<B: ParamBackend> SharedApp<B> {
         // Standalone-only buttons are guarded by capabilities
         if caps.has_midi_config {
             header_row = header_row
-                .push(
-                    button(tr!(hotkeys))
-                        .on_press(Message::Hotkey(HotkeyMessage::Open))
-                        .style(iced::widget::button::secondary),
-                )
-                .push(
-                    button(tr!(midi))
-                        .on_press(Message::Midi(crate::messages::MidiMessage::Open))
-                        .style(iced::widget::button::secondary),
-                );
+                .push(text_button(
+                    text(tr!(hotkeys)),
+                    Some(Message::Hotkey(HotkeyMessage::Open)),
+                ))
+                .push(text_button(
+                    text(tr!(midi)),
+                    Some(Message::Midi(crate::messages::MidiMessage::Open)),
+                ));
         }
         if caps.has_tuner {
-            header_row = header_row.push(
-                button(tr!(tuner))
-                    .on_press(Message::Tuner(crate::messages::TunerMessage::Toggle))
-                    .style(iced::widget::button::secondary),
-            );
+            header_row = header_row.push(text_button(
+                text(tr!(tuner)),
+                Some(Message::Tuner(crate::messages::TunerMessage::Toggle)),
+            ));
         }
         if caps.has_settings_dialog {
-            header_row = header_row.push(
-                button(tr!(settings))
-                    .on_press(Message::Settings(crate::messages::SettingsMessage::Open)),
-            );
+            header_row = header_row.push(text_button(
+                text(tr!(settings)),
+                Some(Message::Settings(crate::messages::SettingsMessage::Open)),
+            ));
         }
 
         if caps.has_recorder {
-            let record_button = if self.is_recording {
-                button(text(tr!(stop_recording)))
-                    .on_press(Message::StopRecording)
-                    .style(iced::widget::button::danger)
+            // A red dot to start; a red square and red words while recording.
+            let (mark, label, message) = if self.is_recording {
+                ("\u{25a0}", tr!(stop_recording), Message::StopRecording)
             } else {
-                button(text(tr!(start_recording)))
-                    .on_press(Message::StartRecording)
-                    .style(iced::widget::button::success)
+                ("\u{25cf}", tr!(start_recording), Message::StartRecording)
             };
-            header_row = header_row.push(record_button);
+            let mut label = text(label).wrapping(text::Wrapping::None);
             if self.is_recording {
-                header_row =
-                    header_row.push(text(tr!(recording)).style(|_| iced::widget::text::Style {
-                        color: Some(crate::components::widgets::common::COLOR_ERROR),
-                    }));
+                label = label.style(theme::text_danger);
+            }
+            let content = row![text(mark).style(theme::text_danger), label]
+                .spacing(SPACE_S)
+                .align_y(Alignment::Center);
+            header_row = header_row.push(text_button(content, Some(message)));
+            if self.is_recording {
+                header_row = header_row.push(text(tr!(recording)).style(theme::text_danger));
             }
         }
 
@@ -521,7 +564,7 @@ impl<B: ParamBackend> SharedApp<B> {
 
         let collapse_toggle = self.view_collapse_toggle(category);
 
-        let mut stage_col = column![].width(Length::Fill).spacing(SPACING_TIGHT);
+        let mut stage_col = column![].width(Length::Fill).spacing(STAGE_GAP);
         for (pos, &abs_idx) in category_indices.iter().enumerate() {
             let is_collapsed = self.collapsed_stages.get(abs_idx).copied().unwrap_or(false);
             let can_move_up = pos > 0;
@@ -535,6 +578,7 @@ impl<B: ParamBackend> SharedApp<B> {
                     can_move_up,
                     can_move_down,
                     bypassed,
+                    theme: self.theme,
                 },
             ));
         }
@@ -542,11 +586,11 @@ impl<B: ParamBackend> SharedApp<B> {
         let add_bar = self.view_add_stage_bar(category);
 
         let content = column![
-            collapse_toggle,
-            scrollable(stage_col.padding(PADDING_NORMAL)).height(Length::Fill),
-            add_bar,
+            on_list_edge(collapse_toggle),
+            list(stage_col),
+            on_list_edge(add_bar),
         ]
-        .spacing(SPACING_TIGHT);
+        .spacing(SPACE_XS);
 
         view_tab_panel(content.into())
     }
@@ -564,16 +608,34 @@ impl<B: ParamBackend> SharedApp<B> {
                 .filter(|(_, s)| s.category() == category && !matches!(s, StageConfig::Nam(_)))
                 .all(|(i, _)| self.collapsed_stages.get(i).copied().unwrap_or(false));
 
-        let label = if all_collapsed {
-            format!("\u{25bc} {}", tr!(expand_all))
+        let (caret, label) = if all_collapsed {
+            ("\u{203a}", tr!(expand_all))
         } else {
-            format!("\u{25b6} {}", tr!(collapse_all))
+            ("\u{2304}", tr!(collapse_all))
         };
 
+        // On the header grid: the caret in the collapse cell, the words on the title edge.
+        let content = row![
+            text(caret)
+                .size(GLYPH_SIZE)
+                .style(theme::text_meta)
+                .width(ICON_CELL)
+                .align_x(Alignment::Center),
+            space().width(ICON_CELL + SPACE_S),
+            text(label),
+        ]
+        .align_y(Alignment::Center);
         row![
-            button(text(label))
-                .on_press(Message::ToggleAllStagesCollapse)
-                .style(iced::widget::button::secondary),
+            space().width(HEADER_LEAD),
+            button(content)
+                .padding(Padding {
+                    top: SPACE_XS,
+                    right: SPACE_S,
+                    bottom: SPACE_XS,
+                    left: 0.0,
+                })
+                .style(theme::text_button)
+                .on_press(Message::ToggleAllStagesCollapse),
         ]
         .into()
     }
@@ -589,8 +651,8 @@ impl<B: ParamBackend> SharedApp<B> {
         // Disable "Add Stage" once the chain hits its capacity cap.
         let add_msg = (self.stages.len() < DEFAULT_CHAIN_CAPACITY).then_some(Message::AddStage);
         row![
-            pick_list(available_types, selected, Message::StageTypeSelected),
-            button(tr!(add_stage)).on_press_maybe(add_msg),
+            styled_pick_list(available_types, selected, Message::StageTypeSelected),
+            text_button(text(format!("+ {}", tr!(add_stage))), add_msg),
         ]
         .spacing(SPACING_NORMAL)
         .align_y(Alignment::Center)
@@ -606,16 +668,11 @@ impl<B: ParamBackend> SharedApp<B> {
             ir_bypassed: self.ir_cabinet_control.is_bypassed(),
             chain_full: self.stages.len() >= DEFAULT_CHAIN_CAPACITY,
         };
-        view_tab_panel(self.nam_browser.view(&ctx))
+        view_tab_panel(on_list_edge(self.nam_browser.view(&ctx)))
     }
 
     fn view_cabinet_tab(&self) -> Element<'_, Message> {
-        let content = scrollable(
-            column![self.ir_cabinet_control.view()]
-                .width(Length::Fill)
-                .padding(PADDING_NORMAL),
-        )
-        .height(Length::Fill);
+        let content = list(column![self.ir_cabinet_control.view()].width(Length::Fill));
 
         view_tab_panel(content.into())
     }
@@ -624,24 +681,28 @@ impl<B: ParamBackend> SharedApp<B> {
         let hp_section = column![
             checkbox(self.input_filter_config.hp_enabled)
                 .label(tr!(highpass))
-                .on_toggle(Message::InputFilterHighpassToggle),
+                .on_toggle(Message::InputFilterHighpassToggle)
+                .style(theme::checkbox),
             row![
-                text(tr!(cutoff)).width(Length::FillPortion(3)),
+                text(tr!(cutoff)).width(LABEL_COLUMN),
                 slider(
                     0.0..=1000.0,
                     self.input_filter_config.hp_cutoff,
                     Message::InputFilterHighpassCutoff
                 )
-                .width(Length::FillPortion(5))
-                .step(1.0_f32),
+                .width(Length::Fill)
+                .height(SLIDER_HEIGHT)
+                .step(1.0_f32)
+                .style(theme::slider),
                 text(format!(
                     "{:.0} {}",
                     self.input_filter_config.hp_cutoff,
                     tr!(hz)
                 ))
-                .width(Length::FillPortion(2)),
+                .width(VALUE_COLUMN)
+                .align_x(Alignment::End),
             ]
-            .spacing(SPACING_NORMAL)
+            .height(ROW_HEIGHT)
             .align_y(Alignment::Center),
         ]
         .spacing(SPACING_TIGHT);
@@ -649,24 +710,28 @@ impl<B: ParamBackend> SharedApp<B> {
         let lp_section = column![
             checkbox(self.input_filter_config.lp_enabled)
                 .label(tr!(lowpass))
-                .on_toggle(Message::InputFilterLowpassToggle),
+                .on_toggle(Message::InputFilterLowpassToggle)
+                .style(theme::checkbox),
             row![
-                text(tr!(cutoff)).width(Length::FillPortion(3)),
+                text(tr!(cutoff)).width(LABEL_COLUMN),
                 slider(
                     1000.0..=20000.0,
                     self.input_filter_config.lp_cutoff,
                     Message::InputFilterLowpassCutoff
                 )
-                .width(Length::FillPortion(5))
-                .step(1.0_f32),
+                .width(Length::Fill)
+                .height(SLIDER_HEIGHT)
+                .step(1.0_f32)
+                .style(theme::slider),
                 text(format!(
                     "{:.0} {}",
                     self.input_filter_config.lp_cutoff,
                     tr!(hz)
                 ))
-                .width(Length::FillPortion(2)),
+                .width(VALUE_COLUMN)
+                .align_x(Alignment::End),
             ]
-            .spacing(SPACING_NORMAL)
+            .height(ROW_HEIGHT)
             .align_y(Alignment::Center),
         ]
         .spacing(SPACING_TIGHT);
@@ -691,7 +756,7 @@ impl<B: ParamBackend> SharedApp<B> {
             column![
                 section_title(tr!(oversampling_factor)),
                 row![
-                    pick_list(
+                    styled_pick_list(
                         oversampling_factors,
                         Some(self.oversampling_factor),
                         Message::OversamplingChanged,
@@ -705,12 +770,10 @@ impl<B: ParamBackend> SharedApp<B> {
             .into(),
         );
 
-        let content = scrollable(
+        let content = list(
             column![input_filters_section, pitch_section, oversampling_section,]
-                .spacing(SPACING_NORMAL)
-                .padding(PADDING_NORMAL),
-        )
-        .height(Length::Fill);
+                .spacing(theme::SPACE_L),
+        );
 
         view_tab_panel(content.into())
     }
@@ -800,52 +863,6 @@ pub fn view_tab_panel(content: Element<'_, Message>) -> Element<'_, Message> {
         .width(Length::Fill)
         .height(Length::FillPortion(9))
         .into()
-}
-
-pub fn tab_button_active(
-    theme: &iced::Theme,
-    _status: iced::widget::button::Status,
-) -> iced::widget::button::Style {
-    let palette = theme.palette();
-    iced::widget::button::Style {
-        text_color: palette.text,
-        background: Some(iced::Background::Color(iced::Color::from_rgba(
-            palette.primary.r,
-            palette.primary.g,
-            palette.primary.b,
-            0.3,
-        ))),
-        border: iced::Border {
-            color: palette.primary,
-            width: 0.0,
-            radius: 0.0.into(),
-        },
-        ..iced::widget::button::Style::default()
-    }
-}
-
-pub fn tab_button_inactive(
-    theme: &iced::Theme,
-    status: iced::widget::button::Status,
-) -> iced::widget::button::Style {
-    let palette = theme.palette();
-    let bg_alpha = if matches!(status, iced::widget::button::Status::Hovered) {
-        0.15
-    } else {
-        0.05
-    };
-    iced::widget::button::Style {
-        text_color: iced::Color::from_rgba(palette.text.r, palette.text.g, palette.text.b, 0.6),
-        background: Some(iced::Background::Color(iced::Color::from_rgba(
-            1.0, 1.0, 1.0, bg_alpha,
-        ))),
-        border: iced::Border {
-            color: iced::Color::TRANSPARENT,
-            width: 0.0,
-            radius: 0.0.into(),
-        },
-        ..iced::widget::button::Style::default()
-    }
 }
 
 #[cfg(test)]
@@ -946,6 +963,7 @@ mod tests {
             oversampling_factor: 1,
             is_recording: false,
             nam_browser: NamBrowser::default(),
+            theme: ColorTheme::default(),
         }
     }
 

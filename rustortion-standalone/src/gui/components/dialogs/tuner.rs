@@ -1,15 +1,13 @@
 use iced::widget::{column, container, row, rule, space, text};
-use iced::{Alignment, Color, Element, Length};
+use iced::{Alignment, Element, Length};
 
 use crate::tr;
 use rustortion_core::tuner::TunerInfo;
 use rustortion_ui::components::dialogs::common::{dialog_container, dialog_title_row};
 use rustortion_ui::components::dialogs::{DIALOG_CONTENT_PADDING, DIALOG_CONTENT_SPACING};
-use rustortion_ui::components::widgets::common::{
-    COLOR_ERROR, COLOR_INACTIVE, COLOR_MUTED, COLOR_SUBTLE, COLOR_SUCCESS, COLOR_WARNING,
-    SPACING_NORMAL, SPACING_TIGHT, TEXT_SIZE_INFO,
-};
+use rustortion_ui::components::widgets::common::{SPACING_NORMAL, SPACING_TIGHT, TEXT_SIZE_INFO};
 use rustortion_ui::messages::TunerMessage;
+use rustortion_ui::theme;
 
 pub struct TunerDisplay {
     info: TunerInfo,
@@ -55,21 +53,13 @@ impl TunerDisplay {
         let title_row = dialog_title_row(tr!(tuner_title), TunerMessage::Toggle);
 
         let note_display = if let Some(ref note) = self.info.note {
-            text(note)
-                .size(96)
-                .style(move |_: &iced::Theme| iced::widget::text::Style {
-                    color: Some(if self.info.in_tune {
-                        COLOR_SUCCESS
-                    } else {
-                        Color::from_rgb(0.9, 0.9, 0.9)
-                    }),
-                })
+            text(note).size(96).style(if self.info.in_tune {
+                theme::text_success
+            } else {
+                theme::text_title
+            })
         } else {
-            text("--")
-                .size(96)
-                .style(|_: &iced::Theme| iced::widget::text::Style {
-                    color: Some(COLOR_INACTIVE),
-                })
+            text("--").size(96).style(theme::text_disabled)
         };
 
         let freq_text = if let Some(freq) = self.info.frequency {
@@ -78,33 +68,18 @@ impl TunerDisplay {
             format!("--.- {}", tr!(hz))
         };
 
-        let freq_display =
-            text(freq_text)
-                .size(20)
-                .style(|_: &iced::Theme| iced::widget::text::Style {
-                    color: Some(COLOR_SUBTLE),
-                });
+        let freq_display = text(freq_text).size(20).style(theme::text_meta);
 
         let cents_indicator = self.cents_display();
 
         let status_text = if self.info.in_tune {
             text(format!("{} \u{2713}", tr!(in_tune)))
                 .size(24)
-                .style(|_: &iced::Theme| iced::widget::text::Style {
-                    color: Some(COLOR_SUCCESS),
-                })
+                .style(theme::text_success)
         } else if self.info.cents_off.is_some() {
-            text(tr!(adjust))
-                .size(20)
-                .style(|_: &iced::Theme| iced::widget::text::Style {
-                    color: Some(COLOR_WARNING),
-                })
+            text(tr!(adjust)).size(20).style(theme::text_warning)
         } else {
-            text(tr!(play_a_note))
-                .size(20)
-                .style(|_: &iced::Theme| iced::widget::text::Style {
-                    color: Some(COLOR_MUTED),
-                })
+            text(tr!(play_a_note)).size(20).style(theme::text_meta)
         };
 
         let tuner_display = column![note_display, freq_display, cents_indicator, status_text,]
@@ -117,11 +92,15 @@ impl TunerDisplay {
             .center_x(Length::Fill)
             .center_y(Length::Fill);
 
-        let dialog_content = column![title_row, rule::horizontal(1), tuner_centered,]
-            .spacing(DIALOG_CONTENT_SPACING)
-            .padding(DIALOG_CONTENT_PADDING)
-            .width(Length::Fill)
-            .height(Length::Fill);
+        let dialog_content = column![
+            title_row,
+            rule::horizontal(1).style(theme::rule),
+            tuner_centered,
+        ]
+        .spacing(DIALOG_CONTENT_SPACING)
+        .padding(DIALOG_CONTENT_PADDING)
+        .width(Length::Fill)
+        .height(Length::Fill);
 
         Some(dialog_container(dialog_content.into()))
     }
@@ -147,36 +126,28 @@ impl TunerDisplay {
             };
 
             let color = if cents.abs() < 5.0 {
-                COLOR_SUCCESS
+                theme::text_success
             } else if cents.abs() < 20.0 {
-                Color::from_rgb(1.0, 0.8, 0.2) // Yellow
+                theme::text_warning
             } else {
-                COLOR_ERROR
+                theme::text_danger
             };
 
             let flat_label = format!("\u{266d} {}", tr!(flat));
             let sharp_label = format!("{} \u{266f}", tr!(sharp));
 
             column![
-                text(bar_str)
-                    .size(24)
-                    .style(move |_: &iced::Theme| iced::widget::text::Style { color: Some(color) }),
+                text(bar_str).size(24).style(color),
                 row![
                     text(flat_label)
                         .size(TEXT_SIZE_INFO)
-                        .style(|_: &iced::Theme| iced::widget::text::Style {
-                            color: Some(COLOR_MUTED),
-                        }),
+                        .style(theme::text_meta),
                     space::horizontal(),
-                    text(cents_text).size(22).style(move |_: &iced::Theme| {
-                        iced::widget::text::Style { color: Some(color) }
-                    }),
+                    text(cents_text).size(22).style(color),
                     space::horizontal(),
                     text(sharp_label)
                         .size(TEXT_SIZE_INFO)
-                        .style(|_: &iced::Theme| iced::widget::text::Style {
-                            color: Some(COLOR_MUTED),
-                        }),
+                        .style(theme::text_meta),
                 ]
                 .spacing(SPACING_NORMAL)
                 .width(Length::Fill)
@@ -186,16 +157,8 @@ impl TunerDisplay {
             .into()
         } else {
             column![
-                text("\u{2502}")
-                    .size(24)
-                    .style(|_: &iced::Theme| iced::widget::text::Style {
-                        color: Some(Color::from_rgb(0.3, 0.3, 0.3)),
-                    }),
-                text("--\u{00a2}")
-                    .size(22)
-                    .style(|_: &iced::Theme| iced::widget::text::Style {
-                        color: Some(COLOR_INACTIVE),
-                    }),
+                text("\u{2502}").size(24).style(theme::text_disabled),
+                text("--\u{00a2}").size(22).style(theme::text_disabled),
             ]
             .spacing(SPACING_TIGHT)
             .align_x(Alignment::Center)

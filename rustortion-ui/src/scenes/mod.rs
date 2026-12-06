@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use iced::widget::container;
-use iced::{Element, Font, Length, Size, Theme};
+use iced::{Element, Font, Length, Size};
 use rustortion_core::amp::stages::nam::NamConfig;
 use rustortion_core::ir::cabinet::DEFAULT_IR_GAIN;
 use rustortion_core::nam::{NamLoader, registry};
@@ -33,6 +33,7 @@ use crate::i18n::{self, Language};
 use crate::messages::Message;
 use crate::stages::{StageConfig, StageType};
 use crate::tabs::Tab;
+use crate::theme::ColorTheme;
 use backend::SceneBackend;
 
 /// The model the scene chain's NAM stage loads (a file under `src/scenes/nam/`).
@@ -61,6 +62,8 @@ pub struct Scene {
     pub scale: f32,
     /// Sent through `SharedApp::update`, in order, before drawing.
     pub messages: fn() -> Vec<Message>,
+    /// The palette the app is set to.
+    pub theme: ColorTheme,
 }
 
 impl Scene {
@@ -76,7 +79,13 @@ impl Scene {
             size: Size::new(width, height),
             scale: 1.0,
             messages,
+            theme: ColorTheme::DEFAULT,
         }
+    }
+
+    const fn with_theme(mut self, theme: ColorTheme) -> Self {
+        self.theme = theme;
+        self
     }
 
     /// The app this scene draws. A standalone app first takes one peak-meter poll, as its
@@ -88,6 +97,7 @@ impl Scene {
             Shell::Standalone => SceneBackend::standalone(),
         };
         let mut app = scene_app(backend);
+        app.theme = self.theme;
         if self.shell == Shell::Standalone {
             let _ = app.update(Message::PeakMeterUpdate);
         }
@@ -115,11 +125,6 @@ impl Scene {
             Shell::Plugin => Font::DEFAULT,
             Shell::Standalone => EMBEDDED_FONT,
         }
-    }
-
-    /// Both shells' `theme()` return this.
-    pub const fn theme(&self) -> Theme {
-        Theme::TokyoNight
     }
 }
 
@@ -153,6 +158,35 @@ pub fn all() -> Vec<Scene> {
         Scene::new("standalone-nam-800x600", Standalone, (800.0, 600.0), || {
             tab(Tab::Nam)
         }),
+        // K-4/K-5/K-6: collapsed Noise Gate, bypassed Preamp (with its pick list) and NAM row.
+        Scene::new(
+            "standalone-amp-bypassed-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || {
+                vec![
+                    Message::TabSelected(Tab::Amp),
+                    Message::ToggleStageCollapse(0),
+                    Message::ToggleStageBypass(1),
+                    Message::ToggleStageBypass(2),
+                ]
+            },
+        ),
+        // The same state in the Rail palette, to prove the switch (and to compare with DS-1).
+        Scene::new(
+            "standalone-amp-rail-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || {
+                vec![
+                    Message::TabSelected(Tab::Amp),
+                    Message::ToggleStageCollapse(0),
+                    Message::ToggleStageBypass(1),
+                    Message::ToggleStageBypass(2),
+                ]
+            },
+        )
+        .with_theme(ColorTheme::Rail),
     ]
 }
 
@@ -228,6 +262,7 @@ fn scene_app(backend: SceneBackend) -> SharedApp<SceneBackend> {
         input_filter_config: InputFilterConfig::default(),
         is_recording: false,
         nam_browser: NamBrowser::default(),
+        theme: ColorTheme::default(),
     }
 }
 
@@ -276,6 +311,19 @@ mod tests {
             standalone.preset_handler.selected_preset_name(),
             Some(SCENE_PRESET)
         );
+    }
+
+    #[test]
+    fn scenes_draw_tokyo_night_except_the_rail_one() {
+        for s in all() {
+            let expected = if s.id == "standalone-amp-rail-800x600" {
+                ColorTheme::Rail
+            } else {
+                ColorTheme::TokyoNight
+            };
+            assert_eq!(s.theme, expected, "{}", s.id);
+            assert_eq!(s.app().theme, expected, "{}", s.id);
+        }
     }
 
     #[test]

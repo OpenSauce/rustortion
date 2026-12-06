@@ -42,3 +42,4 @@ pub mod platform;
 pub mod scenes;
 pub mod stages;
 pub mod tabs;
+pub mod theme;

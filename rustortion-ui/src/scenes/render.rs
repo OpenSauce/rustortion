@@ -6,10 +6,10 @@
 //!
 //! Determinism choices:
 //! - backend forced to `tiny-skia` (CPU; `wgpu` output would depend on the GPU driver);
-//! - fonts ([`FontSet::Embedded`], the default): Inter is loaded, every face that came from
-//!   the system is removed and the generic sans-serif is Inter, so `Font::DEFAULT` (the
-//!   plugin's) and `Font::with_name("Inter")` (the standalone's) both draw Inter and a glyph
-//!   Inter lacks falls back only to the faces iced embeds (Fira Sans, Iced-Icons);
+//! - fonts ([`FontSet::Embedded`], the default): Inter and the Rustortion Icons subset are
+//!   loaded, every face that came from the system is removed and the generic sans-serif is
+//!   Inter, so `Font::DEFAULT` (the plugin's) and `Font::with_name("Inter")` (the
+//!   standalone's) both draw Inter and a glyph Inter lacks falls back only to embedded faces;
 //! - `UserInterface` built fresh per render, with one `RedrawRequested` pass before drawing;
 //! - the screenshot is taken while that `UserInterface` is alive: text reaches the renderer
 //!   as weak references to paragraphs owned by the widget tree, and tiny-skia skips any it
@@ -37,11 +37,11 @@ use iced_test::runtime::UserInterface;
 use iced_test::runtime::user_interface::Cache;
 
 use super::Scene;
-use crate::font::EMBEDDED_FONT_BYTES;
+use crate::font::{EMBEDDED_FONT_BYTES, ICON_FONT_BYTES};
 use crate::messages::Message;
 
-/// iced's default text size; widgets that set their own size are unaffected.
-const DEFAULT_TEXT_SIZE: Pixels = Pixels(16.0);
+/// The shells' default text size (the body size); widgets that set their own are unaffected.
+const DEFAULT_TEXT_SIZE: Pixels = Pixels(crate::theme::TYPE_BODY);
 /// The family name inside `assets/Inter-Regular.ttf`.
 const EMBEDDED_FAMILY: &str = "Inter";
 const BACKEND: &str = "tiny-skia";
@@ -136,12 +136,13 @@ pub fn render_with(scene: &Scene, fonts: FontSet) -> Result<Rendered, Error> {
         scene.size,
         scene.scale,
         scene.default_font(),
-        &scene.theme(),
+        &app.iced_theme(),
     )
 }
 
-/// Loads Inter into iced's global font system once; with [`FontSet::Embedded`] also drops
-/// every system face and points the generic sans-serif at Inter.
+/// Loads Inter and the icon font into iced's global font system once; with
+/// [`FontSet::Embedded`] also drops every system face and points the generic sans-serif at
+/// Inter.
 pub fn install_fonts(fonts: FontSet) -> Result<(), Error> {
     static INSTALLED: OnceLock<FontSet> = OnceLock::new();
     let installed = *INSTALLED.get_or_init(|| {
@@ -150,6 +151,7 @@ pub fn install_fonts(fonts: FontSet) -> Result<(), Error> {
             .unwrap_or_else(PoisonError::into_inner);
         // Bumps the font system version, so text laid out earlier is reshaped.
         system.load_font(Cow::Borrowed(EMBEDDED_FONT_BYTES));
+        system.load_font(Cow::Borrowed(ICON_FONT_BYTES));
         if fonts == FontSet::Embedded {
             let db = system.raw().db_mut();
             let from_system: Vec<fontdb::ID> = db
@@ -258,6 +260,7 @@ pub fn write_png(path: &Path, png: &[u8]) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::font::ICON_FONT;
     use crate::scenes::by_id;
 
     #[test]
@@ -304,5 +307,24 @@ mod tests {
                 installed: FontSet::Embedded
             })
         ));
+        // Inter and the icon font, and no system face.
+        let mut system = font_system()
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let db = system.raw().db();
+        let families: std::collections::HashSet<&str> = db
+            .faces()
+            .flat_map(|face| face.families.iter().map(|(name, _)| name.as_str()))
+            .collect();
+        assert!(families.contains(EMBEDDED_FAMILY), "{families:?}");
+        let iced::font::Family::Name(icons) = ICON_FONT.family else {
+            panic!("ICON_FONT names no family");
+        };
+        assert!(families.contains(icons), "{families:?}");
+        assert!(
+            db.faces()
+                .all(|face| matches!(face.source, fontdb::Source::Binary(_))),
+            "a system face survived"
+        );
     }
 }

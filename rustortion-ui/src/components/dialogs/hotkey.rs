@@ -10,6 +10,7 @@ use super::{DIALOG_CONTENT_PADDING, DIALOG_CONTENT_SPACING};
 use crate::components::widgets::common::{SPACING_NORMAL, TEXT_SIZE_SECTION_TITLE};
 use crate::hotkey::{HotkeyMapping, is_uncapturable_key, serialize_key, serialize_modifiers};
 use crate::messages::HotkeyMessage;
+use crate::theme;
 use crate::tr;
 
 /// State for the "learning" mode where we wait for a key press
@@ -167,11 +168,15 @@ impl HotkeyDialog {
         // Mappings section
         let mappings_section = self.mappings_section_view();
 
-        let dialog_content = column![title_row, rule::horizontal(1), mappings_section,]
-            .spacing(DIALOG_CONTENT_SPACING)
-            .padding(DIALOG_CONTENT_PADDING)
-            .width(Length::Fill)
-            .height(Length::Fill);
+        let dialog_content = column![
+            title_row,
+            rule::horizontal(1).style(theme::rule),
+            mappings_section,
+        ]
+        .spacing(DIALOG_CONTENT_SPACING)
+        .padding(DIALOG_CONTENT_PADDING)
+        .width(Length::Fill)
+        .height(Length::Fill);
 
         Some(dialog_container(dialog_content.into()))
     }
@@ -179,18 +184,16 @@ impl HotkeyDialog {
     fn mappings_section_view(&self) -> Element<'_, HotkeyMessage> {
         let header = iced::widget::text(tr!(hotkeys))
             .size(TEXT_SIZE_SECTION_TITLE)
-            .style(|theme: &iced::Theme| iced::widget::text::Style {
-                color: Some(theme.palette().text),
-            });
+            .style(theme::text_title);
 
         let add_button = if self.learning_state == LearningState::Idle {
             button(tr!(add_mapping))
                 .on_press(HotkeyMessage::StartLearning)
-                .style(iced::widget::button::success)
+                .style(theme::text_button)
         } else {
             button(tr!(cancel))
                 .on_press(HotkeyMessage::CancelLearning)
-                .style(iced::widget::button::danger)
+                .style(theme::danger_button)
         };
 
         let learning_content: Element<'_, HotkeyMessage> = match &self.learning_state {

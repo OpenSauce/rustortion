@@ -4,6 +4,7 @@ use iced::{Alignment, Element, Length};
 use crate::messages::{Message, NamTabMessage};
 use crate::stages::StageConfig;
 use crate::tabs::{Tab, tab_for_stage};
+use crate::theme::{self, Palette};
 use rustortion_core::preset::InputFilterConfig;
 
 const fn stage_abbreviation(cfg: &StageConfig) -> &'static str {
@@ -23,74 +24,35 @@ const fn stage_abbreviation(cfg: &StageConfig) -> &'static str {
     }
 }
 
+/// Text blocks with no box: the open tab's stages bright, bypassed ones dim (DS-1 §0).
 fn block_style(
     is_active_tab: bool,
     bypassed: bool,
 ) -> impl Fn(&iced::Theme, iced::widget::button::Status) -> iced::widget::button::Style {
     move |theme: &iced::Theme, status| {
-        let palette = theme.palette();
-        let alpha = if bypassed { 0.5 } else { 1.0 };
-        let mut style = iced::widget::button::Style {
-            text_color: iced::Color::from_rgba(
-                palette.text.r,
-                palette.text.g,
-                palette.text.b,
-                alpha,
-            ),
-            border: iced::Border {
-                color: if is_active_tab {
-                    iced::Color::from_rgba(
-                        palette.primary.r,
-                        palette.primary.g,
-                        palette.primary.b,
-                        alpha,
-                    )
-                } else {
-                    iced::Color::from_rgba(1.0, 1.0, 1.0, 0.2 * alpha)
-                },
-                width: if is_active_tab { 2.0 } else { 1.0 },
-                radius: 4.0.into(),
-            },
-            background: Some(iced::Background::Color(if is_active_tab {
-                iced::Color::from_rgba(
-                    palette.primary.r,
-                    palette.primary.g,
-                    palette.primary.b,
-                    0.15 * alpha,
-                )
-            } else {
-                iced::Color::from_rgba(0.2, 0.2, 0.3, 0.3 * alpha)
-            })),
-            ..iced::widget::button::Style::default()
+        let p = Palette::of(theme);
+        let text_color = match (bypassed, is_active_tab) {
+            (true, _) => p.disabled,
+            (false, true) => p.title,
+            (false, false) => p.text,
         };
-
-        if !bypassed && matches!(status, iced::widget::button::Status::Hovered) {
-            style.background = Some(iced::Background::Color(iced::Color::from_rgba(
-                palette.primary.r,
-                palette.primary.g,
-                palette.primary.b,
-                0.25,
-            )));
+        let background = matches!(status, iced::widget::button::Status::Hovered)
+            .then_some(iced::Background::Color(p.field));
+        iced::widget::button::Style {
+            text_color,
+            background,
+            border: iced::Border::default().rounded(theme::RADIUS),
+            ..iced::widget::button::Style::default()
         }
-
-        style
     }
 }
 
 fn fixed_block_style(
-    _theme: &iced::Theme,
+    theme: &iced::Theme,
     _status: iced::widget::button::Status,
 ) -> iced::widget::button::Style {
     iced::widget::button::Style {
-        text_color: iced::Color::from_rgba(1.0, 1.0, 1.0, 0.5),
-        border: iced::Border {
-            color: iced::Color::from_rgba(1.0, 1.0, 1.0, 0.1),
-            width: 1.0,
-            radius: 4.0.into(),
-        },
-        background: Some(iced::Background::Color(iced::Color::from_rgba(
-            0.15, 0.15, 0.2, 0.3,
-        ))),
+        text_color: Palette::of(theme).meta,
         ..iced::widget::button::Style::default()
     }
 }

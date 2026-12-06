@@ -9,10 +9,11 @@ use rustortion_ui::components::dialogs::common::{
 };
 use rustortion_ui::components::dialogs::{DIALOG_CONTENT_PADDING, DIALOG_CONTENT_SPACING};
 use rustortion_ui::components::widgets::common::{
-    COLOR_SUBTLE, COLOR_SUCCESS, COLOR_WARNING, PADDING_NORMAL, SPACING_NORMAL, SPACING_TIGHT,
-    TEXT_SIZE_INFO, TEXT_SIZE_LABEL, TEXT_SIZE_SECTION_TITLE, TEXT_SIZE_SMALL,
+    PADDING_NORMAL, SPACING_NORMAL, SPACING_TIGHT, TEXT_BUTTON_PADDING, TEXT_SIZE_INFO,
+    TEXT_SIZE_LABEL, TEXT_SIZE_SECTION_TITLE, TEXT_SIZE_SMALL,
 };
 use rustortion_ui::messages::SettingsMessage;
+use rustortion_ui::theme;
 
 /// Actual JACK settings as reported by the server
 #[derive(Debug, Clone, Default)]
@@ -197,9 +198,7 @@ impl SettingsDialog {
             tr!(ms)
         ))
         .size(TEXT_SIZE_INFO)
-        .style(|_theme: &iced::Theme| iced::widget::text::Style {
-            color: Some(COLOR_SUBTLE),
-        });
+        .style(theme::text_meta);
 
         // NAM models directory + rescan (no restart required)
         let nam_section = column![
@@ -208,7 +207,10 @@ impl SettingsDialog {
                 text_input(tr!(nam_models_dir), &self.temp_nam_dir)
                     .on_input(SettingsMessage::NamDirChanged)
                     .width(Length::Fill),
-                button(tr!(nam_rescan_models)).on_press(SettingsMessage::RescanNamModels),
+                button(tr!(nam_rescan_models))
+                    .padding(TEXT_BUTTON_PADDING)
+                    .style(theme::text_button)
+                    .on_press(SettingsMessage::RescanNamModels),
             ]
             .spacing(SPACING_NORMAL)
             .align_y(Alignment::Center),
@@ -217,20 +219,23 @@ impl SettingsDialog {
 
         // Control buttons
         let controls = row![
-            button(tr!(refresh_ports)).on_press(SettingsMessage::RefreshPorts),
+            button(tr!(refresh_ports))
+                .padding(TEXT_BUTTON_PADDING)
+                .style(theme::text_button)
+                .on_press(SettingsMessage::RefreshPorts),
             space::horizontal(),
             button(tr!(apply))
                 .on_press(SettingsMessage::Apply)
-                .style(iced::widget::button::success),
+                .style(theme::text_button),
         ]
         .spacing(SPACING_NORMAL)
         .width(Length::Fill);
 
         let dialog_content = column![
             title_row,
-            rule::horizontal(1),
+            rule::horizontal(1).style(theme::rule),
             jack_status_section,
-            rule::horizontal(1),
+            rule::horizontal(1).style(theme::rule),
             row![
                 column![
                     language_section,
@@ -246,16 +251,14 @@ impl SettingsDialog {
                     latency_text,
                     text(tr!(changes_require_restart))
                         .size(TEXT_SIZE_SMALL)
-                        .style(|_: &iced::Theme| iced::widget::text::Style {
-                            color: Some(COLOR_WARNING),
-                        }),
+                        .style(theme::text_warning),
                 ]
                 .spacing(SPACING_NORMAL)
                 .padding(SPACING_TIGHT),
             ]
             .spacing(SPACING_NORMAL)
             .padding(SPACING_TIGHT),
-            rule::horizontal(1),
+            rule::horizontal(1).style(theme::rule),
             nam_section,
             controls,
         ]
@@ -271,9 +274,7 @@ impl SettingsDialog {
     fn jack_status_view(&self) -> Element<'static, SettingsMessage> {
         let header = text(tr!(jack_server_status))
             .size(TEXT_SIZE_SECTION_TITLE)
-            .style(|theme: &iced::Theme| iced::widget::text::Style {
-                color: Some(theme.palette().text),
-            });
+            .style(theme::text_title);
 
         // Check for mismatches between requested and actual
         let sample_rate_match =
@@ -282,15 +283,15 @@ impl SettingsDialog {
             self.jack_status.buffer_size == self.temp_settings.buffer_size as usize;
 
         let sample_rate_color = if sample_rate_match {
-            COLOR_SUCCESS
+            theme::text_success
         } else {
-            COLOR_WARNING
+            theme::text_warning
         };
 
         let buffer_size_color = if buffer_size_match {
-            COLOR_SUCCESS
+            theme::text_success
         } else {
-            COLOR_WARNING
+            theme::text_warning
         };
 
         let sample_rate_text = if sample_rate_match {
@@ -319,18 +320,14 @@ impl SettingsDialog {
 
         let sample_rate_row = row![
             text(tr!(sample_rate)).width(Length::Fixed(120.0)),
-            text(sample_rate_text).style(move |_: &iced::Theme| iced::widget::text::Style {
-                color: Some(sample_rate_color),
-            }),
+            text(sample_rate_text).style(sample_rate_color),
         ]
         .spacing(SPACING_NORMAL)
         .align_y(Alignment::Center);
 
         let buffer_size_row = row![
             text(tr!(buffer_size)).width(Length::Fixed(120.0)),
-            text(buffer_size_text).style(move |_: &iced::Theme| iced::widget::text::Style {
-                color: Some(buffer_size_color),
-            }),
+            text(buffer_size_text).style(buffer_size_color),
         ]
         .spacing(SPACING_NORMAL)
         .align_y(Alignment::Center);
@@ -338,9 +335,7 @@ impl SettingsDialog {
         let warning = if !sample_rate_match || !buffer_size_match {
             text(tr!(jack_different_settings))
                 .size(TEXT_SIZE_SMALL)
-                .style(|_: &iced::Theme| iced::widget::text::Style {
-                    color: Some(COLOR_WARNING),
-                })
+                .style(theme::text_warning)
         } else {
             text("")
         };

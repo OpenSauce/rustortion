@@ -1,12 +1,12 @@
-use iced::widget::{checkbox, column, pick_list, row, slider, text};
+use iced::widget::{checkbox, column, row, slider, text};
 use iced::{Alignment, Element, Length};
 use rustortion_core::ir::cabinet::{DEFAULT_IR_GAIN, IR_GAIN_MAX_DB, IR_GAIN_MIN_DB};
 
 use crate::components::widgets::common::{
-    COLOR_SUBTLE, COLOR_SUCCESS, COLOR_WARNING, SPACING_NORMAL, TEXT_SIZE_INFO, section_container,
-    section_title,
+    SPACING_NORMAL, TEXT_SIZE_INFO, labeled_picker, section_container, section_title,
 };
 use crate::messages::Message;
+use crate::theme::{self, LABEL_COLUMN, ROW_HEIGHT, SLIDER_HEIGHT, VALUE_COLUMN};
 use crate::tr;
 
 pub struct IrCabinetControl {
@@ -65,57 +65,51 @@ impl IrCabinetControl {
     }
 
     pub fn view(&self) -> Element<'static, Message> {
-        let ir_selector = row![
-            text(tr!(ir)).width(Length::Fixed(80.0)),
-            pick_list(
-                self.available_irs.clone(),
-                self.selected_ir.clone(),
-                Message::IrSelected
-            )
-            .width(Length::Fill),
-        ]
-        .spacing(SPACING_NORMAL)
-        .align_y(Alignment::Center);
+        let ir_selector = labeled_picker(
+            tr!(ir),
+            self.available_irs.clone(),
+            self.selected_ir.clone(),
+            Message::IrSelected,
+        );
 
         let bypass_control = checkbox(self.bypassed)
             .label(tr!(bypassed))
-            .on_toggle(Message::IrBypassed);
+            .on_toggle(Message::IrBypassed)
+            .style(theme::checkbox);
 
         // Shown in dB over the same range as the plugin's host parameter; 0 dB is unity.
         // `max(0.0)`: a negative gain from a hand-edited preset would otherwise show as NaN.
         let gain_db = (20.0 * self.gain.max(0.0).log10()).clamp(IR_GAIN_MIN_DB, IR_GAIN_MAX_DB);
         let gain_label = format!("{}:", tr!(level));
         let gain_control = row![
-            text(gain_label).width(Length::Fixed(80.0)),
+            text(gain_label).width(LABEL_COLUMN),
             slider(IR_GAIN_MIN_DB..=IR_GAIN_MAX_DB, gain_db, |db| {
                 Message::IrGainChanged(10.0_f32.powf(db / 20.0))
             })
-            .width(Length::FillPortion(7))
-            .step(0.5_f32),
-            text(format!("{gain_db:+.1} dB")).width(Length::FillPortion(2)),
+            .width(Length::Fill)
+            .height(SLIDER_HEIGHT)
+            .step(0.5_f32)
+            .style(theme::slider),
+            text(format!("{gain_db:+.1} dB"))
+                .width(VALUE_COLUMN)
+                .align_x(Alignment::End),
         ]
-        .spacing(SPACING_NORMAL)
+        .height(ROW_HEIGHT)
         .align_y(Alignment::Center);
 
         let status = if self.bypassed {
             let bypassed_status = format!("({})", tr!(bypassed));
             text(bypassed_status)
                 .size(TEXT_SIZE_INFO)
-                .style(|_| iced::widget::text::Style {
-                    color: Some(COLOR_SUBTLE),
-                })
+                .style(theme::text_meta)
         } else if let Some(ref ir_name) = self.selected_ir {
             text(format!("{} {}", tr!(active), ir_name))
                 .size(TEXT_SIZE_INFO)
-                .style(|_| iced::widget::text::Style {
-                    color: Some(COLOR_SUCCESS),
-                })
+                .style(theme::text_meta)
         } else {
             text(tr!(no_ir_loaded))
                 .size(TEXT_SIZE_INFO)
-                .style(|_| iced::widget::text::Style {
-                    color: Some(COLOR_WARNING),
-                })
+                .style(theme::text_warning)
         };
 
         let content = column![
