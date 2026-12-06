@@ -764,6 +764,45 @@ mod extras {
     }
 
     #[test]
+    fn pitch_shifter_process_block_does_not_allocate_on_any_input() {
+        // Noise yields a few hundred spectral peaks; one impulse (flat spectrum)
+        // makes nearly every bin a peak, the worst case for `peaks`' capacity.
+        use rustortion_core::audio::pitch_shifter::PitchShifter;
+
+        let mut seed = 0x1234_5678_u32;
+        let noise: Vec<f32> = (0..4096)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as f32 / (1u32 << 23) as f32 - 1.0
+            })
+            .collect();
+        let mut impulse = vec![0.0_f32; 4096];
+        impulse[0] = 1.0;
+
+        let mut cases = [
+            ("noise +7 st", PitchShifter::new(7.0), noise.clone()),
+            ("noise -1 st", PitchShifter::new(-1.0), noise),
+            ("impulse +7 st", PitchShifter::new(7.0), impulse),
+        ];
+
+        let violations: Vec<(&str, u32)> = cases
+            .iter_mut()
+            .map(|(name, shifter, buf)| {
+                let count = check_no_alloc(|| {
+                    for block in buf.chunks_mut(64) {
+                        shifter.process_block(block);
+                    }
+                });
+                (*name, count)
+            })
+            .collect();
+        assert!(
+            violations.iter().all(|&(_, count)| count == 0),
+            "PitchShifter::process_block allocated (case, count): {violations:?}"
+        );
+    }
+
+    #[test]
     fn recorder_record_block_does_not_allocate() {
         // Covers: Recorder::record_block called from Engine::process under
         // lightweight=false. The recorder reuses a pre-allocated buffer pool
