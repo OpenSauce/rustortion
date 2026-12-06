@@ -1,3 +1,4 @@
+use crate::math::MulAdd;
 use std::f32::consts::TAU;
 
 use serde::{Deserialize, Serialize};
@@ -94,7 +95,7 @@ impl TremoloStage {
         // Smooth depth to avoid zipper noise; the LFO output stays unsmoothed.
         self.depth_smoothed = self
             .depth_coeff
-            .mul_add(self.depth_smoothed, (1.0 - self.depth_coeff) * self.depth);
+            .madd(self.depth_smoothed, (1.0 - self.depth_coeff) * self.depth);
 
         let raw = (TAU * self.phase).sin();
 
@@ -105,8 +106,8 @@ impl TremoloStage {
 
         // Map [-1, 1] -> [0, 1], then to a gain in [1 - depth, 1]:
         //   gain = 1 - depth * (1 - m) = depth * (m - 1) + 1
-        let m = 0.5f32.mul_add(sharp, 0.5);
-        let gain = self.depth_smoothed.mul_add(m - 1.0, 1.0);
+        let m = 0.5f32.madd(sharp, 0.5);
+        let gain = self.depth_smoothed.madd(m - 1.0, 1.0);
 
         // Advance phase, wrapping to [0, 1).
         self.phase += self.rate_hz / self.sample_rate;

@@ -1,3 +1,4 @@
+use crate::math::MulAdd;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
@@ -54,7 +55,7 @@ impl ClipperType {
                 if driven >= 0.0 {
                     driven.tanh()
                 } else {
-                    0.7f32.mul_add(driven.tanh(), 0.3 * (driven / (1.0 + driven.abs())))
+                    0.7f32.madd(driven.tanh(), 0.3 * (driven / (1.0 + driven.abs())))
                 }
             }
 
@@ -70,7 +71,7 @@ impl ClipperType {
                     soft_clip
                 };
 
-                (1.0 - fold_amount).mul_add(soft_clip, fold_amount * folded)
+                (1.0 - fold_amount).madd(soft_clip, fold_amount * folded)
             }
 
             Self::Triode => TRIODE_TABLE.process(driven),
@@ -172,14 +173,14 @@ impl TubeTable {
         let p2 = table[(idx + 1).min(Self::SIZE - 1)];
         let p3 = table[(idx + 2).min(Self::SIZE - 1)];
 
-        let coeff_a = (-0.5f32).mul_add(p0, 1.5 * p1) + (-1.5f32).mul_add(p2, 0.5 * p3);
-        let coeff_b = 2.5f32.mul_add(-p1, p0) + 2.0f32.mul_add(p2, -0.5 * p3);
-        let coeff_c = (-0.5f32).mul_add(p0, 0.5 * p2);
+        let coeff_a = (-0.5f32).madd(p0, 1.5 * p1) + (-1.5f32).madd(p2, 0.5 * p3);
+        let coeff_b = 2.5f32.madd(-p1, p0) + 2.0f32.madd(p2, -0.5 * p3);
+        let coeff_c = (-0.5f32).madd(p0, 0.5 * p2);
 
         coeff_a
-            .mul_add(frac, coeff_b)
-            .mul_add(frac, coeff_c)
-            .mul_add(frac, p1)
+            .madd(frac, coeff_b)
+            .madd(frac, coeff_c)
+            .madd(frac, p1)
     }
 
     #[inline]

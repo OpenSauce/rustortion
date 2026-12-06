@@ -1,3 +1,4 @@
+use crate::math::MulAdd;
 use std::f64::consts::PI;
 use std::sync::Arc;
 
@@ -9,8 +10,8 @@ use crate::amp::stages::common::{finite, finite_or};
 /// Interpolate between two phases using shortest-path unwrapping.
 fn lerp_phase(ph0: f64, ph1: f64, t: f64) -> f64 {
     let mut d = ph1 - ph0;
-    d = ((d / (2.0 * PI)).round() * 2.0).mul_add(-PI, d);
-    d.mul_add(t, ph0)
+    d = ((d / (2.0 * PI)).round() * 2.0).madd(-PI, d);
+    d.madd(t, ph0)
 }
 
 const FFT_SIZE: usize = 2048;
@@ -232,14 +233,14 @@ impl PitchShifter {
             let mag = re.hypot(im);
             let phase = im.atan2(re);
 
-            let mut diff = (k as f64).mul_add(-expected_step, phase - self.last_phase[k]);
+            let mut diff = (k as f64).madd(-expected_step, phase - self.last_phase[k]);
             self.last_phase[k] = phase;
 
             // Wrap to [-π, π]
-            diff = ((diff / (2.0 * PI)).round() * 2.0).mul_add(-PI, diff);
+            diff = ((diff / (2.0 * PI)).round() * 2.0).madd(-PI, diff);
 
             self.analysis_mag[k] = mag;
-            self.analysis_freq[k] = (k as f64).mul_add(expected_step, diff);
+            self.analysis_freq[k] = (k as f64).madd(expected_step, diff);
             self.analysis_phase[k] = phase;
         }
 
@@ -257,9 +258,9 @@ impl PitchShifter {
             let frac = source - src_k as f64;
 
             let mag = (self.analysis_mag[src_k + 1] - self.analysis_mag[src_k])
-                .mul_add(frac, self.analysis_mag[src_k]);
+                .madd(frac, self.analysis_mag[src_k]);
             let freq = (self.analysis_freq[src_k + 1] - self.analysis_freq[src_k])
-                .mul_add(frac, self.analysis_freq[src_k])
+                .madd(frac, self.analysis_freq[src_k])
                 * self.ratio;
 
             if self.first_frame {
@@ -275,8 +276,8 @@ impl PitchShifter {
             }
 
             // Wrap to [0, 2π) to prevent precision loss over long sessions
-            self.accum_phase[j] = ((self.accum_phase[j] / (2.0 * PI)).floor() * 2.0)
-                .mul_add(-PI, self.accum_phase[j]);
+            self.accum_phase[j] =
+                ((self.accum_phase[j] / (2.0 * PI)).floor() * 2.0).madd(-PI, self.accum_phase[j]);
 
             self.shifted_mag[j] = mag;
             self.shifted_phase[j] = self.accum_phase[j];
@@ -343,7 +344,7 @@ impl PitchShifter {
             let pos = (self.output_write + i) % OUTPUT_SIZE;
             self.output_accum[pos] = (self.synth_frame[(i + FFT_SIZE / 2) % FFT_SIZE]
                 * self.window[i])
-                .mul_add(scale, self.output_accum[pos]);
+                .madd(scale, self.output_accum[pos]);
         }
         self.output_write = (self.output_write + HOP_SIZE) % OUTPUT_SIZE;
     }

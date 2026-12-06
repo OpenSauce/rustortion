@@ -1,5 +1,6 @@
 use crate::amp::stages::Stage;
 use crate::amp::stages::common::{DcBlocker, EnvelopeFollower, calculate_coefficient, finite_or};
+use crate::math::MulAdd;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
@@ -59,12 +60,12 @@ impl PowerAmpStage {
 
 impl Stage for PowerAmpStage {
     fn process(&mut self, input: f32) -> f32 {
-        let driven = input * self.drive.mul_add(3.0, 1.0);
+        let driven = input * self.drive.madd(3.0, 1.0);
 
         self.sag_envelope.process(driven);
 
         let ceiling = (self.sag * self.sag_envelope.value())
-            .mul_add(-0.5, 1.0)
+            .madd(-0.5, 1.0)
             .max(0.1);
 
         let clipped = match self.amp_type {
@@ -78,13 +79,13 @@ impl Stage for PowerAmpStage {
             PowerAmpType::ClassAB => {
                 let dz: f32 = 0.1;
                 let x2 = driven * driven;
-                let crossover = driven * x2 / (dz.mul_add(dz, x2));
+                let crossover = driven * x2 / (dz.madd(dz, x2));
                 (crossover / ceiling).tanh() * ceiling
             }
             PowerAmpType::ClassB => {
                 let dz: f32 = 0.25;
                 let x2 = driven * driven;
-                let crossover = driven * x2 / (dz.mul_add(dz, x2));
+                let crossover = driven * x2 / (dz.madd(dz, x2));
                 (crossover / ceiling).tanh() * ceiling
             }
         };

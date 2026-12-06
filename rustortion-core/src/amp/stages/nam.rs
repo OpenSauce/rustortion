@@ -1,3 +1,4 @@
+use crate::math::MulAdd;
 use log::warn;
 use nam_rs::{Model, NamModel};
 use serde::{Deserialize, Serialize};
@@ -114,7 +115,7 @@ impl Stage for NamStage {
         };
         let wet = model.process_sample(input * self.input_gain)
             * (self.output_gain * self.normalization_gain);
-        self.mix.mul_add(wet - input, input)
+        self.mix.madd(wet - input, input)
     }
 
     fn process_block(&mut self, input: &mut [f32]) {
@@ -141,7 +142,7 @@ impl Stage for NamStage {
             // Output gain and wet/dry blend, same formula as `process`.
             for (x, &d) in chunk.iter_mut().zip(dry.iter()) {
                 let wet = *x * wet_gain;
-                *x = mix.mul_add(wet - d, d);
+                *x = mix.madd(wet - d, d);
             }
         }
     }

@@ -1,3 +1,4 @@
+use crate::math::MulAdd;
 use std::f64::consts::PI;
 
 use serde::{Deserialize, Serialize};
@@ -131,8 +132,8 @@ impl Biquad {
     fn process(&mut self, input: f64) -> f64 {
         let y = self
             .b0
-            .mul_add(input, self.b1.mul_add(self.x1, self.b2 * self.x2))
-            - self.a1.mul_add(self.y1, self.a2 * self.y2);
+            .madd(input, self.b1.madd(self.x1, self.b2 * self.x2))
+            - self.a1.madd(self.y1, self.a2 * self.y2);
 
         self.x2 = self.x1;
         self.x1 = input;

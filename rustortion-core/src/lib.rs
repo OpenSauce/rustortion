@@ -32,6 +32,7 @@
 pub mod amp;
 pub mod audio;
 pub mod ir;
+pub(crate) mod math;
 pub mod metronome;
 pub mod nam;
 pub mod preset;
