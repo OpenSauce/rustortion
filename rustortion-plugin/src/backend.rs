@@ -4,8 +4,6 @@ use std::sync::atomic::Ordering;
 use nice_plug::context::gui::GuiContext;
 use nice_plug::prelude::Param;
 use rustortion_core::amp::chain::AmplifierChain;
-use rustortion_core::amp::stages::Stage;
-use rustortion_core::amp::stages::filter::{FilterStage, FilterType};
 use rustortion_core::audio::engine::EngineHandle;
 use rustortion_core::ir::loader::IrLoader;
 use rustortion_core::preset::InputFilterConfig;
@@ -53,7 +51,7 @@ impl PluginBackend {
     /// The handle for the engine that is running *right now*, or `None` between
     /// `deactivate()` and the next `activate()`.
     fn engine(&self) -> Option<EngineHandle> {
-        self.shared_state.engine_handle.lock().ok()?.clone()
+        self.shared_state.engine_handle()
     }
 
     /// The IR loader belonging to the current engine.
@@ -69,9 +67,8 @@ impl PluginBackend {
     /// The host's sample rate, or `None` before the first `activate()`.
     ///
     /// The shared slot starts at zero, and a host may open the editor before it
-    /// activates the plugin. Building a stage at 0 Hz is not merely inaccurate:
-    /// `FilterStage`'s alpha divides by the rate, so a lowpass comes out with a
-    /// NaN coefficient. Callers bail rather than hand that to a live engine.
+    /// activates the plugin. A filter built at the wrong (zero) rate is wrong, so
+    /// callers bail rather than hand one to a live engine.
     fn host_sample_rate(&self) -> Option<f32> {
         let sr = f32::from_bits(self.shared_state.sample_rate.load(Ordering::Relaxed));
         (sr.is_finite() && sr > 0.0).then_some(sr)
@@ -255,38 +252,37 @@ impl ParamBackend for PluginBackend {
     }
 
     fn set_input_filter(&self, filter: &InputFilterConfig) {
+        // The cutoffs as the params will read back after the host round trip, so
+        // `process()` sees the value the engine already runs and does not rebuild it.
+        let hp_normalized = self.params.hp_cutoff.preview_normalized(filter.hp_cutoff);
+        let lp_normalized = self.params.lp_cutoff.preview_normalized(filter.lp_cutoff);
+        let as_read = InputFilterConfig {
+            hp_enabled: filter.hp_enabled,
+            hp_cutoff: self.params.hp_cutoff.preview_plain(hp_normalized),
+            lp_enabled: filter.lp_enabled,
+            lp_cutoff: self.params.lp_cutoff.preview_plain(lp_normalized),
+        };
         // Input filters sit ahead of the upsampler, so they too are built at the
         // host rate. Host param sync below happens either way — those are the
         // host's parameters, and they stay valid with no engine attached.
-        if let (Some(engine), Some(sr)) = (self.engine(), self.host_sample_rate()) {
-            let hp: Option<Box<dyn Stage>> = filter.hp_enabled.then(|| {
-                Box::new(FilterStage::new(FilterType::Highpass, filter.hp_cutoff, sr))
-                    as Box<dyn Stage>
-            });
-            let lp: Option<Box<dyn Stage>> = filter.lp_enabled.then(|| {
-                Box::new(FilterStage::new(FilterType::Lowpass, filter.lp_cutoff, sr))
-                    as Box<dyn Stage>
-            });
-            engine.set_input_filters(hp, lp);
-        } else {
+        let sent = self
+            .host_sample_rate()
+            .is_some_and(|sr| self.shared_state.send_filters(&as_read, sr, false));
+        if !sent {
             Self::note_dropped_edit("set_input_filter");
         }
 
         // Sync filter params to host
         let p = &self.params.hp_enabled;
         self.notify_host_param_changed(p.as_ptr(), p.preview_normalized(filter.hp_enabled));
-        let p = &self.params.hp_cutoff;
-        self.notify_host_param_changed(p.as_ptr(), p.preview_normalized(filter.hp_cutoff));
+        self.notify_host_param_changed(self.params.hp_cutoff.as_ptr(), hp_normalized);
         let p = &self.params.lp_enabled;
         self.notify_host_param_changed(p.as_ptr(), p.preview_normalized(filter.lp_enabled));
-        let p = &self.params.lp_cutoff;
-        self.notify_host_param_changed(p.as_ptr(), p.preview_normalized(filter.lp_cutoff));
+        self.notify_host_param_changed(self.params.lp_cutoff.as_ptr(), lp_normalized);
     }
 
     fn set_pitch_shift(&self, semitones: i32) {
-        if let Some(engine) = self.engine() {
-            engine.set_pitch_shift(semitones);
-        } else {
+        if !self.shared_state.send_pitch(semitones, false) {
             Self::note_dropped_edit("set_pitch_shift");
         }
         let param = &self.params.pitch_shift;
