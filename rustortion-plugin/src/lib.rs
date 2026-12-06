@@ -155,22 +155,21 @@ struct RustortionPlugin {
     editor_notifier: PollSubNotifier,
 }
 
-/// What the engaged FIFO's latency depends on. The rate is compared as bits.
+/// What the engaged FIFO's latency depends on. Floats are compared as bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FifoKey {
     sample_rate_bits: u32,
     max_buffer_size: u32,
-    oversampling: u32,
+    oversampling_bits: u64,
 }
 
 impl FifoKey {
     /// The key of `engine`'s installed samplers at this host config.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn of(engine: &Engine, sample_rate: f32, max_buffer_size: u32) -> Self {
         Self {
             sample_rate_bits: sample_rate.to_bits(),
             max_buffer_size,
-            oversampling: engine.oversample_factor() as u32,
+            oversampling_bits: engine.oversample_factor().to_bits(),
         }
     }
 }
@@ -864,6 +863,8 @@ impl RustortionPlugin {
 
         let remembered = self.engaged_fifo.take();
         let Some(engine) = self.engine.as_mut() else {
+            context.set_latency_samples(0);
+            self.reported_latency = 0;
             return;
         };
         // Apply the restore's messages now, so the figure includes the pitch shifter.
@@ -885,6 +886,23 @@ impl RustortionPlugin {
                  Latency {latency} frames."
             );
         }
+    }
+
+    /// `activate`'s body; `load` stands in for `load_resources` so tests skip its disk I/O.
+    fn activate_with(
+        &mut self,
+        buffer_config: &BufferConfig,
+        context: &impl ActivateContext<Self>,
+        load: impl FnOnce(&mut Self),
+    ) -> bool {
+        // Before `install_engine` overwrites the config the memory is keyed by.
+        self.remember_fifo();
+        if !self.install_engine(buffer_config) {
+            return false;
+        }
+        load(self);
+        self.restore_and_report_latency(context);
+        true
     }
 
     /// Remember whether the live engine's FIFO is engaged, keyed by its installed samplers.
@@ -1052,14 +1070,7 @@ impl Plugin for RustortionPlugin {
         buffer_config: &BufferConfig,
         context: &mut impl ActivateContext<Self>,
     ) -> bool {
-        // Before `install_engine` overwrites the config the memory is keyed by.
-        self.remember_fifo();
-        if !self.install_engine(buffer_config) {
-            return false;
-        }
-        self.load_resources();
-        self.restore_and_report_latency(context);
-        true
+        self.activate_with(buffer_config, context, Self::load_resources)
     }
 
     fn process(
@@ -1247,7 +1258,9 @@ nice_export_vst3!(RustortionPlugin);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nice_plug::context::process::SendEventError;
     use rustortion_core::amp::stages::level::LevelConfig;
+    use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
 
     const SR: f32 = 48_000.0;
@@ -1430,9 +1443,6 @@ mod tests {
 
     // --- NP-3: activation reports the latency the first `process()` will see ---
 
-    use nice_plug::context::process::SendEventError;
-    use std::cell::{Cell, RefCell};
-
     /// Records the latency `activate` reports.
     #[derive(Default)]
     struct ActivateProbe {
@@ -1499,8 +1509,8 @@ mod tests {
         }
     }
 
-    /// `activate` without `load_resources`' disk I/O (factory presets are set
-    /// directly), then the `reset()` nice-plug issues after activation.
+    /// `activate` with factory presets in place of `load_resources`' disk I/O,
+    /// then the `reset()` nice-plug issues after activation.
     fn activate_at(plugin: &mut RustortionPlugin, max_buffer_size: u32) -> u32 {
         let config = BufferConfig {
             sample_rate: SR,
@@ -1508,13 +1518,12 @@ mod tests {
             max_buffer_size,
             process_mode: ProcessMode::Realtime,
         };
-        plugin.remember_fifo();
-        assert!(plugin.install_engine(&config));
-        let manager =
-            rustortion_core::preset::Manager::new_from_presets(factory::load_factory_presets());
-        *plugin.shared.preset_manager.lock().unwrap() = Some(Arc::new(manager));
         let probe = ActivateProbe::default();
-        plugin.restore_and_report_latency(&probe);
+        assert!(plugin.activate_with(&config, &probe, |p| {
+            let manager =
+                rustortion_core::preset::Manager::new_from_presets(factory::load_factory_presets());
+            *p.shared.preset_manager.lock().unwrap() = Some(Arc::new(manager));
+        }));
         plugin.reset();
         probe.latency.get().expect("activate must report a latency")
     }
