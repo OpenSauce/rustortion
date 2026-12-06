@@ -215,6 +215,31 @@ mod tests {
     }
 
     #[test]
+    fn set_ir_over_a_loaded_ir_of_another_length_matches_naive_convolution() {
+        // No clear_ir in between: shrink, then grow, with history from the previous IR.
+        let mut conv = FirConvolver::new(4800);
+        conv.set_ir(&noise(5, 1000)).unwrap();
+        for (i, &len) in [37usize, 2400].iter().enumerate() {
+            let mut warm = noise(6 + i as u32, 1500);
+            conv.process_block(&mut warm);
+
+            let ir = noise(10 + i as u32, len);
+            let input = noise(20 + i as u32, len + 600);
+            conv.set_ir(&ir).unwrap();
+            assert_eq!(conv.ir_length(), len);
+            let mut out = input.clone();
+            conv.process_block(&mut out);
+            for (n, (&got, (want, l1))) in out.iter().zip(reference(&ir, &input)).enumerate() {
+                let err = (f64::from(got) - want).abs();
+                assert!(
+                    err <= 1e-6f64.mul_add(l1, 1e-9),
+                    "len {len} sample {n}: got {got}, want {want}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_fir_impulse_response() {
         // Test with a simple IR: [1.0, 0.5, 0.25]
         let mut conv = FirConvolver::new(1024);

@@ -1,7 +1,7 @@
 //! Multiply-add for the audio path that never becomes a libm call.
 
-/// `self * a + b`. Fused on aarch64 (native `fmadd`/`fmla`); plain on x86-64, where the
-/// baseline target has no FMA and `mul_add` compiles to an `fmaf`/`fma` libcall.
+/// `self * a + b`. Fused on aarch64 (native `fmadd`/`fmla`); plain on non-aarch64 targets,
+/// where baseline x86-64 has no FMA and `mul_add` compiles to an `fmaf`/`fma` libcall.
 pub trait MulAdd: Copy {
     fn madd(self, a: Self, b: Self) -> Self;
 }
