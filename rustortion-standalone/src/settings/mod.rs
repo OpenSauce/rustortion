@@ -12,6 +12,7 @@ use crate::i18n::Language;
 use crate::midi::MidiMapping;
 use rustortion_ui::hotkey::HotkeySettings;
 use rustortion_ui::tabs::Tab;
+use rustortion_ui::theme::ColorTheme;
 
 impl std::fmt::Display for AudioSettings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -99,6 +100,9 @@ pub struct Settings {
     /// Tab the window was last on, reopened on next launch.
     #[serde(default)]
     pub active_tab: Tab,
+    /// The palette; absent or unknown loads as Tokyo Night.
+    #[serde(default)]
+    pub color_theme: ColorTheme,
 }
 
 impl std::fmt::Display for Settings {
@@ -126,6 +130,7 @@ impl std::fmt::Display for Settings {
             self.selected_preset.as_deref().unwrap_or("None")
         )?;
         writeln!(f, "Language: {}", self.language)?;
+        writeln!(f, "Theme: {}", self.color_theme.key())?;
         Ok(())
     }
 }
@@ -145,6 +150,7 @@ impl Default for Settings {
             hotkeys: HotkeySettings::default(),
             collapsed_stages: HashMap::new(),
             active_tab: Tab::default(),
+            color_theme: ColorTheme::DEFAULT,
         }
     }
 }
@@ -381,6 +387,46 @@ mod tests {
         assert_eq!(names_in(path.parent().unwrap()), ["settings.json"]);
         let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(json["preset_dir"], "./elsewhere");
+    }
+
+    #[test]
+    fn color_theme_survives_a_save_and_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let settings = Settings {
+            color_theme: ColorTheme::Rail,
+            ..Settings::default()
+        };
+        settings.save_to(&path).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(json["color_theme"], "rail");
+        assert_eq!(
+            Settings::load_from(&path).unwrap().color_theme,
+            ColorTheme::Rail
+        );
+    }
+
+    #[test]
+    fn settings_from_before_the_theme_picker_load_tokyo_night() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut json = serde_json::to_value(Settings::default()).unwrap();
+        json.as_object_mut().unwrap().remove("color_theme");
+        json["language"] = "zh-CN".into();
+        fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+
+        let loaded = Settings::load_from(&path).unwrap();
+        assert_eq!(loaded.color_theme, ColorTheme::TokyoNight);
+        assert_eq!(loaded.language, Language::ZhCn, "the rest still loads");
+        assert!(backups_in(dir.path()).is_empty());
+
+        // A name from a newer build loads too, as the default.
+        json["color_theme"] = "solarized".into();
+        fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        assert_eq!(
+            Settings::load_from(&path).unwrap().color_theme,
+            ColorTheme::TokyoNight
+        );
     }
 
     #[test]

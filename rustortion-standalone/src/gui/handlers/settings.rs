@@ -6,6 +6,7 @@ use crate::gui::components::dialogs::settings::{JackStatus, SettingsDialog};
 use crate::i18n;
 use crate::settings::{AudioSettings, Settings};
 use rustortion_ui::messages::{Message, SettingsMessage};
+use rustortion_ui::theme::ColorTheme;
 
 pub struct SettingsHandler {
     dialog: SettingsDialog,
@@ -109,8 +110,8 @@ impl SettingsHandler {
         self.dialog.update_temp_settings(tmp);
     }
 
-    pub fn view(&self) -> Option<Element<'_, Message>> {
-        self.dialog.view().map(|e| e.map(Message::Settings))
+    pub fn view(&self, color_theme: ColorTheme) -> Option<Element<'_, Message>> {
+        self.dialog.view(color_theme)
     }
 
     pub const fn is_visible(&self) -> bool {

@@ -14,6 +14,7 @@ use crate::components::nam_browser::selection::ChainEdit;
 use crate::components::nam_browser::{NamBrowser, NamViewContext};
 use crate::components::peak_meter::PeakMeterDisplay;
 use crate::components::pitch_shift_control::PitchShiftControl;
+use crate::components::settings_sheet;
 use crate::components::widgets::common::{
     HEADER_LEAD, SPACING_NORMAL, SPACING_TIGHT, StageViewState, TAB_BUTTON_PADDING, TEXT_SIZE_TAB,
     section, styled_pick_list, text_button,
@@ -67,8 +68,10 @@ pub struct SharedApp<B: ParamBackend> {
     /// Whether recording is active — set by standalone, displayed in header.
     pub is_recording: bool,
     pub nam_browser: NamBrowser,
-    /// The palette the GUI draws with (TH-1 adds the picker and its persistence).
+    /// The palette the GUI draws with; each shell persists it.
     pub theme: ColorTheme,
+    /// The plugin's ⚙ settings sheet is open.
+    pub show_settings: bool,
 }
 
 /// Rows outside a list stop this far short of the window's right padding, so they end on
@@ -275,6 +278,12 @@ impl<B: ParamBackend> SharedApp<B> {
                     self.peak_meter_display.update(info, xrun_count, cpu_load);
                 }
             }
+            Message::ThemeChanged(theme) => self.theme = theme,
+            // Only a shell without a Settings dialog has the ⚙ that opens the sheet.
+            Message::OpenSettingsSheet => {
+                self.show_settings = !self.backend.capabilities().has_settings_dialog;
+            }
+            Message::CloseSettingsSheet => self.show_settings = false,
             Message::Preset(msg) => {
                 let task = self.preset_handler.handle(
                     msg,
@@ -437,13 +446,19 @@ impl<B: ParamBackend> SharedApp<B> {
         }
         footer = footer.push(signal_minimap);
 
+        let mut preset_row = row![
+            self.preset_handler
+                .view(!self.backend.capabilities().has_preset_management)
+        ]
+        .align_y(Alignment::Center);
+        if let Some(glyph) = self.settings_glyph() {
+            preset_row = preset_row.push(glyph);
+        }
+
         // The right padding is the scrollbar's inset; rows outside lists add the rest.
-        column![
+        let main = column![
             on_list_edge(header),
-            on_list_edge(
-                self.preset_handler
-                    .view(!self.backend.capabilities().has_preset_management)
-            ),
+            on_list_edge(preset_row),
             on_list_edge(tab_bar),
             tab_content,
             on_list_edge(footer),
@@ -454,8 +469,18 @@ impl<B: ParamBackend> SharedApp<B> {
             right: SCROLLBAR_INSET,
             bottom: GUTTER,
             left: GUTTER,
-        })
-        .into()
+        });
+
+        if self.show_settings {
+            settings_sheet::over(main, self.theme)
+        } else {
+            main.into()
+        }
+    }
+
+    /// The ⚙ at the end of the preset row, for a shell with no Settings button (P-3).
+    fn settings_glyph(&self) -> Option<Element<'static, Message>> {
+        (!self.backend.capabilities().has_settings_dialog).then(settings_sheet::glyph)
     }
 
     fn view_header(&self) -> Element<'_, Message> {
@@ -998,7 +1023,14 @@ mod tests {
             is_recording: false,
             nam_browser: NamBrowser::default(),
             theme: ColorTheme::default(),
+            show_settings: false,
         }
+    }
+
+    fn standalone_app() -> SharedApp<MockBackend> {
+        let mut app = app(Vec::new());
+        app.backend.capabilities = Capabilities::standalone();
+        app
     }
 
     fn calls(app: &SharedApp<MockBackend>) -> Vec<Call> {
@@ -1208,5 +1240,54 @@ mod tests {
         app.update(Message::AddStage);
         assert_eq!(model_at(&app, 1), None);
         assert_eq!(calls(&app), [Call::AddStage(1)]);
+    }
+
+    #[test]
+    fn theme_changed_sets_the_theme_both_ways() {
+        let mut app = app(Vec::new());
+        assert_eq!(app.theme, ColorTheme::TokyoNight);
+        assert!(matches!(
+            app.update(Message::ThemeChanged(ColorTheme::Rail)),
+            UpdateResult::Handled(_)
+        ));
+        assert_eq!(app.theme, ColorTheme::Rail);
+        assert_eq!(theme::Palette::of(&app.iced_theme()), theme::RAIL);
+        app.update(Message::ThemeChanged(ColorTheme::TokyoNight));
+        assert_eq!(app.theme, ColorTheme::TokyoNight);
+        assert_eq!(theme::Palette::of(&app.iced_theme()), theme::TOKYO_NIGHT);
+    }
+
+    #[test]
+    fn the_standalone_handles_theme_changed_too() {
+        let mut app = standalone_app();
+        assert!(matches!(
+            app.update(Message::ThemeChanged(ColorTheme::Rail)),
+            UpdateResult::Handled(_)
+        ));
+        assert_eq!(app.theme, ColorTheme::Rail);
+    }
+
+    #[test]
+    fn the_settings_sheet_opens_and_closes() {
+        let mut app = app(Vec::new());
+        assert!(!app.show_settings);
+        app.update(Message::OpenSettingsSheet);
+        assert!(app.show_settings);
+        // Picking a theme leaves the sheet open; Close shuts it.
+        app.update(Message::ThemeChanged(ColorTheme::Rail));
+        assert!(app.show_settings);
+        app.update(Message::CloseSettingsSheet);
+        assert!(!app.show_settings);
+        assert_eq!(app.theme, ColorTheme::Rail);
+    }
+
+    #[test]
+    fn the_gear_shows_only_without_a_settings_dialog() {
+        assert!(app(Vec::new()).settings_glyph().is_some());
+        let mut standalone = standalone_app();
+        assert!(standalone.settings_glyph().is_none());
+        // Nor can the sheet open there: the Settings dialog has the Theme row.
+        standalone.update(Message::OpenSettingsSheet);
+        assert!(!standalone.show_settings);
     }
 }

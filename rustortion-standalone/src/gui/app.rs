@@ -26,6 +26,7 @@ use rustortion_ui::messages::{
     HotkeyMessage, Message, MidiMessage, NamTabMessage, PresetMessage, TunerMessage,
 };
 use rustortion_ui::stages::StageType;
+use rustortion_ui::theme::ColorTheme;
 
 const TUNER_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const MIDI_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -158,7 +159,8 @@ impl AmplifierApp {
             oversampling_factor,
             is_recording: false,
             nam_browser: NamBrowser::default(),
-            theme: rustortion_ui::theme::ColorTheme::default(),
+            theme: settings.color_theme,
+            show_settings: false,
         };
 
         Ok(Self {
@@ -175,7 +177,7 @@ impl AmplifierApp {
         let main_content = self.shared.view();
 
         let dialogs = [
-            self.settings_handler.view(),
+            self.settings_handler.view(self.shared.theme),
             self.tuner_handler.view(),
             self.midi_handler.view(),
             self.shared.hotkey_handler.view(),
@@ -292,6 +294,10 @@ impl AmplifierApp {
 
         if self.shared.active_tab != self.settings.active_tab {
             self.settings.active_tab = self.shared.active_tab;
+            self.save_settings();
+        }
+
+        if adopt_theme(&mut self.settings, self.shared.theme) {
             self.save_settings();
         }
 
@@ -472,6 +478,13 @@ fn rejected_warning(last_seen: &mut u32, now: u32) -> Option<String> {
     Some(rejected_messages_warning(count))
 }
 
+/// Mirror the shown theme into `settings`; `true` when it changed and needs saving.
+fn adopt_theme(settings: &mut Settings, shown: ColorTheme) -> bool {
+    let changed = settings.color_theme != shown;
+    settings.color_theme = shown;
+    changed
+}
+
 const fn needs_collapse_persist(message: &Message) -> bool {
     matches!(
         message,
@@ -556,6 +569,7 @@ mod tests {
             is_recording: false,
             nam_browser: NamBrowser::default(),
             theme: rustortion_ui::theme::ColorTheme::default(),
+            show_settings: false,
         }
     }
 
@@ -698,5 +712,20 @@ mod tests {
                 "{message:?} does not change the chain layout"
             );
         }
+    }
+
+    #[test]
+    fn a_theme_pick_is_saved_once_and_only_when_it_changes() {
+        let mut app = shared_with_k_mapped();
+        let mut settings = Settings::default();
+        assert!(
+            !adopt_theme(&mut settings, app.theme),
+            "nothing to save at start"
+        );
+
+        let _ = app.update(Message::ThemeChanged(ColorTheme::Rail));
+        assert!(adopt_theme(&mut settings, app.theme));
+        assert_eq!(settings.color_theme, ColorTheme::Rail);
+        assert!(!adopt_theme(&mut settings, app.theme), "saved already");
     }
 }

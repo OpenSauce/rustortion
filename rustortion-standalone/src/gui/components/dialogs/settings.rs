@@ -12,8 +12,13 @@ use rustortion_ui::components::widgets::common::{
     PADDING_NORMAL, SPACING_NORMAL, SPACING_TIGHT, TEXT_BUTTON_PADDING, TEXT_SIZE_INFO,
     TEXT_SIZE_LABEL, TEXT_SIZE_SECTION_TITLE, TEXT_SIZE_SMALL,
 };
-use rustortion_ui::messages::SettingsMessage;
-use rustortion_ui::theme;
+use rustortion_ui::messages::{Message, SettingsMessage};
+use rustortion_ui::theme::{self, ColorTheme};
+
+/// A part of the dialog that speaks `SettingsMessage`, lifted into the app message.
+fn settings_message<'a>(part: impl Into<Element<'a, SettingsMessage>>) -> Element<'a, Message> {
+    part.into().map(Message::Settings)
+}
 
 /// Actual JACK settings as reported by the server
 #[derive(Debug, Clone, Default)]
@@ -109,12 +114,16 @@ impl SettingsDialog {
         self.temp_nam_dir = dir;
     }
 
-    pub fn view(&self) -> Option<Element<'static, SettingsMessage>> {
+    /// The dialog; the Theme row sends the shared `ThemeChanged`, so it applies at once (P-2).
+    pub fn view(&self, color_theme: ColorTheme) -> Option<Element<'static, Message>> {
         if !self.show_dialog {
             return None;
         }
 
-        let title_row = dialog_title_row(tr!(audio_settings), SettingsMessage::Close);
+        let title_row = dialog_title_row(
+            tr!(audio_settings),
+            Message::Settings(SettingsMessage::Close),
+        );
 
         // JACK Status section - show actual values from JACK server
         let jack_status_section = self.jack_status_view();
@@ -128,6 +137,13 @@ impl SettingsDialog {
                 SettingsMessage::LanguageChanged
             )
             .width(Length::Fill),
+        ]
+        .spacing(SPACING_TIGHT);
+
+        let theme_section = column![
+            text(tr!(theme)).size(TEXT_SIZE_LABEL),
+            pick_list(ColorTheme::ALL, Some(color_theme), Message::ThemeChanged)
+                .width(Length::Fill),
         ]
         .spacing(SPACING_TIGHT);
 
@@ -234,33 +250,36 @@ impl SettingsDialog {
         let dialog_content = column![
             title_row,
             rule::horizontal(1).style(theme::rule),
-            jack_status_section,
+            settings_message(jack_status_section),
             rule::horizontal(1).style(theme::rule),
             row![
                 column![
-                    language_section,
-                    input_section,
-                    output_left_section,
-                    output_right_section,
+                    settings_message(language_section),
+                    theme_section,
+                    settings_message(input_section),
+                    settings_message(output_left_section),
+                    settings_message(output_right_section),
                 ]
                 .spacing(SPACING_NORMAL)
                 .padding(SPACING_TIGHT),
-                column![
-                    buffer_section,
-                    sample_rate_section,
-                    latency_text,
-                    text(tr!(changes_require_restart))
-                        .size(TEXT_SIZE_SMALL)
-                        .style(theme::text_warning),
-                ]
-                .spacing(SPACING_NORMAL)
-                .padding(SPACING_TIGHT),
+                settings_message(
+                    column![
+                        buffer_section,
+                        sample_rate_section,
+                        latency_text,
+                        text(tr!(changes_require_restart))
+                            .size(TEXT_SIZE_SMALL)
+                            .style(theme::text_warning),
+                    ]
+                    .spacing(SPACING_NORMAL)
+                    .padding(SPACING_TIGHT)
+                ),
             ]
             .spacing(SPACING_NORMAL)
             .padding(SPACING_TIGHT),
             rule::horizontal(1).style(theme::rule),
-            nam_section,
-            controls,
+            settings_message(nam_section),
+            settings_message(controls),
         ]
         .spacing(DIALOG_CONTENT_SPACING)
         .padding(DIALOG_CONTENT_PADDING)

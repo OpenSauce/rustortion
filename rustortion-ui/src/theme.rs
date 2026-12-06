@@ -238,9 +238,26 @@ static RAIL_DIM: LazyLock<Theme> = LazyLock::new(|| dim_theme(&RAIL_THEME));
 static TOKYO_NIGHT_DIM: LazyLock<Theme> = LazyLock::new(|| dim_theme(&TOKYO_NIGHT_THEME));
 
 impl ColorTheme {
-    pub const ALL: [Self; 2] = [Self::Rail, Self::TokyoNight];
+    /// In the theme picker's order.
+    pub const ALL: [Self; 2] = [Self::TokyoNight, Self::Rail];
     /// Tokyo Night until the charcoal palette is finished (RL-1 update 2).
     pub const DEFAULT: Self = Self::TokyoNight;
+
+    /// The stable name in `settings.json` and the plugin state.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Rail => "rail",
+            Self::TokyoNight => "tokyo_night",
+        }
+    }
+
+    /// The theme stored as `key`; anything else is [`ColorTheme::DEFAULT`].
+    pub fn from_key(key: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|t| t.key() == key)
+            .unwrap_or(Self::DEFAULT)
+    }
 
     pub const fn palette(self) -> &'static Palette {
         match self {
@@ -263,6 +280,38 @@ impl ColorTheme {
             Self::Rail => &RAIL_DIM,
             Self::TokyoNight => &TOKYO_NIGHT_DIM,
         }
+    }
+}
+
+/// The proper name, the same in every language (P-1).
+impl std::fmt::Display for ColorTheme {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Rail => crate::tr!(theme_rail),
+            Self::TokyoNight => crate::tr!(theme_tokyo_night),
+        })
+    }
+}
+
+impl serde::Serialize for ColorTheme {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.key())
+    }
+}
+
+/// Never fails: an unknown name or any other value is the default, so a newer file still loads.
+impl<'de> serde::Deserialize<'de> for ColorTheme {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Stored {
+            Name(String),
+            Other(serde::de::IgnoredAny),
+        }
+        Ok(match Stored::deserialize(deserializer)? {
+            Stored::Name(name) => Self::from_key(&name),
+            Stored::Other(_) => Self::DEFAULT,
+        })
     }
 }
 
@@ -650,6 +699,31 @@ pub fn panel(theme: &Theme) -> container::Style {
         .color(p.text)
 }
 
+/// Black at 60 % over the window behind a sheet (D-1).
+pub fn scrim(_theme: &Theme) -> container::Style {
+    container::Style::default().background(Color {
+        a: 0.6,
+        ..Color::BLACK
+    })
+}
+
+/// A sheet over the scrim: the window colour, no border, radius 2, a soft drop shadow (D-1).
+pub fn sheet(theme: &Theme) -> container::Style {
+    let p = Palette::of(theme);
+    container::Style::default()
+        .background(p.window)
+        .border(square())
+        .color(p.text)
+        .shadow(iced::Shadow {
+            color: Color {
+                a: 0.55,
+                ..Color::BLACK
+            },
+            offset: iced::Vector::new(0.0, 12.0),
+            blur_radius: 40.0,
+        })
+}
+
 /// A warning box: the warning colour faintly over the window.
 pub fn warning_panel(theme: &Theme) -> container::Style {
     let p = Palette::of(theme);
@@ -826,6 +900,81 @@ mod tests {
     fn each_palette_survives_the_trip_through_an_iced_theme() {
         for kind in ColorTheme::ALL {
             assert_eq!(Palette::of(&kind.theme()), *kind.palette(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn color_theme_is_stored_by_its_stable_name() {
+        // TH-1 / P-5: "tokyo_night" and "rail".
+        assert_eq!(
+            serde_json::to_string(&ColorTheme::TokyoNight).unwrap(),
+            r#""tokyo_night""#
+        );
+        assert_eq!(
+            serde_json::to_string(&ColorTheme::Rail).unwrap(),
+            r#""rail""#
+        );
+        for kind in ColorTheme::ALL {
+            let json = serde_json::to_string(&kind).unwrap();
+            assert_eq!(serde_json::from_str::<ColorTheme>(&json).unwrap(), kind);
+        }
+    }
+
+    #[test]
+    fn an_unknown_or_odd_stored_theme_loads_as_the_default() {
+        for json in [
+            r#""solarized""#,
+            r#""Rail""#,
+            r#""""#,
+            "null",
+            "3",
+            r#"{"rail":1}"#,
+            "[]",
+        ] {
+            let loaded: ColorTheme = serde_json::from_str(json)
+                .unwrap_or_else(|e| panic!("{json} must still load: {e}"));
+            assert_eq!(loaded, ColorTheme::TokyoNight, "{json}");
+        }
+    }
+
+    #[test]
+    fn a_missing_theme_field_loads_as_the_default() {
+        #[derive(serde::Deserialize)]
+        struct Holder {
+            #[serde(default)]
+            theme: ColorTheme,
+        }
+        let h: Holder = serde_json::from_str("{}").unwrap();
+        assert_eq!(h.theme, ColorTheme::TokyoNight);
+        let h: Holder = serde_json::from_str(r#"{"theme":"rail"}"#).unwrap();
+        assert_eq!(h.theme, ColorTheme::Rail);
+    }
+
+    #[test]
+    fn themes_show_their_proper_names_in_picker_order() {
+        let names: Vec<String> = ColorTheme::ALL.iter().map(ToString::to_string).collect();
+        assert_eq!(names, ["Tokyo Night", "Rail"]);
+    }
+
+    #[test]
+    fn scrim_is_black_at_60_percent_and_the_sheet_is_the_window() {
+        for kind in ColorTheme::ALL {
+            let theme = kind.theme();
+            assert_eq!(
+                scrim(&theme).background,
+                Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.6)))
+            );
+            let s = sheet(&theme);
+            assert_eq!(
+                s.background,
+                Some(Background::Color(kind.palette().window)),
+                "{kind:?}"
+            );
+            assert!((s.border.width).abs() < f32::EPSILON);
+            assert!((s.border.radius.top_left - 2.0).abs() < f32::EPSILON);
+            assert!((s.shadow.blur_radius - 40.0).abs() < f32::EPSILON);
+            assert!((s.shadow.offset.y - 12.0).abs() < f32::EPSILON);
+            assert!((s.shadow.color.a - 0.55).abs() < f32::EPSILON);
         }
     }
 
