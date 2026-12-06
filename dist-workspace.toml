@@ -16,7 +16,15 @@ install-path = "CARGO_HOME"
 # Whether to install an updater program
 install-updater = false
 # Extra static files to include in each App (path relative to this Cargo.toml's dir)
-include = ["impulse_responses", "presets", "README.md", "LICENSE"]
+# The two OFL texts must travel with the fonts the binary embeds.
+include = [
+    "impulse_responses",
+    "presets",
+    "README.md",
+    "LICENSE",
+    "rustortion-ui/assets/Inter-OFL.txt",
+    "rustortion-ui/assets/RustortionIcons-OFL.txt",
+]
 # Skip checking whether the specified configuration files are up to date
 allow-dirty = ["ci"]
 # Build only the packages that actually produce release artifacts, i.e. the

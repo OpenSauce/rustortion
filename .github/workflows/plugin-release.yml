@@ -121,6 +121,13 @@ jobs:
             exit 1
           fi
           find target/bundled
+      # Both embedded fonts are OFL, which requires the licence to ship with them.
+      - name: Add font licences
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp rustortion-ui/assets/Inter-OFL.txt \
+            rustortion-ui/assets/RustortionIcons-OFL.txt target/bundled/
       # `zip -y` keeps symlinks as symlinks. Windows has no `zip` binary, so it
       # uses Compress-Archive instead — the Windows bundle has no symlinks to
       # preserve, so the two produce equivalent archives.
@@ -130,13 +137,14 @@ jobs:
         run: |
           set -euo pipefail
           zip -r -y "$GITHUB_WORKSPACE/${{ matrix.asset }}" \
-            Rustortion.clap Rustortion.vst3
+            Rustortion.clap Rustortion.vst3 \
+            Inter-OFL.txt RustortionIcons-OFL.txt
         working-directory: target/bundled
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Compress-Archive -Path Rustortion.clap, Rustortion.vst3 `
+          Compress-Archive -Path Rustortion.clap, Rustortion.vst3, Inter-OFL.txt, RustortionIcons-OFL.txt `
             -DestinationPath "$env:GITHUB_WORKSPACE\${{ matrix.asset }}"
         working-directory: target/bundled
       # shell: bash is load-bearing on Windows. The default shell there is pwsh,
