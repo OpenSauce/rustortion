@@ -121,6 +121,8 @@ This is an experimental project. Feel free to open issues or submit pull request
 This project is provided under the **MIT License**.
 Rustortion is under active development and should be used at your own risk.
 
+The bundled fonts (Inter and Rustortion Icons) are under the SIL Open Font License 1.1; see `rustortion-ui/assets/*-OFL.txt`.
+
 ### Impulse Responses
 
 #### Science Amplification
