@@ -83,7 +83,8 @@ pub enum EngineMessage {
     AddStage(usize, Box<dyn Stage>),
     RemoveStage(usize),
     SwapStages(usize, usize),
-    StartRecording(Recorder),
+    /// Boxed off-RT so the engine can retire it without allocating.
+    StartRecording(Box<Recorder>),
     StopRecording,
     SwapIrConvolver(Box<PreparedIr>),
     ClearIr,
@@ -110,7 +111,7 @@ pub struct Engine {
     /// thread exchanges pointers and retires the old box directly.
     samplers: Box<Samplers>,
     tuner: Option<Tuner>,
-    recorder: Option<Recorder>,
+    recorder: Option<Box<Recorder>>,
     peak_meter: Option<PeakMeter>,
     metronome: Option<Metronome>,
     pitch_shifter: Option<Box<PitchShifter>>,
@@ -704,9 +705,12 @@ impl Engine {
         }
     }
 
-    fn handle_start_recording(&mut self, recorder: Recorder) {
+    fn handle_start_recording(&mut self, mut recorder: Box<Recorder>) {
         if self.recorder.is_some() {
             debug!("Recorder already active, ignoring start request");
+            // Finalise its (empty) file and free it off the RT thread.
+            recorder.end_stream();
+            self.rt_drop.retire(recorder);
             return;
         }
 
@@ -715,19 +719,16 @@ impl Engine {
     }
 
     fn handle_stop_recording(&mut self) {
-        if self.recorder.is_none() {
+        let Some(mut recorder) = self.recorder.take() else {
             debug!("No active recorder to stop");
             return;
-        }
+        };
 
         debug!("Stopping recorder");
-        if let Some(recorder) = self.recorder.take()
-            && let Err(e) = recorder.stop()
-        {
-            error!("Failed to stop recorder: {e}");
-        }
-
-        self.recorder = None;
+        // End the stream here, not in a `Drop` on the drop thread, so the writer
+        // still finalises the WAV if `retire` has to leak the box.
+        recorder.end_stream();
+        self.rt_drop.retire(recorder);
     }
 
     fn handle_pitch_shift(&mut self, shifter: Option<Box<PitchShifter>>) {
@@ -835,7 +836,11 @@ impl EngineHandle {
         output_dir: &str,
         max_block_samples: usize,
     ) -> Result<()> {
-        let recorder = Recorder::new(sample_rate as u32, output_dir, max_block_samples)?;
+        let recorder = Box::new(Recorder::new(
+            sample_rate as u32,
+            output_dir,
+            max_block_samples,
+        )?);
 
         let update = EngineMessage::StartRecording(recorder);
         self.send(update);
