@@ -636,6 +636,20 @@ const fn same_filters(a: &InputFilterConfig, b: &InputFilterConfig) -> bool {
         && a.lp_cutoff.to_bits() == b.lp_cutoff.to_bits()
 }
 
+/// Which cabinet [`do_load_preset`] installs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IrSource {
+    /// A preset change: the preset's IR (or none) replaces the saved one.
+    Preset,
+    /// A restore: the saved pick, else the preset's IR, as the chain branch does.
+    Saved,
+}
+
+/// Play the preset `name`: chain, pitch, filters and cabinet.
+///
+/// Host path rule (ST-2): the host params own Cabinet Level and the IR switch, so the
+/// preset's `ir_gain` and `ir_enabled` are not applied here. Only the GUI can write those
+/// params; nice-plug has no param write off the GUI (`ProcessContext::set_parameter` is a TODO).
 fn do_load_preset(
     handle: &EngineHandle,
     shared: &SharedState,
@@ -643,6 +657,7 @@ fn do_load_preset(
     oversampling_factor: u32,
     name: &str,
     persisted_ir_name: &Mutex<Option<String>>,
+    ir_source: IrSource,
 ) {
     let epoch = shared.epoch.load(Ordering::Acquire);
     let Some(manager) = shared.preset_manager.lock().ok().and_then(|g| g.clone()) else {
@@ -652,16 +667,16 @@ fn do_load_preset(
         return;
     };
 
-    // Keep the persisted cabinet in step with the one this preset installs
-    // below, *including* clearing it when the preset names no IR. The restore
-    // path prefers this field over the preset's own, so letting it keep a
-    // previous preset's cabinet would resurrect that cabinet on the next
-    // activation — the GUI's preset-load path emits no `IrSelected` for a
-    // preset with no IR, so nothing else would clear it.
-    let (ir_request, ()) = shared.ir_request(None, || {
-        if let Ok(mut persisted) = persisted_ir_name.lock() {
+    // The persisted name always names the cabinet installed below. A preset change
+    // writes the preset's (clearing it for a preset with no IR); a restore keeps the pick.
+    let (ir_request, ir_name) = shared.ir_request(None, || {
+        let Ok(mut persisted) = persisted_ir_name.lock() else {
+            return preset.ir_name.clone();
+        };
+        if ir_source == IrSource::Preset || persisted.is_none() {
             (*persisted).clone_from(&preset.ir_name);
         }
+        persisted.clone()
     });
 
     // Stages in the amp chain run at the oversampled rate
@@ -682,10 +697,7 @@ fn do_load_preset(
 
     shared.send_pitch(preset.pitch_shift_semitones, false);
 
-    install_ir_named(shared, handle, ir_request, epoch, preset.ir_name.as_deref());
-
-    // Set IR gain
-    handle.set_ir_gain(preset.ir_gain);
+    install_ir_named(shared, handle, ir_request, epoch, ir_name.as_deref());
 
     shared.send_filters(&preset.input_filters, sample_rate, false);
 }
@@ -791,6 +803,7 @@ fn restore_state(
                 os_factor,
                 &preset.name,
                 &params.ir_name,
+                IrSource::Saved,
             );
         }
         // What the host set outlives the preset's value (else a restart would undo it).
@@ -802,8 +815,8 @@ fn restore_state(
         }
     }
 
-    // The host's values, not the preset's: on the task path `process()`'s delta checks
-    // see no change and would leave the preset's level in place.
+    // The host params own cabinet level and switch (see `do_load_preset`). Sent here because
+    // on the task path `process()`'s delta checks see no change.
     handle.set_ir_gain(params.ir_gain.value());
     handle.set_ir_bypass(params.ir_bypass.value());
     shared
@@ -857,6 +870,7 @@ fn load_preset_task(
         os_factor,
         &name,
         &params.ir_name,
+        IrSource::Preset,
     );
     reinstall_editor_writes(handle, params, edits, sample_rate, os_factor);
     // The preset's pitch and filters now play, until the host moves them again.
@@ -1116,10 +1130,6 @@ impl RustortionPlugin {
         // engine below starts unbypassed regardless of what the host has
         // persisted, so the delta check must fire on the first block.
         self.last_ir_bypass = None;
-        // The activation absorbs any pending `preset_idx` change.
-        self.shared
-            .gui_preset_echo
-            .store(NO_PRESET_ECHO, Ordering::Release);
         // A task dropped by a full host queue must not block automation for good.
         self.shared
             .pitch_task_pending
@@ -1247,16 +1257,60 @@ impl RustortionPlugin {
         }
     }
 
+    /// A host `preset_idx` change made while deactivated, applied as the `LoadPreset` task
+    /// would: the preset's IR, the chain cleared, pitch and filters handed back to the preset.
+    ///
+    /// `gui_echo` is the GUI pick still armed at activation: that pick already stored its chain.
+    /// Residuals: a host change saved while deactivated and reloaded into a fresh instance is
+    /// not seen (`last_preset_idx` is -1), so the old chain (or the old IR, chainless) plays.
+    /// A GUI pick whose deferred write lands after activation queues `LoadPreset`, which
+    /// drops any edit or IR pick made between the pick and that write.
+    fn take_host_preset_change(&self, idx: i32, generation: u64, gui_echo: Option<i32>) {
+        if idx == self.last_preset_idx
+            || self.last_preset_idx < 0
+            || gui_echo == Some(idx)
+            || host_load_pending(
+                generation,
+                self.shared.applied_generation.load(Ordering::Acquire),
+            )
+        {
+            return;
+        }
+        // An index with no preset leaves the chain alone, as `process()` does.
+        let Some(preset) = self.shared.preset_at(idx) else {
+            return;
+        };
+        // The name before the revision bump, so an editor that resyncs between sees both.
+        self.shared.ir_request(None, || {
+            if let Ok(mut persisted) = self.params.ir_name.lock() {
+                (*persisted).clone_from(&preset.ir_name);
+            }
+        });
+        if self.params.chain_state.clear_for_preset(generation) {
+            self.shared.host_owns_pitch.store(false, Ordering::Relaxed);
+            self.shared
+                .host_owns_filters
+                .store(false, Ordering::Relaxed);
+        }
+    }
+
     /// Restore the persisted state into the new engine and report its latency.
-    fn restore_and_report_latency(&mut self, context: &impl ActivateContext<Self>) {
+    fn restore_and_report_latency(
+        &mut self,
+        context: &impl ActivateContext<Self>,
+        gui_echo: Option<i32>,
+    ) {
         // Restore the chain, cabinet, pitch and filters. After a host state
         // load the loaded chain wins; otherwise the editor's session chain does.
-        self.last_preset_idx = self.params.preset_idx.value();
+        let idx = self.params.preset_idx.value();
         // Read before the restore, so a load landing during it is still queued.
-        self.last_seen_generation = self.params.chain_state.generation();
+        let generation = self.params.chain_state.generation();
+        self.take_host_preset_change(idx, generation, gui_echo);
+        self.last_preset_idx = idx;
+        self.last_seen_generation = generation;
         // The restore applies pitch and filters: host values with a chain, the preset's on a
         // fresh insert. A param that moved since the last activation was set by the host,
-        // so it outlives the preset's value too.
+        // so it outlives the preset's value too (checked after the preset change above).
         let pitch = self.params.pitch_shift.value();
         if pitch != self.last_pitch {
             self.shared.host_owns_pitch.store(true, Ordering::Relaxed);
@@ -1317,10 +1371,15 @@ impl RustortionPlugin {
         // old engine are superseded, and only then is the new engine published.
         load(self, buffer_config);
         self.shared.ir_request(None, || ());
+        // The activation consumes any pending GUI echo; the restore tells its pick from a host change.
+        let echo = self
+            .shared
+            .gui_preset_echo
+            .swap(NO_PRESET_ECHO, Ordering::AcqRel);
         if !self.install_engine(buffer_config) {
             return false;
         }
-        self.restore_and_report_latency(context);
+        self.restore_and_report_latency(context, (echo != NO_PRESET_ECHO).then_some(echo));
         true
     }
 
@@ -3793,5 +3852,232 @@ mod tests {
             plugin.deactivate();
         }
         let _ = std::fs::remove_dir_all(&ir_dir);
+    }
+
+    // --- ST-3: host preset changes while deactivated; chainless IR picks; host-owned cab ---
+
+    /// [`plugin_with_silent_chain`], deactivated, then the host moves `preset_idx` to `idx`.
+    fn deactivated_then_host_sets_preset(idx: usize) -> RustortionPlugin {
+        let (mut plugin, _host) = plugin_with_silent_chain();
+        plugin.deactivate();
+        host_sets(&plugin.params.preset_idx, i32::try_from(idx).unwrap());
+        plugin
+    }
+
+    /// A factory IR other than `not`.
+    fn another_ir(not: Option<&str>) -> String {
+        factory::factory_ir_names()
+            .into_iter()
+            .find(|n| Some(n.as_str()) != not)
+            .expect("a second factory IR")
+    }
+
+    #[test]
+    fn a_host_preset_change_while_deactivated_plays_the_preset() {
+        let (idx, preset) = pitched_preset();
+        let mut plugin = deactivated_then_host_sets_preset(idx);
+        let revision = plugin.params.chain_state.revision();
+        activate_at(&mut plugin, 512);
+        assert!(plugin.params.chain_state.get().is_none(), "chain kept");
+        assert!(plugin.params.chain_state.revision() > revision);
+        assert_eq!(
+            plugin.shared.applied_pitch(),
+            Some(preset.pitch_shift_semitones)
+        );
+        let mut host = Host::new(512);
+        assert!(
+            output_energy(&mut plugin, &mut host, 16, 4) > 0.0,
+            "the old chain plays"
+        );
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn a_host_preset_change_while_deactivated_takes_the_presets_ir_and_hands_pitch_back() {
+        let (idx, preset) = pitched_preset();
+        let (mut plugin, mut host) = running_plugin();
+        host_sets(&plugin.params.pitch_shift, 5);
+        host.block(&mut plugin);
+        execute(&mut plugin, host.take_tasks());
+        let pick = another_ir(preset.ir_name.as_deref());
+        gui_backend(&plugin).set_ir(&pick);
+        assert_eq!(saved_ir(&plugin.params).as_deref(), Some(pick.as_str()));
+        plugin.deactivate();
+
+        host_sets(&plugin.params.preset_idx, i32::try_from(idx).unwrap());
+        activate_at(&mut plugin, 512);
+        assert_eq!(saved_ir(&plugin.params), preset.ir_name);
+        assert_eq!(
+            plugin.shared.applied_pitch(),
+            Some(preset.pitch_shift_semitones)
+        );
+        assert!(!plugin.shared.host_owns_pitch.load(Ordering::Relaxed));
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn a_pitch_moved_while_deactivated_beats_the_presets_pitch() {
+        let (idx, _) = pitched_preset();
+        let mut plugin = deactivated_then_host_sets_preset(idx);
+        host_sets(&plugin.params.pitch_shift, 5);
+        activate_at(&mut plugin, 512);
+        assert!(plugin.params.chain_state.get().is_none());
+        assert_eq!(plugin.shared.applied_pitch(), Some(5));
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn a_gui_pick_while_deactivated_keeps_its_chain() {
+        let (idx, _) = pitched_preset();
+        let (mut plugin, _host) = plugin_with_silent_chain();
+        plugin.deactivate();
+        // The write applies at once, as a flush while not processing does; then `SetStages`.
+        gui_backend(&plugin).set_preset_index(idx);
+        assert_eq!(
+            plugin.params.preset_idx.value(),
+            i32::try_from(idx).unwrap()
+        );
+        editor_store(&plugin.params, &[level(0.25)]);
+        activate_at(&mut plugin, 512);
+        assert_eq!(chain_gains(&plugin.params), Some(vec![0.25]));
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn a_host_load_while_deactivated_is_not_a_preset_change() {
+        let (idx, _) = pitched_preset();
+        let mut plugin = deactivated_then_host_sets_preset(idx);
+        host_load(&plugin.params, r#"[{"Level":{"gain":0.7}}]"#);
+        activate_at(&mut plugin, 512);
+        assert_eq!(chain_gains(&plugin.params), Some(vec![0.7]));
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn an_out_of_range_index_while_deactivated_leaves_the_chain() {
+        let mut plugin = deactivated_then_host_sets_preset(200);
+        assert!(plugin.preset_names.len() < 200);
+        activate_at(&mut plugin, 512);
+        assert_eq!(chain_gains(&plugin.params), Some(vec![0.0]));
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn an_open_editor_follows_a_host_preset_change_made_while_deactivated() {
+        let (mut plugin, _host, mut app) = plugin_with_open_editor();
+        let host_ui = Arc::new(TestHost::default());
+        app.backend = gui_backend_on(&plugin, &host_ui);
+        editor::host_sync(&mut app, Instant::now());
+        plugin.deactivate();
+
+        let (idx, preset) = pitched_preset();
+        host_sets(&plugin.params.preset_idx, i32::try_from(idx).unwrap());
+        activate_at(&mut plugin, 512);
+        editor::host_sync(&mut app, Instant::now());
+        assert_eq!(stages_json(&app.stages), stages_json(&preset.stages));
+        assert_eq!(
+            app.preset_handler.selected_preset_name(),
+            Some(preset.name.as_str())
+        );
+        assert_eq!(app.ir_cabinet_control.get_selected_ir(), preset.ir_name);
+        assert_eq!(host_ui.writes.load(Ordering::Relaxed), 0);
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn a_chainless_ir_pick_survives_reactivation() {
+        let (mut plugin, _host) = running_plugin();
+        let preset_ir = factory::load_factory_presets()[0].ir_name.clone();
+        let pick = another_ir(preset_ir.as_deref());
+        gui_backend(&plugin).set_ir(&pick);
+        plugin.deactivate();
+        activate_at(&mut plugin, 512);
+        assert!(plugin.params.chain_state.get().is_none());
+        assert_eq!(saved_ir(&plugin.params).as_deref(), Some(pick.as_str()));
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn a_chainless_ir_pick_survives_a_project_reload() {
+        let (mut plugin, _host) = running_plugin();
+        let preset_ir = factory::load_factory_presets()[0].ir_name.clone();
+        let pick = another_ir(preset_ir.as_deref());
+        gui_backend(&plugin).set_ir(&pick);
+        let fields = plugin.params.serialize_fields();
+        assert_eq!(fields["chain_state"], "null");
+        plugin.deactivate();
+
+        let mut reopened = plugin_with_params(0, 0);
+        reopened.params.deserialize_fields(&fields);
+        activate_at(&mut reopened, 512);
+        assert_eq!(saved_ir(&reopened.params).as_deref(), Some(pick.as_str()));
+        reopened.deactivate();
+    }
+
+    #[test]
+    fn a_chainless_restore_without_a_pick_uses_the_presets_ir() {
+        let presets = factory::load_factory_presets();
+        let with_ir = presets
+            .iter()
+            .position(|p| p.ir_name.is_some())
+            .expect("a factory preset with a cabinet");
+        let no_ir = presets
+            .iter()
+            .position(|p| p.name == "NAM Starter")
+            .expect("the NAM Starter preset");
+        assert!(presets[no_ir].ir_name.is_none());
+        for idx in [with_ir, no_ir] {
+            let mut plugin = plugin_with_params(0, i32::try_from(idx).unwrap());
+            activate_at(&mut plugin, 512);
+            assert_eq!(saved_ir(&plugin.params), presets[idx].ir_name, "{idx}");
+            plugin.deactivate();
+        }
+    }
+
+    /// ST-2 rule: a host preset change leaves Cabinet Level and the IR switch to the host.
+    #[test]
+    fn a_host_preset_change_keeps_the_hosts_cabinet_level_and_switch() {
+        use rustortion_core::ir::cabinet::{ConvolverType, IrCabinet};
+        use rustortion_core::ir::convolver::Convolver;
+
+        let shared = SharedState::default();
+        shared.sample_rate.store(SR.to_bits(), Ordering::Relaxed);
+        let unfiltered = InputFilterConfig {
+            hp_enabled: false,
+            hp_cutoff: 100.0,
+            lp_enabled: false,
+            lp_cutoff: 8000.0,
+        };
+        // Level 1.0 by default; its IR is never decoded (no loader), so the cabinet below stays.
+        let preset = rustortion_core::preset::Preset {
+            name: "Cab off".to_owned(),
+            stages: vec![level(1.0)],
+            ir_name: Some("not decoded.wav".to_owned()),
+            input_filters: unfiltered,
+            ir_enabled: Some(false),
+            ..rustortion_core::preset::Preset::default()
+        };
+        let manager = rustortion_core::preset::Manager::new_from_presets(vec![preset]);
+        *shared.preset_manager.lock().unwrap() = Some(Arc::new(manager));
+        let params = RustortionParams::default();
+        let cabinet = IrCabinet::new(ConvolverType::Fir, 64);
+        let (mut engine, handle, _rt_drop) =
+            Engine::new_for_plugin(48_000, 64, Some(cabinet), 1.0).unwrap();
+        // A unit-impulse cabinet, so the output peak is the cabinet level.
+        let mut convolver = Convolver::new_fir(4);
+        convolver.set_ir(&[1.0]).unwrap();
+        handle.swap_ir_convolver(PreparedIr {
+            name: "delta".to_owned(),
+            convolver: Box::new(convolver),
+        });
+        handle.set_ir_gain(0.5);
+        assert!((impulse_gain(&mut engine) - 0.5).abs() < 1e-4);
+
+        load_preset_task(&handle, &shared, &params, 0);
+        let gain = impulse_gain(&mut engine);
+        assert!(
+            (gain - 0.5).abs() < 1e-4,
+            "cabinet level {gain}, host set 0.5"
+        );
     }
 }
