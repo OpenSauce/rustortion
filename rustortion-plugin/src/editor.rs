@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use nice_plug::editor::ResizeHint;
 use nice_plug::editor::dpi::LogicalSize;
 use nice_plug_iced::iced::{self, PollSubNotifier, Subscription, Task, Theme};
 use nice_plug_iced::{
@@ -26,7 +27,7 @@ use rustortion_ui::messages::Message;
 use rustortion_ui::stages::StageType;
 use rustortion_ui::tabs::Tab;
 
-/// Fixed editor size in logical pixels.
+/// Initial and minimum editor size in logical pixels; the host may resize larger.
 const EDITOR_SIZE: LogicalSize<f32> = LogicalSize::new(900.0, 700.0);
 
 /// Window size and scale shared by every editor this plugin instance opens.
@@ -49,7 +50,8 @@ pub fn create(
     // The derived default poll interval is zero, not the documented 1/64 s.
     let settings = IcedNiceSettings::new()
         .with_tile("Rustortion")
-        .with_poll_interval(Duration::from_secs_f64(1.0 / 64.0));
+        .with_poll_interval(Duration::from_secs_f64(1.0 / 64.0))
+        .with_resize_hint(ResizeHint::resizable().with_min_logical_size(EDITOR_SIZE));
 
     create_iced_editor(
         editor_state,
