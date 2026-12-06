@@ -1,0 +1,30 @@
+# Scene renders
+
+Headless renders of the shared GUI (`SharedApp::view`) from the scene library in
+`rustortion-ui/src/scenes/`, one directory per scene:
+
+- `<id>/rustortion.png`: the scene as `render-scenes` draws it (tiny-skia, no window, GPU or audio).
+- `HASHES`: the sha256 of every `<id>/rustortion.png`.
+
+A scene is fixed data (`SceneBackend`: four presets, a seven-stage chain with one NAM stage, five
+IRs, 48 kHz, a −12.5 dB meter reading), plugin or standalone capabilities, a logical size at scale
+1.0, and the messages sent through `update` before drawing (the tab). The NAM catalog comes from
+the tiny models in `src/scenes/nam/`.
+
+List: `cargo run -p rustortion-ui --features render --bin render-scenes -- --list`
+
+Regenerate: `cargo run -p rustortion-ui --features render --bin render-scenes -- --all --update-hashes`
+(or name scene ids instead of `--all`). Commit the PNGs and `HASHES` together, in the commit that
+intends the change.
+
+Check: `cargo test -p rustortion-ui --features render` renders every scene again and compares both
+the fresh render and the committed PNG with `HASHES` (`scenes::hashes::tests::committed_scenes_match_hashes`).
+`make test` runs it too, since it builds with `--all-features`.
+
+Fonts: renders use the embedded Inter and iced's embedded faces only, so they are the same on
+every machine. A glyph Inter lacks (`⏻`, `▾`, `▸`) shows as a box here even where the real app
+finds it in a system font. To see what this machine's fonts give, write elsewhere:
+`render-scenes --system-fonts --out-dir target/scenes-system --all`.
+
+Known renderer difference: tiny-skia does not clip text that straddles the edge of a scrollable
+(the Amp tab's last visible pick list draws over the Add Stage bar). The wgpu window clips it.

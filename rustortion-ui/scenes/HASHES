@@ -1,0 +1,10 @@
+# sha256 of every committed scene render (rustortion-ui/scenes/<id>/rustortion.png).
+# Regenerate: cargo run -p rustortion-ui --features render --bin render-scenes -- --all --update-hashes
+6bdb9230a889acbff963a60b6a0b47053580feda021cf8a16611b67871d92a4c  plugin-amp-900x700
+0466625266fc843186e11bbc1afdaafbe1d0c5d849849be4cec542606eaa605a  plugin-cabinet-900x700
+dd8451badb160cba1a80cdccba9d1eca5845febac4e14742af4525abaf7f5a62  plugin-effects-900x700
+c2dee41b27ae4149628c68e26f3d0527cedf1a8be6562fc86bf96c6289682c96  plugin-io-900x700
+64c6b2e8435a8ab7331e5d7c4911a2375ade9f8855d0b92f2e0b583c4d9c9135  plugin-nam-1400x900
+e75c838fda0652c0f089f67f5fbe56335e19fce2d197314676491ac230a8d05a  plugin-nam-900x700
+e131aab384c2cb46d561dd9b2a897d5016395e50cba8ced2fec54ee787e86690  standalone-amp-800x600
+756b1694da78dbfc109e45de9b2f3b6c629e779efc1057a7ba820adc6c559884  standalone-nam-800x600
