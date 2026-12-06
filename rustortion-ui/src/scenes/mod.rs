@@ -1,0 +1,287 @@
+//! Scene library for the headless renderer (feature `render`).
+//!
+//! Each scene is a `SharedApp` built from fixed data, a shell (plugin or standalone
+//! capabilities), a logical size and the messages sent through `update` before drawing.
+//! See `rustortion-ui/scenes/README.md`.
+
+pub mod backend;
+pub mod hashes;
+pub mod render;
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::OnceLock;
+
+use iced::widget::container;
+use iced::{Element, Font, Length, Size, Theme};
+use rustortion_core::amp::stages::nam::NamConfig;
+use rustortion_core::ir::cabinet::DEFAULT_IR_GAIN;
+use rustortion_core::nam::{NamLoader, registry};
+use rustortion_core::preset::{InputFilterConfig, Preset};
+
+use crate::app::SharedApp;
+use crate::backend::ParamBackend;
+use crate::components::ir_cabinet_control::IrCabinetControl;
+use crate::components::nam_browser::NamBrowser;
+use crate::components::peak_meter::PeakMeterDisplay;
+use crate::components::pitch_shift_control::PitchShiftControl;
+use crate::font::EMBEDDED_FONT;
+use crate::handlers::hotkey::HotkeyHandler;
+use crate::handlers::preset::PresetHandler;
+use crate::hotkey::HotkeySettings;
+use crate::i18n::{self, Language};
+use crate::messages::Message;
+use crate::stages::{StageConfig, StageType};
+use crate::tabs::Tab;
+use backend::SceneBackend;
+
+/// The model the scene chain's NAM stage loads (a file under `src/scenes/nam/`).
+pub const SCENE_NAM_MODEL: &str = "Scene Amps/Crunch Plexi";
+/// The preset shown as selected.
+pub const SCENE_PRESET: &str = "Scene Crunch";
+/// Number of `.nam` files under `src/scenes/nam/`.
+pub const SCENE_NAM_MODEL_COUNT: usize = 5;
+
+/// Which shell's capabilities, default font and root wrapper a scene uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shell {
+    /// `rustortion-plugin/src/editor.rs`: `Capabilities::plugin()`, no font installed.
+    Plugin,
+    /// `rustortion-standalone/src/gui`: `Capabilities::standalone()`, Inter as default font.
+    Standalone,
+}
+
+/// One render: app state, size and the messages that put the app in the state shown.
+#[derive(Debug, Clone)]
+pub struct Scene {
+    pub id: &'static str,
+    pub shell: Shell,
+    /// Logical size in px.
+    pub size: Size,
+    pub scale: f32,
+    /// Sent through `SharedApp::update`, in order, before drawing.
+    pub messages: fn() -> Vec<Message>,
+}
+
+impl Scene {
+    const fn new(
+        id: &'static str,
+        shell: Shell,
+        (width, height): (f32, f32),
+        messages: fn() -> Vec<Message>,
+    ) -> Self {
+        Self {
+            id,
+            shell,
+            size: Size::new(width, height),
+            scale: 1.0,
+            messages,
+        }
+    }
+
+    /// The app this scene draws. A standalone app first takes one peak-meter poll, as its
+    /// subscription would within 20 ms of opening.
+    pub fn app(&self) -> SharedApp<SceneBackend> {
+        i18n::set_language(Language::English);
+        let backend = match self.shell {
+            Shell::Plugin => SceneBackend::plugin(),
+            Shell::Standalone => SceneBackend::standalone(),
+        };
+        let mut app = scene_app(backend);
+        if self.shell == Shell::Standalone {
+            let _ = app.update(Message::PeakMeterUpdate);
+        }
+        for message in (self.messages)() {
+            let _ = app.update(message);
+        }
+        app
+    }
+
+    /// The root element, wrapped the way the scene's shell wraps `SharedApp::view`.
+    pub fn root<'a>(&self, app: &'a SharedApp<SceneBackend>) -> Element<'a, Message> {
+        match self.shell {
+            Shell::Plugin => app.view(),
+            // `AmplifierApp::view` with no dialog open.
+            Shell::Standalone => container(app.view())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+        }
+    }
+
+    /// The default font the shell hands iced.
+    pub const fn default_font(&self) -> Font {
+        match self.shell {
+            Shell::Plugin => Font::DEFAULT,
+            Shell::Standalone => EMBEDDED_FONT,
+        }
+    }
+
+    /// Both shells' `theme()` return this.
+    pub const fn theme(&self) -> Theme {
+        Theme::TokyoNight
+    }
+}
+
+fn tab(tab: Tab) -> Vec<Message> {
+    vec![Message::TabSelected(tab)]
+}
+
+/// Every scene, in `--list` order.
+pub fn all() -> Vec<Scene> {
+    use Shell::{Plugin, Standalone};
+    vec![
+        Scene::new("plugin-amp-900x700", Plugin, (900.0, 700.0), || {
+            tab(Tab::Amp)
+        }),
+        Scene::new("plugin-nam-900x700", Plugin, (900.0, 700.0), || {
+            tab(Tab::Nam)
+        }),
+        Scene::new("plugin-nam-1400x900", Plugin, (1400.0, 900.0), || {
+            tab(Tab::Nam)
+        }),
+        Scene::new("plugin-effects-900x700", Plugin, (900.0, 700.0), || {
+            tab(Tab::Effects)
+        }),
+        Scene::new("plugin-cabinet-900x700", Plugin, (900.0, 700.0), || {
+            tab(Tab::Cabinet)
+        }),
+        Scene::new("plugin-io-900x700", Plugin, (900.0, 700.0), || tab(Tab::Io)),
+        Scene::new("standalone-amp-800x600", Standalone, (800.0, 600.0), || {
+            tab(Tab::Amp)
+        }),
+        Scene::new("standalone-nam-800x600", Standalone, (800.0, 600.0), || {
+            tab(Tab::Nam)
+        }),
+    ]
+}
+
+/// The scene called `id`.
+pub fn by_id(id: &str) -> Option<Scene> {
+    all().into_iter().find(|s| s.id == id)
+}
+
+/// The scene chain: five amp stages (one NAM) and two effects, all at their defaults.
+pub fn scene_chain() -> Vec<StageConfig> {
+    vec![
+        StageConfig::from(StageType::NoiseGate),
+        StageConfig::from(StageType::Preamp),
+        StageConfig::Nam(NamConfig {
+            model_name: Some(SCENE_NAM_MODEL.to_owned()),
+            ..NamConfig::default()
+        }),
+        StageConfig::from(StageType::ToneStack),
+        StageConfig::from(StageType::PowerAmp),
+        StageConfig::from(StageType::Delay),
+        StageConfig::from(StageType::Reverb),
+    ]
+}
+
+fn scene_presets() -> Vec<Preset> {
+    ["Scene Clean", SCENE_PRESET, "Scene Lead", "Scene Bass"]
+        .into_iter()
+        .map(|name| Preset {
+            name: name.to_owned(),
+            stages: scene_chain(),
+            ir_name: Some(backend::SCENE_IRS[0].to_owned()),
+            ..Preset::default()
+        })
+        .collect()
+}
+
+/// Fills the process-global NAM registry from `src/scenes/nam/` once, and reports how many
+/// models it holds (the directory is baked in at compile time).
+pub fn install_nam_models() -> Result<usize, String> {
+    static LOADED: OnceLock<Result<usize, String>> = OnceLock::new();
+    LOADED
+        .get_or_init(|| {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/scenes/nam");
+            let loader = NamLoader::new(&dir).map_err(|e| e.to_string())?;
+            registry::init_from_loader(&loader);
+            Ok(loader.available_names().len())
+        })
+        .clone()
+}
+
+fn scene_app(backend: SceneBackend) -> SharedApp<SceneBackend> {
+    let stages = scene_chain();
+
+    let mut ir_cabinet_control = IrCabinetControl::new(false, DEFAULT_IR_GAIN);
+    ir_cabinet_control.set_available_irs(backend.get_available_irs());
+
+    let mut preset_handler = PresetHandler::new_from_presets(scene_presets());
+    preset_handler.load_preset_by_name(SCENE_PRESET);
+
+    SharedApp {
+        oversampling_factor: backend.oversampling_factor(),
+        backend,
+        collapsed_stages: vec![false; stages.len()],
+        stages,
+        dirty_params: HashMap::new(),
+        active_tab: Tab::default(),
+        selected_stage_type: StageType::default(),
+        ir_cabinet_control,
+        pitch_shift_control: PitchShiftControl::new(0),
+        preset_handler,
+        peak_meter_display: PeakMeterDisplay::new(),
+        hotkey_handler: HotkeyHandler::new(HotkeySettings::default()),
+        input_filter_config: InputFilterConfig::default(),
+        is_recording: false,
+        nam_browser: NamBrowser::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scene_ids_are_unique_and_match_their_size() {
+        let scenes = all();
+        let mut ids: Vec<&str> = scenes.iter().map(|s| s.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), scenes.len(), "duplicate scene id");
+        for s in &scenes {
+            let suffix = format!("-{}x{}", s.size.width, s.size.height);
+            assert!(s.id.ends_with(&suffix), "{} is not {suffix}", s.id);
+            assert_eq!(s.scale, 1.0);
+        }
+    }
+
+    #[test]
+    fn spec_scenes_exist_with_their_shells() {
+        for (id, shell) in [
+            ("plugin-amp-900x700", Shell::Plugin),
+            ("plugin-nam-900x700", Shell::Plugin),
+            ("plugin-nam-1400x900", Shell::Plugin),
+            ("standalone-amp-800x600", Shell::Standalone),
+            ("standalone-nam-800x600", Shell::Standalone),
+        ] {
+            let scene = by_id(id).unwrap_or_else(|| panic!("missing scene {id}"));
+            assert_eq!(scene.shell, shell, "{id}");
+        }
+    }
+
+    #[test]
+    fn scene_app_applies_messages_and_shell_capabilities() {
+        let nam = by_id("plugin-nam-900x700").expect("scene").app();
+        assert_eq!(nam.active_tab, Tab::Nam);
+        assert!(!nam.backend.capabilities().has_peak_meter);
+
+        let standalone = by_id("standalone-amp-800x600").expect("scene").app();
+        assert_eq!(standalone.active_tab, Tab::Amp);
+        assert!(standalone.backend.capabilities().has_peak_meter);
+        assert_eq!(
+            standalone.preset_handler.selected_preset_name(),
+            Some(SCENE_PRESET)
+        );
+    }
+
+    #[test]
+    fn fixture_models_load_and_include_the_chain_model() {
+        assert_eq!(install_nam_models(), Ok(SCENE_NAM_MODEL_COUNT));
+        assert!(registry::get(SCENE_NAM_MODEL).is_some());
+        assert!(registry::get("Scene Amps/Lead 5150 Full Rig").is_some());
+    }
+}

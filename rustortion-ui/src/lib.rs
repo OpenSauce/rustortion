@@ -38,5 +38,7 @@ pub mod hotkey;
 pub mod i18n;
 pub mod messages;
 pub mod platform;
+#[cfg(feature = "render")]
+pub mod scenes;
 pub mod stages;
 pub mod tabs;

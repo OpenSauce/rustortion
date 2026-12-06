@@ -1,0 +1,6 @@
+{"version": "0.5.4", "architecture": "LSTM",
+ "config": {"input_size": 1, "hidden_size": 1, "num_layers": 1},
+ "weights": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+ "sample_rate": 44100,
+ "metadata": {"gear_make": "Peavey", "gear_model": "5150", "gear_type": "amp_cab",
+              "tone_type": "hi_gain", "modeled_by": "Scene Fixtures", "loudness": -11.8}}
