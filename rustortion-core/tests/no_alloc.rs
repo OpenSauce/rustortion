@@ -654,7 +654,7 @@ mod reset {
 
     #[test]
     fn nonfinite_recovery_does_not_allocate() {
-        // Covers A32's recovery path: the input sanitiser, and the master-bus
+        // Covers A32's recovery path: the input sanitiser, and the post-chain
         // guard's `Engine::reset` when a NaN is made inside the chain.
         for oversample in [1.0, 4.0] {
             let (mut engine, handle, _rx, mut input, mut output) = loaded_engine(oversample);
@@ -674,8 +674,10 @@ mod reset {
             input[5] = f32::NAN;
             input[9] = f32::INFINITY;
 
-            // 48 blocks: the chain NaN reaches the master bus only after the
-            // pitch shifter's 2048-frame latency.
+            // Several 401-sample NaN periods, each caught by the post-chain guard
+            // in its own block. At 4x this is the fast path only; the FIFO path
+            // adds nothing but `replace_nonfinite` + `Engine::reset`, and that
+            // reset is audited by `engine_reset_with_engaged_fifo_does_not_allocate`.
             let violations = check_no_alloc(|| {
                 for _ in 0..48 {
                     engine.process(&input, &mut output).unwrap();
@@ -688,7 +690,7 @@ mod reset {
             assert!(engine.take_nonfinite_seen());
             assert!(
                 resets.load(std::sync::atomic::Ordering::Relaxed) > resets_before,
-                "the master-bus guard never reset the chain at {oversample}x"
+                "the post-chain guard never reset the chain at {oversample}x"
             );
             assert!(output.iter().all(|s| s.is_finite()));
         }

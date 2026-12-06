@@ -146,7 +146,8 @@ pub struct Engine {
     /// Latch for `fast_path_event`, so it is recorded once and not once per
     /// block if the event goes unread.
     fast_path_reported: bool,
-    /// Set when a non-finite sample was replaced, at the input or the master bus.
+    /// Set when a non-finite sample was replaced: at the input, after the chain
+    /// (incl. before each downsample) or on the master bus.
     /// Sticky until read via [`Engine::take_nonfinite_seen`]; the RT thread
     /// only ever sets a `bool` here, reporting happens off the audio thread.
     nonfinite_seen: bool,
@@ -397,7 +398,7 @@ impl Engine {
         self.fast_path_event.take()
     }
 
-    /// Read and clear the non-finite-output flag set by the master-bus guard.
+    /// Read and clear the non-finite flag set by the input and signal-path guards.
     /// Cheap enough to call from the audio thread; the caller is expected to do
     /// the actual reporting elsewhere.
     pub const fn take_nonfinite_seen(&mut self) -> bool {

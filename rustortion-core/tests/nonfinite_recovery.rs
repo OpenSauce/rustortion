@@ -13,6 +13,8 @@ use rustortion_core::amp::stages::reverb::ReverbStage;
 use rustortion_core::audio::engine::{Engine, EngineHandle, PITCH_SHIFTER_LATENCY_FRAMES};
 use rustortion_core::audio::rt_drop::RtDropReceiver;
 use rustortion_core::audio::samplers::Samplers;
+use rustortion_core::ir::cabinet::{ConvolverType, DEFAULT_MAX_IR_MS, IrCabinet};
+use rustortion_core::ir::convolver::Convolver;
 
 const SR: usize = 48_000;
 const SR_F32: f32 = 48_000.0;
@@ -195,7 +197,7 @@ fn nan_inside_the_chain_does_not_silence_the_engine() {
     println!("chain NaN: normal {reference}, levels from the bad block on {levels:?}");
     assert!(
         engine.take_nonfinite_seen(),
-        "the master-bus guard should flag the chain NaN"
+        "the post-chain guard should flag the chain NaN"
     );
     assert_recovered(&levels, reference, "chain NaN");
 }
@@ -258,4 +260,43 @@ fn nan_inside_the_oversampled_chain_neither_panics_nor_silences() {
         let settle = engine.latency_frames().div_ceil(BLOCK);
         assert_recovered(&levels[settle..], reference, "oversampled chain NaN");
     }
+}
+
+/// The master-bus guard is the only one behind the pitch shifter and the cab.
+/// A NaN IR gain (`clamp` passes NaN through) makes the cab emit NaN there.
+#[test]
+fn nan_from_the_cab_is_caught_on_the_master_bus() {
+    let mut convolver = Convolver::new_fir((SR * DEFAULT_MAX_IR_MS) / 1000);
+    let ir: Vec<f32> = (0..64).map(|i| (-(i as f32) / 16.0).exp() * 0.5).collect();
+    convolver.set_ir(&ir).unwrap();
+    let mut cabinet = IrCabinet::new(ConvolverType::Fir, (SR * DEFAULT_MAX_IR_MS) / 1000);
+    cabinet.set_convolver(convolver);
+    let (mut engine, handle, _rx) =
+        Engine::new_for_plugin(SR, BLOCK, Some(cabinet), 1.0).expect("engine should construct");
+
+    let mut output = vec![0.0_f32; BLOCK];
+    for block in 0..WARMUP_BLOCKS {
+        engine.process(&sine_block(block), &mut output).unwrap();
+    }
+    let reference = rms(&output);
+    assert!(reference > 0.01, "warm-up produced no signal ({reference})");
+    assert!(!engine.take_nonfinite_seen());
+
+    handle.set_ir_gain(f32::NAN);
+    engine
+        .process(&sine_block(WARMUP_BLOCKS), &mut output)
+        .unwrap();
+    assert!(
+        output.iter().all(|s| s.is_finite()),
+        "a NaN from the cab reached the output"
+    );
+    assert!(
+        engine.take_nonfinite_seen(),
+        "the master-bus guard should flag the cab NaN"
+    );
+
+    handle.set_ir_gain(1.0);
+    let levels = run_blocks(&mut engine, WARMUP_BLOCKS + 1, 4);
+    println!("cab NaN: normal {reference}, levels after the gain is restored {levels:?}");
+    assert!(levels.iter().all(|&l| l > 0.1 * reference), "{levels:?}");
 }
