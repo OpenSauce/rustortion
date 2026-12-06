@@ -94,9 +94,9 @@ impl PluginBackend {
         log::debug!("GUI edit '{what}' dropped: no active engine");
     }
 
-    /// Read DAW-persisted chain state (from `#[persist]` field).
+    /// Read DAW-persisted chain state (the `chain_state` key).
     pub fn persisted_chain_state(&self) -> Option<Vec<StageConfig>> {
-        self.params.chain_state.lock().ok()?.clone()
+        self.params.chain_state.get()
     }
 
     /// Effective sample rate using the *active* (applied) oversampling factor,
@@ -366,9 +366,8 @@ impl ParamBackend for PluginBackend {
         // Store in SharedState for editor close/reopen within same session
         self.shared_state.store_gui_stages(stages);
         // Store in nih-plug persist field for DAW project save/restore
-        if let Ok(mut cs) = self.params.chain_state.lock() {
-            *cs = Some(stages.to_vec());
-        }
+        // Not a host load, so this must not bump the chain generation.
+        self.params.chain_state.store_from_editor(stages);
         self.mark_state_dirty();
     }
 }

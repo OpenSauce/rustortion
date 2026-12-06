@@ -1,11 +1,12 @@
 use nih_plug::prelude::*;
 use rustortion_core::ir::cabinet::{DEFAULT_IR_GAIN, IR_GAIN_MAX_DB, IR_GAIN_MIN_DB};
 use rustortion_core::preset::InputFilterConfig;
-use rustortion_core::preset::stage_config::StageConfig;
 use rustortion_ui::tabs::Tab;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU32;
+
+use crate::host_state::PersistedChain;
 
 // ---------------------------------------------------------------------------
 // Main plugin parameters
@@ -56,10 +57,10 @@ pub struct RustortionParams {
     #[persist = "ir_name"]
     pub ir_name: Arc<Mutex<Option<String>>>,
 
-    /// Serialized stage chain — persisted with DAW project state so user
-    /// modifications (add/remove/reorder stages) survive save/restore.
-    #[persist = "chain_state"]
-    pub chain_state: Arc<Mutex<Option<Vec<StageConfig>>>>,
+    /// Stage chain, persisted under the key `chain_state`. Nested rather than
+    /// `#[persist]` so its load-detecting bump runs after every persisted field.
+    #[nested]
+    pub chain_state: PersistedChain,
 
     /// Editor tab, so reopening the editor (or the project) lands where it closed.
     #[persist = "active_tab"]
@@ -152,7 +153,7 @@ impl Default for RustortionParams {
 
             oversampling_factor: Arc::new(AtomicU32::new(1)), // 1 = 1x (no oversampling)
             ir_name: Arc::new(Mutex::new(None)),
-            chain_state: Arc::new(Mutex::new(None)),
+            chain_state: PersistedChain::default(),
             active_tab: Arc::new(Mutex::new(Tab::default())),
         }
     }
@@ -161,6 +162,9 @@ impl Default for RustortionParams {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustortion_core::amp::stages::level::LevelConfig;
+    use rustortion_core::preset::stage_config::StageConfig;
+    use std::collections::BTreeMap;
 
     #[test]
     fn input_filters_map_each_param_to_its_field() {
@@ -198,5 +202,81 @@ mod tests {
 
         *params.ir_name.lock().unwrap() = Some("picked".to_owned());
         assert_eq!(params.saved_ir_or(preset_ir()).as_deref(), Some("picked"));
+    }
+
+    #[test]
+    fn param_ids_are_unchanged() {
+        let mut ids: Vec<String> = RustortionParams::default()
+            .param_map()
+            .into_iter()
+            .map(|(id, ..)| id)
+            .collect();
+        ids.sort();
+        let expected = [
+            "hp_cutoff",
+            "hp_enabled",
+            "ir_bypass",
+            "ir_level",
+            "lp_cutoff",
+            "lp_enabled",
+            "output_level",
+            "pitch_shift",
+            "preset_idx",
+        ];
+        assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn persisted_keys_and_chain_bytes_are_unchanged() {
+        let params = RustortionParams::default();
+        let fields = params.serialize_fields();
+        let keys: Vec<&str> = fields.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            [
+                "active_tab",
+                "chain_state",
+                "ir_name",
+                "oversampling_factor"
+            ]
+        );
+        assert_eq!(fields["chain_state"], "null");
+
+        params
+            .chain_state
+            .store_from_editor(&[StageConfig::Level(LevelConfig {
+                gain: 0.5,
+                bypassed: false,
+            })]);
+        assert_eq!(
+            params.serialize_fields()["chain_state"],
+            r#"[{"Level":{"gain":0.5,"bypassed":false}}]"#
+        );
+    }
+
+    /// Through the real derive: one load is one bump, and the cabinet is in place by then.
+    #[test]
+    fn a_state_load_bumps_the_chain_generation_once() {
+        let params = RustortionParams::default();
+        let fields: BTreeMap<String, String> = [
+            ("chain_state", r#"[{"Level":{"gain":0.25}}]"#),
+            ("ir_name", r#""Loaded Cab""#),
+            ("oversampling_factor", "4"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+
+        params.deserialize_fields(&fields);
+        assert_eq!(params.chain_state.generation(), 1);
+        assert_eq!(params.chain_state.get().map(|s| s.len()), Some(1));
+        assert_eq!(params.saved_ir_or(None).as_deref(), Some("Loaded Cab"));
+
+        // A state saved before chain persistence: no key, still a load.
+        let without_chain: BTreeMap<String, String> =
+            [("ir_name".to_owned(), "null".to_owned())].into();
+        params.deserialize_fields(&without_chain);
+        assert_eq!(params.chain_state.generation(), 2);
+        assert!(params.chain_state.get().is_none());
     }
 }
