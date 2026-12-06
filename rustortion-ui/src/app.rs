@@ -244,6 +244,7 @@ impl<B: ParamBackend> SharedApp<B> {
                     self.stages.clone(),
                     self.ir_cabinet_control.get_selected_ir(),
                     self.ir_cabinet_control.get_gain(),
+                    self.ir_cabinet_control.is_bypassed(),
                     self.pitch_shift_control.get_semitones(),
                     self.input_filter_config,
                 );
