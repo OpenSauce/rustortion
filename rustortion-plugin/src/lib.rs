@@ -144,12 +144,35 @@ struct RustortionPlugin {
     /// Latency last reported to the host, so `set_latency_samples` is only
     /// called when it actually changes (it can restart host playback).
     reported_latency: u32,
+    /// Config the last engine's FIFO was engaged under at teardown, so the next
+    /// activation at that config engages it up front (see `remember_fifo`).
+    engaged_fifo: Option<FifoKey>,
     /// One-shot guards so an event on the audio thread is logged once per
     /// activation instead of once per block.
     reported: ReportOnce,
     editor_state: Arc<IcedEditorState>,
     /// Fired by the editor handle on host param/state changes (`poll_events`).
     editor_notifier: PollSubNotifier,
+}
+
+/// What the engaged FIFO's latency depends on. The rate is compared as bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FifoKey {
+    sample_rate_bits: u32,
+    max_buffer_size: u32,
+    oversampling: u32,
+}
+
+impl FifoKey {
+    /// The key of `engine`'s installed samplers at this host config.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn of(engine: &Engine, sample_rate: f32, max_buffer_size: u32) -> Self {
+        Self {
+            sample_rate_bits: sample_rate.to_bits(),
+            max_buffer_size,
+            oversampling: engine.oversample_factor() as u32,
+        }
+    }
 }
 
 /// Bitmask of "already reported" flags. A bitmask rather than a field per
@@ -199,6 +222,7 @@ impl Default for RustortionPlugin {
             input_buf: Vec::new(),
             output_buf: Vec::new(),
             reported_latency: 0,
+            engaged_fifo: None,
             reported: ReportOnce::default(),
             editor_state: editor::editor_state(),
             editor_notifier: PollSubNotifier::new(),
@@ -701,6 +725,178 @@ impl RustortionPlugin {
             ProcessStatus::Tail(tail)
         }
     }
+
+    /// Build the engine for this host config and wire it up. False if it fails.
+    fn install_engine(&mut self, buffer_config: &BufferConfig) -> bool {
+        self.reported.reset();
+        // REV-24: the engine built below starts with its own default IR gain,
+        // so the `process()` delta check must fire on the very first block to
+        // push the real parameter value into it. A sentinel that no gain can
+        // equal guarantees that; carrying the previous activation's value over is
+        // what used to swallow the correction after a reload. (`NEG_INFINITY`,
+        // not `NAN` — a `NaN` comparison is false and would swallow it again.)
+        self.last_ir_gain = f32::NEG_INFINITY;
+        // Same contract for IR bypass, which had the same defect: the fresh
+        // engine below starts unbypassed regardless of what the host has
+        // persisted, so the delta check must fire on the first block.
+        self.last_ir_bypass = None;
+        self.sample_rate = buffer_config.sample_rate;
+        self.shared
+            .sample_rate
+            .store(buffer_config.sample_rate.to_bits(), Ordering::Relaxed);
+        self.shared
+            .max_buffer_size
+            .store(buffer_config.max_buffer_size, Ordering::Relaxed);
+
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let sample_rate = buffer_config.sample_rate as usize;
+        let max_buffer_size = buffer_config.max_buffer_size as usize;
+
+        let max_ir_samples = sample_rate * DEFAULT_MAX_IR_MS / 1000;
+        let ir_cabinet = rustortion_core::ir::cabinet::IrCabinet::new(
+            rustortion_core::ir::cabinet::ConvolverType::Fir,
+            max_ir_samples,
+        );
+
+        // Read oversampling factor from the persisted field.
+        let os_factor =
+            normalize_oversampling(self.params.oversampling_factor.load(Ordering::Relaxed));
+        self.active_oversampling = os_factor;
+        self.shared
+            .requested_oversampling
+            .store(os_factor, Ordering::Relaxed);
+        self.shared
+            .active_oversampling
+            .store(os_factor, Ordering::Relaxed);
+        let oversample_factor = f64::from(os_factor);
+
+        match Engine::new_for_plugin(
+            sample_rate,
+            max_buffer_size,
+            Some(ir_cabinet),
+            oversample_factor,
+        ) {
+            Ok((engine, handle, rt_drop_rx)) => {
+                self.engine = Some(engine);
+                self.engine_handle = Some(handle.clone());
+                self.rt_drop_thread = Some(std::thread::spawn(move || {
+                    rt_drop_rx.run();
+                }));
+
+                // Store handle in shared state for background tasks
+                if let Ok(mut h) = self.shared.engine_handle.lock() {
+                    *h = Some(handle);
+                }
+
+                // Pre-allocate audio buffers
+                self.input_buf.resize(max_buffer_size, 0.0);
+                self.output_buf.resize(max_buffer_size, 0.0);
+                true
+            }
+            Err(e) => {
+                nice_log!("Failed to initialize engine: {e}");
+                false
+            }
+        }
+    }
+
+    /// Load the IR loader, user NAM models and factory presets (disk I/O, main thread).
+    fn load_resources(&mut self) {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let sample_rate = self.sample_rate as usize;
+
+        // Initialize IR loader — used for WAV decoding (resampling, normalization).
+        // Factory IRs are embedded; this also supports user IRs from ~/.config.
+        let ir_dir = dirs::config_dir()
+            .unwrap_or_default()
+            .join("rustortion")
+            .join("impulse_responses");
+        match IrLoader::new(&ir_dir, sample_rate) {
+            Ok(loader) => {
+                let loader = Arc::new(loader);
+                if let Ok(mut l) = self.shared.ir_loader.lock() {
+                    *l = Some(loader);
+                }
+            }
+            Err(e) => nice_log!("Failed to init IR loader: {e}"),
+        }
+
+        // Load user NAM models from ~/.config/rustortion/nam into the
+        // process-global registry so the NAM stage can resolve models.
+        let nam_dir = user_nam_dir();
+        match rustortion_core::nam::NamLoader::new(&nam_dir) {
+            Ok(loader) => {
+                nice_log!("Loaded {} NAM model(s)", loader.available_names().len());
+                rustortion_core::nam::registry::init_from_loader(&loader);
+            }
+            Err(e) => nice_log!("Failed to init NAM loader: {e}"),
+        }
+
+        // Load factory presets (embedded in binary)
+        let factory_presets = factory::load_factory_presets();
+        let names: Vec<String> = factory_presets.iter().map(|p| p.name.clone()).collect();
+        self.preset_names.clone_from(&names);
+        if let Ok(mut editor_names) = self.editor_preset_names.lock() {
+            editor_names.clone_from(&names);
+        }
+        let manager = Arc::new(rustortion_core::preset::Manager::new_from_presets(
+            factory_presets,
+        ));
+        if let Ok(mut m) = self.shared.preset_manager.lock() {
+            *m = Some(manager);
+        }
+    }
+
+    /// Restore the persisted state into the new engine and report its latency.
+    fn restore_and_report_latency(&mut self, context: &impl ActivateContext<Self>) {
+        // Restore the chain, cabinet, pitch and filters. After a host state
+        // load the loaded chain wins; otherwise the editor's session chain does.
+        self.last_preset_idx = self.params.preset_idx.value();
+        // Read before the restore, so a load landing during it is still queued.
+        self.last_seen_generation = self.params.chain_state.generation();
+        restore_state(
+            self.engine_handle.as_ref(),
+            &self.shared,
+            &self.params,
+            self.sample_rate,
+            self.active_oversampling,
+        );
+
+        let remembered = self.engaged_fifo.take();
+        let Some(engine) = self.engine.as_mut() else {
+            return;
+        };
+        // Apply the restore's messages now, so the figure includes the pitch shifter.
+        engine.handle_messages();
+        let max_buffer_size = self.shared.max_buffer_size.load(Ordering::Relaxed);
+        let pre_engage = remembered
+            .is_some_and(|key| key == FifoKey::of(engine, self.sample_rate, max_buffer_size));
+        if pre_engage {
+            engine.engage_fifo();
+        }
+
+        // Report what the first `process()` will see, so it has nothing to re-report.
+        let latency = u32::try_from(engine.latency_frames()).unwrap_or(u32::MAX);
+        context.set_latency_samples(latency);
+        self.reported_latency = latency;
+        if pre_engage {
+            nice_log!(
+                "Oversampling FIFO engaged at activation (it was engaged at this config before). \
+                 Latency {latency} frames."
+            );
+        }
+    }
+
+    /// Remember whether the live engine's FIFO is engaged, keyed by its installed samplers.
+    /// An oversampling change still queued is missed; that costs at most one extra restart.
+    fn remember_fifo(&mut self) {
+        if let Some(engine) = &self.engine {
+            let max_buffer_size = self.shared.max_buffer_size.load(Ordering::Relaxed);
+            self.engaged_fifo = engine
+                .fifo_engaged()
+                .then(|| FifoKey::of(engine, self.sample_rate, max_buffer_size));
+        }
+    }
 }
 
 impl Plugin for RustortionPlugin {
@@ -856,143 +1052,14 @@ impl Plugin for RustortionPlugin {
         buffer_config: &BufferConfig,
         context: &mut impl ActivateContext<Self>,
     ) -> bool {
-        self.reported.reset();
-        // REV-24: the engine built below starts with its own default IR gain,
-        // so the `process()` delta check must fire on the very first block to
-        // push the real parameter value into it. A sentinel that no gain can
-        // equal guarantees that; carrying the previous activation's value over is
-        // what used to swallow the correction after a reload. (`NEG_INFINITY`,
-        // not `NAN` — a `NaN` comparison is false and would swallow it again.)
-        self.last_ir_gain = f32::NEG_INFINITY;
-        // Same contract for IR bypass, which had the same defect: the fresh
-        // engine below starts unbypassed regardless of what the host has
-        // persisted, so the delta check must fire on the first block.
-        self.last_ir_bypass = None;
-        self.sample_rate = buffer_config.sample_rate;
-        self.shared
-            .sample_rate
-            .store(buffer_config.sample_rate.to_bits(), Ordering::Relaxed);
-        self.shared
-            .max_buffer_size
-            .store(buffer_config.max_buffer_size, Ordering::Relaxed);
-
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let sample_rate = buffer_config.sample_rate as usize;
-        let max_buffer_size = buffer_config.max_buffer_size as usize;
-
-        let max_ir_samples = sample_rate * DEFAULT_MAX_IR_MS / 1000;
-        let ir_cabinet = rustortion_core::ir::cabinet::IrCabinet::new(
-            rustortion_core::ir::cabinet::ConvolverType::Fir,
-            max_ir_samples,
-        );
-
-        // Read oversampling factor from the persisted field.
-        let os_factor =
-            normalize_oversampling(self.params.oversampling_factor.load(Ordering::Relaxed));
-        self.active_oversampling = os_factor;
-        self.shared
-            .requested_oversampling
-            .store(os_factor, Ordering::Relaxed);
-        self.shared
-            .active_oversampling
-            .store(os_factor, Ordering::Relaxed);
-        let oversample_factor = f64::from(os_factor);
-
-        match Engine::new_for_plugin(
-            sample_rate,
-            max_buffer_size,
-            Some(ir_cabinet),
-            oversample_factor,
-        ) {
-            Ok((engine, handle, rt_drop_rx)) => {
-                self.engine = Some(engine);
-                self.engine_handle = Some(handle.clone());
-                self.rt_drop_thread = Some(std::thread::spawn(move || {
-                    rt_drop_rx.run();
-                }));
-
-                // Store handle in shared state for background tasks
-                if let Ok(mut h) = self.shared.engine_handle.lock() {
-                    *h = Some(handle);
-                }
-
-                // Initialize IR loader — used for WAV decoding (resampling, normalization).
-                // Factory IRs are embedded; this also supports user IRs from ~/.config.
-                let ir_dir = dirs::config_dir()
-                    .unwrap_or_default()
-                    .join("rustortion")
-                    .join("impulse_responses");
-                match IrLoader::new(&ir_dir, sample_rate) {
-                    Ok(loader) => {
-                        let loader = Arc::new(loader);
-                        if let Ok(mut l) = self.shared.ir_loader.lock() {
-                            *l = Some(loader);
-                        }
-                    }
-                    Err(e) => nice_log!("Failed to init IR loader: {e}"),
-                }
-
-                // Load user NAM models from ~/.config/rustortion/nam into the
-                // process-global registry so the NAM stage can resolve models.
-                let nam_dir = user_nam_dir();
-                match rustortion_core::nam::NamLoader::new(&nam_dir) {
-                    Ok(loader) => {
-                        nice_log!("Loaded {} NAM model(s)", loader.available_names().len());
-                        rustortion_core::nam::registry::init_from_loader(&loader);
-                    }
-                    Err(e) => nice_log!("Failed to init NAM loader: {e}"),
-                }
-
-                // Load factory presets (embedded in binary)
-                let factory_presets = factory::load_factory_presets();
-                let names: Vec<String> = factory_presets.iter().map(|p| p.name.clone()).collect();
-                self.preset_names.clone_from(&names);
-                if let Ok(mut editor_names) = self.editor_preset_names.lock() {
-                    editor_names.clone_from(&names);
-                }
-                let manager = Arc::new(rustortion_core::preset::Manager::new_from_presets(
-                    factory_presets,
-                ));
-                if let Ok(mut m) = self.shared.preset_manager.lock() {
-                    *m = Some(manager);
-                }
-
-                // Pre-allocate audio buffers
-                self.input_buf.resize(max_buffer_size, 0.0);
-                self.output_buf.resize(max_buffer_size, 0.0);
-
-                // Restore the chain, cabinet, pitch and filters. After a host state
-                // load the loaded chain wins; otherwise the editor's session chain does.
-                self.last_preset_idx = self.params.preset_idx.value();
-                // Read before the restore, so a load landing during it is still queued.
-                self.last_seen_generation = self.params.chain_state.generation();
-                restore_state(
-                    self.engine_handle.as_ref(),
-                    &self.shared,
-                    &self.params,
-                    self.sample_rate,
-                    os_factor,
-                );
-
-                // Report plugin delay compensation. The chain and pitch shifter
-                // are configured above via engine messages, which the engine
-                // only applies on its next `process()` call, so this initial
-                // figure covers the oversampling path; `process()` re-reports
-                // as soon as the real latency differs.
-                let latency = self
-                    .engine
-                    .as_ref()
-                    .map_or(0, |e| u32::try_from(e.latency_frames()).unwrap_or(u32::MAX));
-                context.set_latency_samples(latency);
-                self.reported_latency = latency;
-
-                true
-            }
-            Err(e) => {
-                nice_log!("Failed to initialize engine: {e}");
-                false
-            }
+        // Before `install_engine` overwrites the config the memory is keyed by.
+        self.remember_fifo();
+        if !self.install_engine(buffer_config) {
+            return false;
         }
+        self.load_resources();
+        self.restore_and_report_latency(context);
+        true
     }
 
     fn process(
@@ -1145,7 +1212,8 @@ impl Plugin for RustortionPlugin {
         if let Ok(mut m) = self.shared.preset_manager.lock() {
             *m = None;
         }
-        // 2. Drop engine resources
+        // 2. Drop engine resources, keeping its FIFO state for the next activation
+        self.remember_fifo();
         self.engine = None;
         self.engine_handle = None;
         // 3. Join rt_drop_thread
@@ -1358,5 +1426,236 @@ mod tests {
         for (raw, expected) in cases {
             assert_eq!(normalize_oversampling(raw), expected, "raw {raw}");
         }
+    }
+
+    // --- NP-3: activation reports the latency the first `process()` will see ---
+
+    use nice_plug::context::process::SendEventError;
+    use std::cell::{Cell, RefCell};
+
+    /// Records the latency `activate` reports.
+    #[derive(Default)]
+    struct ActivateProbe {
+        latency: Cell<Option<u32>>,
+    }
+
+    impl ActivateContext<RustortionPlugin> for ActivateProbe {
+        fn plugin_api(&self) -> PluginApi {
+            PluginApi::Clap
+        }
+        fn execute(&self, _task: PluginTask) {}
+        fn set_latency_samples(&self, samples: u32) {
+            self.latency.set(Some(samples));
+        }
+        fn set_current_voice_capacity(&self, _capacity: u32) {}
+    }
+
+    /// Records every latency `process` re-reports.
+    struct ProcessProbe {
+        transport: Transport,
+        latencies: RefCell<Vec<u32>>,
+    }
+
+    impl ProcessContext<RustortionPlugin> for ProcessProbe {
+        fn plugin_api(&self) -> PluginApi {
+            PluginApi::Clap
+        }
+        fn execute_background(&self, _task: PluginTask) {}
+        fn execute_gui(&self, _task: PluginTask) {}
+        fn transport(&self) -> &Transport {
+            &self.transport
+        }
+        fn next_event(&mut self) -> Option<PluginNoteEvent<RustortionPlugin>> {
+            None
+        }
+        fn try_send_event(
+            &mut self,
+            _event: PluginNoteEvent<RustortionPlugin>,
+        ) -> Result<(), (PluginNoteEvent<RustortionPlugin>, SendEventError)> {
+            Ok(())
+        }
+        fn set_latency_samples(&self, samples: u32) {
+            self.latencies.borrow_mut().push(samples);
+        }
+        fn request_restart(&self) {}
+        fn set_current_voice_capacity(&self, _capacity: u32) {}
+    }
+
+    /// A plugin whose host params hold `pitch` and `preset` (a host param's value
+    /// can't be set safely outside a wrapper, so the default is replaced).
+    fn plugin_with_params(pitch: i32, preset: i32) -> RustortionPlugin {
+        let params = RustortionParams {
+            pitch_shift: IntParam::new(
+                "Pitch Shift",
+                pitch,
+                IntRange::Linear { min: -24, max: 24 },
+            ),
+            preset_idx: IntParam::new("Preset", preset, IntRange::Linear { min: 0, max: 255 }),
+            ..RustortionParams::default()
+        };
+        RustortionPlugin {
+            params: Arc::new(params),
+            ..RustortionPlugin::default()
+        }
+    }
+
+    /// `activate` without `load_resources`' disk I/O (factory presets are set
+    /// directly), then the `reset()` nice-plug issues after activation.
+    fn activate_at(plugin: &mut RustortionPlugin, max_buffer_size: u32) -> u32 {
+        let config = BufferConfig {
+            sample_rate: SR,
+            min_buffer_size: None,
+            max_buffer_size,
+            process_mode: ProcessMode::Realtime,
+        };
+        plugin.remember_fifo();
+        assert!(plugin.install_engine(&config));
+        let manager =
+            rustortion_core::preset::Manager::new_from_presets(factory::load_factory_presets());
+        *plugin.shared.preset_manager.lock().unwrap() = Some(Arc::new(manager));
+        let probe = ActivateProbe::default();
+        plugin.restore_and_report_latency(&probe);
+        plugin.reset();
+        probe.latency.get().expect("activate must report a latency")
+    }
+
+    /// Run `blocks` stereo host blocks of `len` frames; returns every latency re-reported.
+    fn process_blocks(plugin: &mut RustortionPlugin, len: usize, blocks: usize) -> Vec<u32> {
+        let mut probe = ProcessProbe {
+            transport: Transport::new(SR),
+            latencies: RefCell::new(Vec::new()),
+        };
+        let mut channels = vec![vec![0.1_f32; len]; 2];
+        for _ in 0..blocks {
+            let mut buffer = Buffer::default();
+            // SAFETY: both slices are `len` long and outlive `buffer`.
+            unsafe {
+                buffer.set_slices(len, |slices| {
+                    let (left, right) = channels.split_at_mut(1);
+                    *slices = vec![&mut left[0][..], &mut right[0][..]];
+                });
+            }
+            let mut aux = AuxiliaryBuffers {
+                inputs: &mut [],
+                outputs: &mut [],
+            };
+            plugin.process(&mut buffer, &mut aux, &mut probe);
+        }
+        probe.latencies.into_inner()
+    }
+
+    fn engine_fifo_engaged(plugin: &RustortionPlugin) -> bool {
+        plugin.engine.as_ref().expect("activated").fifo_engaged()
+    }
+
+    /// A plugin whose restore takes the chain path (the host params apply).
+    fn plugin_with_chain(oversampling: u32, pitch: i32) -> RustortionPlugin {
+        let plugin = plugin_with_params(pitch, 0);
+        plugin.params.chain_state.store_from_editor(&[level(1.0)]);
+        plugin
+            .params
+            .oversampling_factor
+            .store(oversampling, Ordering::Relaxed);
+        plugin
+    }
+
+    /// Pitch shifter STFT delay at the host rate (`engine.rs` `PITCH_SHIFTER_LATENCY_FRAMES`).
+    const PITCH_LATENCY: u32 = 2048;
+
+    #[test]
+    fn activation_reports_the_pitch_shifter_and_process_does_not_re_report() {
+        let mut plugin = plugin_with_chain(1, -2);
+
+        assert_eq!(activate_at(&mut plugin, 512), PITCH_LATENCY);
+        assert_eq!(process_blocks(&mut plugin, 512, 4), Vec::<u32>::new());
+        plugin.deactivate();
+
+        assert_eq!(activate_at(&mut plugin, 512), PITCH_LATENCY);
+        assert_eq!(process_blocks(&mut plugin, 512, 4), Vec::<u32>::new());
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn fresh_insert_reports_the_presets_pitch_shifter() {
+        let idx = factory::load_factory_presets()
+            .iter()
+            .position(|p| p.pitch_shift_semitones != 0)
+            .expect("a factory preset with a pitch shift");
+        let mut plugin = plugin_with_params(0, i32::try_from(idx).unwrap());
+
+        assert_eq!(activate_at(&mut plugin, 512), PITCH_LATENCY);
+        assert_eq!(process_blocks(&mut plugin, 512, 4), Vec::<u32>::new());
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn no_pitch_at_1x_reports_zero_and_never_re_reports() {
+        let mut plugin = plugin_with_chain(1, 0);
+
+        assert_eq!(activate_at(&mut plugin, 512), 0);
+        assert_eq!(process_blocks(&mut plugin, 100, 4), Vec::<u32>::new());
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn engaged_fifo_carries_over_to_a_reactivation_at_the_same_config() {
+        let mut plugin = plugin_with_chain(4, 0);
+
+        let disengaged = activate_at(&mut plugin, 512);
+        let reported = process_blocks(&mut plugin, 100, 3);
+        assert_eq!(
+            reported.len(),
+            1,
+            "the ragged block re-reports once: {reported:?}"
+        );
+        let engaged = reported[0];
+        assert!(engaged > disengaged, "{disengaged} -> {engaged}");
+        plugin.deactivate();
+
+        assert_eq!(activate_at(&mut plugin, 512), engaged);
+        assert!(engine_fifo_engaged(&plugin), "engaged before any block");
+        assert_eq!(process_blocks(&mut plugin, 100, 3), Vec::<u32>::new());
+        assert_eq!(process_blocks(&mut plugin, 512, 3), Vec::<u32>::new());
+        plugin.deactivate();
+
+        // A different max_buffer_size is a different prefill: start disengaged...
+        assert_eq!(activate_at(&mut plugin, 1024), disengaged);
+        assert!(!engine_fifo_engaged(&plugin));
+        plugin.deactivate();
+
+        // ...and that cleared the memory for the original config too.
+        assert_eq!(activate_at(&mut plugin, 512), disengaged);
+        assert!(!engine_fifo_engaged(&plugin));
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn engaged_fifo_does_not_carry_over_to_another_oversampling_factor() {
+        let mut plugin = plugin_with_chain(4, -2);
+
+        activate_at(&mut plugin, 512);
+        assert_eq!(process_blocks(&mut plugin, 100, 1).len(), 1);
+        plugin.deactivate();
+
+        plugin
+            .params
+            .oversampling_factor
+            .store(2, Ordering::Relaxed);
+        activate_at(&mut plugin, 512);
+        assert!(!engine_fifo_engaged(&plugin));
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn reactivation_without_deactivate_still_carries_the_fifo_over() {
+        let mut plugin = plugin_with_chain(4, -2);
+
+        activate_at(&mut plugin, 512);
+        let engaged = process_blocks(&mut plugin, 100, 2)[0];
+
+        assert_eq!(activate_at(&mut plugin, 512), engaged);
+        assert!(engine_fifo_engaged(&plugin));
+        assert_eq!(process_blocks(&mut plugin, 100, 2), Vec::<u32>::new());
+        plugin.deactivate();
     }
 }
