@@ -3074,13 +3074,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "benchmark: --release, XDG_CONFIG_HOME set"]
+    #[ignore = "benchmark: --release"]
     fn bench_ir_pick_gui_time() {
-        let ir_dir = dirs::config_dir()
-            .unwrap()
-            .join("rustortion")
-            .join("impulse_responses");
-        std::fs::create_dir_all(&ir_dir).unwrap();
+        // Its own folder under the build directory, never the user's config.
+        let ir_dir = test_dir("bench_ir_pick");
         write_float_wav(&ir_dir.join("ps2_worst_192k.wav"), 192_000, 2);
         write_float_wav(&ir_dir.join("ps2_worst_44k.wav"), 44_100, 2);
         let cases = [
@@ -3124,5 +3121,6 @@ mod tests {
             );
             plugin.deactivate();
         }
+        let _ = std::fs::remove_dir_all(&ir_dir);
     }
 }

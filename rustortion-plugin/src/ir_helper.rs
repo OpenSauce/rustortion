@@ -3,7 +3,7 @@ use rustortion_core::ir::convolver::Convolver;
 use rustortion_core::ir::loader::IrLoader;
 
 /// Decode `name` (the embedded factory copy, else the user folder) into a convolver ready
-/// to swap in. Reads, resamples and builds: never call it on the GUI or audio thread.
+/// to swap in. Reads, resamples and allocates: slow, and never on the audio thread.
 pub fn decode_ir(loader: &IrLoader, name: &str) -> Option<PreparedIr> {
     let samples = crate::factory::get_factory_ir(name)
         .map_or_else(
