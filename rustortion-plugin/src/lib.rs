@@ -835,7 +835,6 @@ impl Plugin for RustortionPlugin {
         )))
     }
 
-    #[allow(clippy::too_many_lines)]
     fn initialize(
         &mut self,
         _audio_io_layout: &AudioIOLayout,
@@ -1257,6 +1256,75 @@ mod tests {
 
         restore_state(Some(&handle), &shared, &params, SR, 1);
         assert_eq!(session_gains(&shared), Some(vec![0.3]));
+    }
+
+    /// Shared state as `initialize()` leaves it: host rate, 1x, factory presets.
+    fn activated_shared() -> SharedState {
+        let shared = SharedState::default();
+        shared.sample_rate.store(SR.to_bits(), Ordering::Relaxed);
+        let manager =
+            rustortion_core::preset::Manager::new_from_presets(factory::load_factory_presets());
+        *shared.preset_manager.lock().unwrap() = Some(Arc::new(manager));
+        shared
+    }
+
+    fn saved_ir(params: &RustortionParams) -> Option<String> {
+        params.ir_name.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn preset_load_yields_to_a_pending_host_load() {
+        let (shared, params) = (activated_shared(), RustortionParams::default());
+        let (_engine, handle, _rt_drop) = Engine::new_for_plugin(48_000, 64, None, 1.0).unwrap();
+        let preset = shared
+            .preset_manager
+            .lock()
+            .unwrap()
+            .as_deref()
+            .unwrap()
+            .get_presets()
+            .iter()
+            .find(|p| p.ir_name.is_some())
+            .cloned()
+            .expect("a factory preset with a cabinet");
+        *params.ir_name.lock().unwrap() = Some("Loaded".to_owned());
+        host_load(&params, r#"[{"Level":{"gain":0.7}}]"#);
+
+        load_preset_task(&handle, &shared, &params, &preset.name);
+        assert_eq!(saved_ir(&params).as_deref(), Some("Loaded"));
+
+        shared
+            .applied_generation
+            .store(params.chain_state.generation(), Ordering::Release);
+        load_preset_task(&handle, &shared, &params, &preset.name);
+        assert_eq!(saved_ir(&params), preset.ir_name);
+    }
+
+    #[test]
+    fn host_state_task_without_a_load_changes_nothing() {
+        let (shared, params) = (activated_shared(), RustortionParams::default());
+        let (_engine, handle, _rt_drop) = Engine::new_for_plugin(48_000, 64, None, 1.0).unwrap();
+        params.chain_state.store_from_editor(&[level(0.3)]);
+        params.oversampling_factor.store(5, Ordering::Relaxed);
+
+        restore_host_state(&handle, &shared, &params);
+        assert_eq!(session_gains(&shared), None);
+        assert_eq!(shared.requested_oversampling.load(Ordering::Relaxed), 1);
+        assert_eq!(applied(&shared), 0);
+    }
+
+    #[test]
+    fn host_state_task_applies_the_load_and_requests_its_oversampling() {
+        let (shared, params) = (activated_shared(), RustortionParams::default());
+        let (_engine, handle, _rt_drop) = Engine::new_for_plugin(48_000, 64, None, 1.0).unwrap();
+        shared.store_gui_stages(&[level(0.1)]);
+        params.oversampling_factor.store(5, Ordering::Relaxed);
+        host_load(&params, r#"[{"Level":{"gain":0.7}}]"#);
+
+        restore_host_state(&handle, &shared, &params);
+        assert_eq!(shared.requested_oversampling.load(Ordering::Relaxed), 4);
+        assert_eq!(applied(&shared), params.chain_state.generation());
+        assert_eq!(session_gains(&shared), Some(vec![0.7]));
     }
 
     #[test]
