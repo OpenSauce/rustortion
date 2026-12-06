@@ -298,6 +298,42 @@ pub struct Translations {
     // Peak meter / status
     pub xruns: &'static str,
     pub cpu: &'static str,
+
+    // Top bar
+    pub record_button: &'static str,
+    pub stop_button: &'static str,
+    pub meter_in: &'static str,
+    pub meter_out: &'static str,
+
+    // Tabs (Design A)
+    pub tab_output: &'static str,
+
+    // NAM tab: Models / IRs list
+    pub list_models: &'static str,
+    pub list_irs: &'static str,
+    pub ir_filter_placeholder: &'static str,
+    pub ir_count: &'static str,
+    pub ir_empty_hint: &'static str,
+
+    // NAM tab: stage card
+    pub nam_add_stage: &'static str,
+    pub nam_after: &'static str,
+    pub nam_before: &'static str,
+    pub nam_edge_input: &'static str,
+    pub nam_edge_output: &'static str,
+    pub nam_edge_cab: &'static str,
+    pub nam_goes_after: &'static str,
+    pub nam_cab_section: &'static str,
+    pub nam_ir_not_found: &'static str,
+    pub nam_ir_previous_playing: &'static str,
+
+    // Settings dialog: Engine and Controls
+    pub engine_section: &'static str,
+    pub applies_immediately: &'static str,
+    pub controls_section: &'static str,
+    pub open_hotkeys: &'static str,
+    pub open_midi: &'static str,
+    pub controls_hint: &'static str,
 }
 
 impl Translations {
@@ -537,6 +573,42 @@ pub static EN: Translations = Translations {
     // Peak meter / status
     xruns: "xruns",
     cpu: "CPU",
+
+    // Top bar
+    record_button: "● Record",
+    stop_button: "■ Stop",
+    meter_in: "IN",
+    meter_out: "OUT",
+
+    // Tabs (Design A)
+    tab_output: "OUTPUT",
+
+    // NAM tab: Models / IRs list
+    list_models: "Models",
+    list_irs: "IRs",
+    ir_filter_placeholder: "Filter IRs…",
+    ir_count: "IRs",
+    ir_empty_hint: "No IRs found.",
+
+    // NAM tab: stage card
+    nam_add_stage: "+ NAM",
+    nam_after: "After",
+    nam_before: "Before",
+    nam_edge_input: "Input",
+    nam_edge_output: "Output",
+    nam_edge_cab: "Cab IR",
+    nam_goes_after: "It will go after:",
+    nam_cab_section: "CAB",
+    nam_ir_not_found: "IR not found",
+    nam_ir_previous_playing: "The previous cab may still be playing.",
+
+    // Settings dialog: Engine and Controls
+    engine_section: "Engine",
+    applies_immediately: "Applies immediately",
+    controls_section: "Controls",
+    open_hotkeys: "Hotkeys...",
+    open_midi: "MIDI...",
+    controls_hint: "Map preset changes to keys or MIDI controls.",
 };
 
 pub static ZH_CN: Translations = Translations {
@@ -767,4 +839,122 @@ pub static ZH_CN: Translations = Translations {
     // Peak meter / status
     xruns: "欠载",
     cpu: "CPU",
+
+    // Top bar
+    record_button: "● 录音",
+    stop_button: "■ 停止",
+    meter_in: "输入",
+    meter_out: "输出",
+
+    // Tabs (Design A)
+    tab_output: "输出",
+
+    // NAM tab: Models / IRs list
+    list_models: "模型",
+    list_irs: "IR",
+    ir_filter_placeholder: "筛选 IR…",
+    ir_count: "个 IR",
+    ir_empty_hint: "未找到 IR。",
+
+    // NAM tab: stage card
+    nam_add_stage: "+ NAM",
+    nam_after: "前",
+    nam_before: "后",
+    nam_edge_input: "输入",
+    nam_edge_output: "输出",
+    nam_edge_cab: "箱体 IR",
+    nam_goes_after: "将插入到以下模块之后：",
+    nam_cab_section: "箱体",
+    nam_ir_not_found: "未找到 IR",
+    nam_ir_previous_playing: "之前的箱体可能仍在播放。",
+
+    // Settings dialog: Engine and Controls
+    engine_section: "引擎",
+    applies_immediately: "立即生效",
+    controls_section: "控制",
+    open_hotkeys: "快捷键...",
+    open_midi: "MIDI...",
+    controls_hint: "将预设切换映射到按键或 MIDI 控制。",
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Getter = fn(&Translations) -> &'static str;
+
+    /// Design A keys (nam-first-a DESIGN.md §15), with the EN text that section gives.
+    const DESIGN_A_KEYS: &[(&str, Getter, &str)] = &[
+        ("record_button", |t| t.record_button, "● Record"),
+        ("stop_button", |t| t.stop_button, "■ Stop"),
+        ("meter_in", |t| t.meter_in, "IN"),
+        ("meter_out", |t| t.meter_out, "OUT"),
+        ("tab_output", |t| t.tab_output, "OUTPUT"),
+        ("list_models", |t| t.list_models, "Models"),
+        ("list_irs", |t| t.list_irs, "IRs"),
+        (
+            "ir_filter_placeholder",
+            |t| t.ir_filter_placeholder,
+            "Filter IRs…",
+        ),
+        ("ir_count", |t| t.ir_count, "IRs"),
+        ("ir_empty_hint", |t| t.ir_empty_hint, "No IRs found."),
+        ("nam_add_stage", |t| t.nam_add_stage, "+ NAM"),
+        ("nam_after", |t| t.nam_after, "After"),
+        ("nam_before", |t| t.nam_before, "Before"),
+        ("nam_edge_input", |t| t.nam_edge_input, "Input"),
+        ("nam_edge_output", |t| t.nam_edge_output, "Output"),
+        ("nam_edge_cab", |t| t.nam_edge_cab, "Cab IR"),
+        ("nam_goes_after", |t| t.nam_goes_after, "It will go after:"),
+        ("nam_cab_section", |t| t.nam_cab_section, "CAB"),
+        ("nam_ir_not_found", |t| t.nam_ir_not_found, "IR not found"),
+        (
+            "nam_ir_previous_playing",
+            |t| t.nam_ir_previous_playing,
+            "The previous cab may still be playing.",
+        ),
+        ("engine_section", |t| t.engine_section, "Engine"),
+        (
+            "applies_immediately",
+            |t| t.applies_immediately,
+            "Applies immediately",
+        ),
+        ("controls_section", |t| t.controls_section, "Controls"),
+        ("open_hotkeys", |t| t.open_hotkeys, "Hotkeys..."),
+        ("open_midi", |t| t.open_midi, "MIDI..."),
+        (
+            "controls_hint",
+            |t| t.controls_hint,
+            "Map preset changes to keys or MIDI controls.",
+        ),
+    ];
+
+    #[test]
+    fn design_a_keys_match_the_spec_in_english() {
+        assert_eq!(DESIGN_A_KEYS.len(), 26);
+        for (key, get, en) in DESIGN_A_KEYS {
+            assert_eq!(get(&EN), *en, "{key}");
+        }
+    }
+
+    #[test]
+    fn design_a_keys_are_filled_in_every_language() {
+        for lang in LANGUAGES {
+            let t = Translations::for_language(*lang);
+            for (key, get, _) in DESIGN_A_KEYS {
+                let value = get(t);
+                assert!(!value.trim().is_empty(), "{key} is empty in {lang}");
+                assert_eq!(value, value.trim(), "{key} has stray whitespace in {lang}");
+            }
+        }
+    }
+
+    #[test]
+    fn design_a_keys_are_translated_in_zh_cn() {
+        // §15 keeps these two identical in both languages.
+        let same = ["nam_add_stage", "open_midi"];
+        for (key, get, _) in DESIGN_A_KEYS {
+            assert_eq!(get(&ZH_CN) == get(&EN), same.contains(key), "{key}");
+        }
+    }
+}

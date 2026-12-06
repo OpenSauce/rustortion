@@ -10,7 +10,7 @@ use std::cell::Cell;
 use anyhow::{Result, anyhow};
 
 use crate::settings::Settings;
-use rustortion_ui::font::{EMBEDDED_FONT, EMBEDDED_FONT_BYTES};
+use rustortion_ui::font::{EMBEDDED_FONT, EMBEDDED_FONT_BYTES, ICON_FONT_BYTES};
 
 pub fn start(settings: Settings) -> Result<()> {
     // Build the state up front so expected failures (no JACK server, unreadable
@@ -33,6 +33,7 @@ pub fn start(settings: Settings) -> Result<()> {
         ..iced::window::Settings::default()
     })
     .font(EMBEDDED_FONT_BYTES)
+    .font(ICON_FONT_BYTES)
     .default_font(EMBEDDED_FONT)
     .theme(AmplifierApp::theme)
     .title("Rustortion")
