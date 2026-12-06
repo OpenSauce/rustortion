@@ -219,20 +219,17 @@ impl ParamBackend for PluginBackend {
         // and may not save the project at all.
         self.mark_state_dirty();
 
-        // The IR runs after downsampling, so it is built at the host rate, not
-        // the oversampled one.
-        let (Some(loader), Some(engine), Some(sr)) =
-            (self.ir_loader(), self.engine(), self.host_sample_rate())
-        else {
+        // The loader resamples to the host rate: the IR runs after downsampling.
+        let (Some(loader), Some(engine)) = (self.ir_loader(), self.engine()) else {
             Self::note_dropped_edit("set_ir");
             return;
         };
         // Try embedded factory IR first
         if let Some(bytes) = crate::factory::get_factory_ir(name) {
-            crate::ir_helper::load_and_set_ir_from_bytes(&engine, &loader, name, &bytes, sr);
+            crate::ir_helper::load_and_set_ir_from_bytes(&engine, &loader, name, &bytes);
         } else {
             // Fall back to filesystem (user-added IRs)
-            crate::ir_helper::load_and_set_ir(&engine, &loader, name, sr);
+            crate::ir_helper::load_and_set_ir(&engine, &loader, name);
         }
     }
 

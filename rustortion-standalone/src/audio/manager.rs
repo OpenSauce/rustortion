@@ -98,13 +98,7 @@ impl Manager {
             .expect("Failed to spawn RT drop service thread");
 
         let ir_load_handle = ir_loader.map(|loader| {
-            load_service::spawn(
-                loader,
-                engine_handle.clone(),
-                sample_rate,
-                DEFAULT_MAX_IR_MS,
-                convolver_type,
-            )
+            load_service::spawn(loader, engine_handle.clone(), sample_rate, convolver_type)
         });
 
         let jack_handler =

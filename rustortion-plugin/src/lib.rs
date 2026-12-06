@@ -1,5 +1,6 @@
 use nih_plug::prelude::*;
 use rustortion_core::audio::engine::{Engine, EngineHandle};
+use rustortion_core::ir::cabinet::{DEFAULT_IR_GAIN, DEFAULT_MAX_IR_MS};
 use rustortion_core::ir::loader::IrLoader;
 use rustortion_core::preset::stage_config::StageConfig;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -163,7 +164,7 @@ impl Default for RustortionPlugin {
             preset_names: Vec::new(),
             editor_preset_names: Arc::new(Mutex::new(Vec::new())),
             last_preset_idx: -1,
-            last_ir_gain: util::db_to_gain(-20.0),
+            last_ir_gain: DEFAULT_IR_GAIN,
             last_ir_bypass: None,
             active_oversampling: 1, // 1x (no oversampling)
             input_buf: Vec::new(),
@@ -262,11 +263,11 @@ struct OversamplingEvent {
 
 /// Load a cabinet IR by name, preferring the embedded factory copy and falling
 /// back to the filesystem for user-added IRs.
-fn load_ir_by_name(handle: &EngineHandle, loader: &IrLoader, ir_name: &str, sample_rate: f32) {
+fn load_ir_by_name(handle: &EngineHandle, loader: &IrLoader, ir_name: &str) {
     if let Some(bytes) = factory::get_factory_ir(ir_name) {
-        ir_helper::load_and_set_ir_from_bytes(handle, loader, ir_name, &bytes, sample_rate);
+        ir_helper::load_and_set_ir_from_bytes(handle, loader, ir_name, &bytes);
     } else {
-        ir_helper::load_and_set_ir(handle, loader, ir_name, sample_rate);
+        ir_helper::load_and_set_ir(handle, loader, ir_name);
     }
 }
 
@@ -350,7 +351,7 @@ fn do_load_preset(
     // Load IR if specified
     if let Some(ir_name) = &preset.ir_name {
         if let Some(loader) = ir_loader {
-            load_ir_by_name(handle, loader, ir_name, sample_rate);
+            load_ir_by_name(handle, loader, ir_name);
         }
     } else {
         handle.clear_ir();
@@ -687,7 +688,7 @@ impl Plugin for RustortionPlugin {
         let sample_rate = buffer_config.sample_rate as usize;
         let max_buffer_size = buffer_config.max_buffer_size as usize;
 
-        let max_ir_samples = sample_rate * 35 / 1000; // 35ms max IR (cab sim only, no room tail)
+        let max_ir_samples = sample_rate * DEFAULT_MAX_IR_MS / 1000;
         let ir_cabinet = rustortion_core::ir::cabinet::IrCabinet::new(
             rustortion_core::ir::cabinet::ConvolverType::Fir,
             max_ir_samples,
@@ -843,7 +844,7 @@ impl Plugin for RustortionPlugin {
                             && let Some(loader) =
                                 self.shared.ir_loader.lock().ok().and_then(|g| g.clone())
                         {
-                            load_ir_by_name(handle, &loader, ir_name, self.sample_rate);
+                            load_ir_by_name(handle, &loader, ir_name);
                         }
 
                         if let Some(preset) = &preset {

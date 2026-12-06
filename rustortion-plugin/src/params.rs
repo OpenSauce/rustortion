@@ -1,4 +1,5 @@
 use nih_plug::prelude::*;
+use rustortion_core::ir::cabinet::{DEFAULT_IR_GAIN, IR_GAIN_MAX_DB, IR_GAIN_MIN_DB};
 use rustortion_core::preset::InputFilterConfig;
 use rustortion_core::preset::stage_config::StageConfig;
 use rustortion_ui::tabs::Tab;
@@ -16,7 +17,9 @@ pub struct RustortionParams {
     #[id = "output_level"]
     pub output_level: FloatParam,
 
-    #[id = "ir_gain"]
+    // Not `ir_gain`: projects saved under that id hold make-up values (-20 dB) for
+    // peak-normalised IRs, which must not be restored onto level-matched ones.
+    #[id = "ir_level"]
     pub ir_gain: FloatParam,
 
     #[id = "ir_bypass"]
@@ -103,11 +106,11 @@ impl Default for RustortionParams {
 
             ir_gain: FloatParam::new(
                 "Cabinet Level",
-                util::db_to_gain(-20.0),
+                DEFAULT_IR_GAIN,
                 FloatRange::Skewed {
-                    min: util::db_to_gain(-30.0),
-                    max: util::db_to_gain(6.0),
-                    factor: FloatRange::gain_skew_factor(-30.0, 6.0),
+                    min: util::db_to_gain(IR_GAIN_MIN_DB),
+                    max: util::db_to_gain(IR_GAIN_MAX_DB),
+                    factor: FloatRange::gain_skew_factor(IR_GAIN_MIN_DB, IR_GAIN_MAX_DB),
                 },
             )
             .with_smoother(SmoothingStyle::Logarithmic(50.0))

@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 pub mod manager;
 pub mod stage_config;
 
+use crate::ir::cabinet::DEFAULT_IR_GAIN;
+
 pub use manager::Manager;
 pub use stage_config::{StageCategory, StageConfig, StageType};
 
@@ -32,7 +34,9 @@ pub struct Preset {
     pub author: Option<String>,
     pub stages: Vec<StageConfig>,
     pub ir_name: Option<String>,
-    #[serde(default = "default_ir_gain")]
+    /// Linear cab level. Stored as `ir_level`: the old `ir_gain` key held make-up values
+    /// (~0.1) for peak-normalised IRs and is deliberately ignored.
+    #[serde(rename = "ir_level", default = "default_ir_gain")]
     pub ir_gain: f32,
     #[serde(default)]
     pub pitch_shift_semitones: i32,
@@ -41,7 +45,7 @@ pub struct Preset {
 }
 
 const fn default_ir_gain() -> f32 {
-    0.1
+    DEFAULT_IR_GAIN
 }
 
 impl Default for Preset {
@@ -52,7 +56,7 @@ impl Default for Preset {
             description: None,
             stages: Vec::new(),
             ir_name: None,
-            ir_gain: 0.1,
+            ir_gain: DEFAULT_IR_GAIN,
             pitch_shift_semitones: 0,
             input_filters: InputFilterConfig::default(),
         }
@@ -88,5 +92,40 @@ impl Preset {
     pub fn with_author(mut self, author: &str) -> Self {
         self.author = Some(author.to_string());
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Presets saved before IRs were level-matched carry `ir_gain` ≈ 0.1; reading
+    /// that as the new level would leave the cab 20 dB down.
+    #[test]
+    fn legacy_ir_gain_key_is_ignored() {
+        let preset: Preset = serde_json::from_str(
+            r#"{"name": "Old", "stages": [], "ir_name": null, "ir_gain": 0.1}"#,
+        )
+        .unwrap();
+        assert_eq!(preset.ir_gain, DEFAULT_IR_GAIN);
+    }
+
+    #[test]
+    fn ir_level_round_trips() {
+        let preset = Preset {
+            ir_gain: 0.5,
+            ..Preset::default()
+        };
+        let json = serde_json::to_string(&preset).unwrap();
+        assert!(json.contains(r#""ir_level":0.5"#), "{json}");
+        assert_eq!(serde_json::from_str::<Preset>(&json).unwrap().ir_gain, 0.5);
+    }
+
+    #[test]
+    fn default_cab_level_is_unity() {
+        assert_eq!(Preset::default().ir_gain, 1.0);
+        let preset: Preset =
+            serde_json::from_str(r#"{"name": "Bare", "stages": [], "ir_name": null}"#).unwrap();
+        assert_eq!(preset.ir_gain, 1.0);
     }
 }

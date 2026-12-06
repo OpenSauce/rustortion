@@ -51,7 +51,7 @@
     }
   ],
   "ir_name": "Jesterdyne/Engl/sm57-right-01.wav",
-  "ir_gain": 0.16,
+  "ir_level": 1.0,
   "input_filters": {
     "hp_enabled": true,
     "hp_cutoff": 131.0,

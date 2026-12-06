@@ -35,7 +35,7 @@
     }
   ],
   "ir_name": "Science Amplification/Bass/6x10/Science 6x10 SC10 SM57.wav",
-  "ir_gain": 0.17,
+  "ir_level": 1.0,
   "input_filters": {
     "hp_enabled": true,
     "hp_cutoff": 25.0,
