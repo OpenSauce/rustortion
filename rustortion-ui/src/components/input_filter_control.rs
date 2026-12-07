@@ -6,7 +6,7 @@ use iced::{Alignment, Element};
 
 use crate::components::widgets::common::{dimmed_if, slider_with_value};
 use crate::messages::Message;
-use crate::theme::{self, ColorTheme, LABEL_COLUMN, ROW_GAP, ROW_HEIGHT};
+use crate::theme::{self, ColorTheme, FIELD_HEIGHT, LABEL_COLUMN, ROW_GAP};
 use crate::tr;
 
 /// One filter on one row (I-2): checkbox and name in the label column, then cutoff and value.
@@ -31,14 +31,15 @@ impl FilterRow {
             .style(theme::checkbox);
         let shown = format!("{:.0} {}", self.cutoff, tr!(hz));
         let cutoff = slider_with_value(self.range, self.cutoff, self.on_cutoff, shown, 1.0);
+        // Field height, as `input-800x600.png` draws it: the 24 px pitch of a pick-list row.
         row![toggle, dimmed_if(!self.enabled, theme, cutoff)]
-            .height(ROW_HEIGHT)
+            .height(FIELD_HEIGHT)
             .align_y(Alignment::Center)
             .into()
     }
 }
 
-/// The "Input Filters" body: Highpass then Lowpass, one row each.
+/// The "Input Filters" body: Highpass then Lowpass, one 22 px row each, 24 px apart.
 pub fn view<'a>(config: &InputFilterConfig, theme: ColorTheme) -> Element<'a, Message> {
     let highpass = FilterRow {
         name: tr!(highpass),

@@ -71,7 +71,8 @@ fn bands_end_on_the_hairline_whether_or_not_the_list_scrolls() {
     }
 }
 
-/// The Input Filters body alone, Highpass on and Lowpass off, 760 × 42 (rows at 0 and 22).
+/// The Input Filters body alone, Highpass on and Lowpass off: 22 px rows, 24 px apart
+/// (`input-800x600.png`).
 fn filters(theme: ColorTheme) -> iced::Element<'static, Message> {
     let config = InputFilterConfig {
         hp_enabled: true,
@@ -81,7 +82,9 @@ fn filters(theme: ColorTheme) -> iced::Element<'static, Message> {
     input_filter_control::view(&config, theme)
 }
 
-const FILTERS: Size = Size::new(760.0, 42.0);
+const FILTERS: Size = Size::new(760.0, 46.0);
+/// Top of the Lowpass row.
+const LOWPASS: u32 = 24;
 
 #[test]
 fn an_off_filter_dims_its_slider_but_not_its_name_and_still_drags() {
@@ -92,7 +95,7 @@ fn an_off_filter_dims_its_slider_but_not_its_name_and_still_drags() {
     let r = render_element(filters(theme), FILTERS, &theme.theme()).expect("render");
     let accent = rgb(p.accent);
     let row_has = |y0: u32, x0: u32, x1: u32, color: [u8; 3]| {
-        (y0..y0 + 20).any(|y| (x0..x1).any(|x| pixel(&r, x, y) == color))
+        (y0..y0 + 22).any(|y| (x0..x1).any(|x| pixel(&r, x, y) == color))
     };
     // Slider column starts at 144 (the label column) in this element.
     assert!(
@@ -100,13 +103,13 @@ fn an_off_filter_dims_its_slider_but_not_its_name_and_still_drags() {
         "Highpass slider has an accent fill"
     );
     assert!(
-        !row_has(22, 144, 700, accent),
+        !row_has(LOWPASS, 144, 700, accent),
         "Lowpass (off) slider drew accent"
     );
 
     // The name of the off filter: as bright as the name of the on one.
     let brightest = |y0: u32| {
-        (y0..y0 + 20)
+        (y0..y0 + 22)
             .flat_map(|y| (24..140).map(move |x| (x, y)))
             .map(|(x, y)| pixel(&r, x, y).iter().map(|&c| u32::from(c)).sum::<u32>())
             .max()
@@ -117,13 +120,13 @@ fn an_off_filter_dims_its_slider_but_not_its_name_and_still_drags() {
         .map(|&c| u32::from(c))
         .sum();
     assert!(
-        brightest(22) > dimmed_text + 30,
+        brightest(LOWPASS) > dimmed_text + 30,
         "Lowpass name is dimmed: {} vs dimmed text {dimmed_text}",
-        brightest(22)
+        brightest(LOWPASS)
     );
 
     // A press on the off filter's slider still sets its cutoff.
-    let messages = press_at(filters(theme), FILTERS, Point::new(600.0, 32.0)).expect("press");
+    let messages = press_at(filters(theme), FILTERS, Point::new(600.0, 35.0)).expect("press");
     assert!(
         messages
             .iter()
