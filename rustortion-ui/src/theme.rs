@@ -177,6 +177,44 @@ pub const TOKYO_NIGHT: Palette = Palette {
     line: rgb(0x2a_2e42),
 };
 
+/// SauceEQ's dark look on the Rail layout (sauce-brand mapping).
+pub const SAUCE_DARK: Palette = Palette {
+    window: rgb(0x0b_0b0b),
+    field: rgb(0x1f_1f1f),
+    raised: rgb(0x35_3535),
+    track: rgb(0x5f_5f5f),
+    title: rgb(0xf2_f2f2),
+    text: rgb(0xb1_b1b1),
+    label: rgb(0x96_9696),
+    meta: rgb(0x79_7979),
+    disabled: rgb(0x4a_4a4a),
+    accent: rgb(0xff_5caa),
+    success: rgb(0x8c_c265),
+    warning: rgb(0xe3_c04a),
+    danger: rgb(0xf0_506e),
+    band: rgb(0x13_1313),
+    line: rgb(0x3e_3e3e),
+};
+
+/// SauceEQ's light look; the first light palette.
+pub const SAUCE_LIGHT: Palette = Palette {
+    window: rgb(0xff_ffff),
+    field: rgb(0xe8_e3ee),
+    raised: rgb(0xd2_cadd),
+    track: rgb(0x97_90a0),
+    title: rgb(0x1d_1524),
+    text: rgb(0x5d_5469),
+    label: rgb(0x65_5a77),
+    meta: rgb(0x78_6f83),
+    disabled: rgb(0xc1_bec6),
+    accent: rgb(0xe0_107a),
+    success: rgb(0x54_8133),
+    warning: rgb(0x8d_7216),
+    danger: rgb(0xe7_143b),
+    band: rgb(0xf4_f1f7),
+    line: rgb(0xbd_b3ca),
+};
+
 impl Palette {
     /// An iced theme carrying this palette in its extended palette (see [`Palette::of`]).
     pub fn to_theme(self, name: &'static str) -> Theme {
@@ -248,6 +286,8 @@ impl Palette {
 pub enum ColorTheme {
     Rail,
     TokyoNight,
+    SauceDark,
+    SauceLight,
 }
 
 impl Default for ColorTheme {
@@ -261,10 +301,21 @@ static TOKYO_NIGHT_THEME: LazyLock<Theme> =
     LazyLock::new(|| TOKYO_NIGHT.to_theme("Rustortion Tokyo Night"));
 static RAIL_DIM: LazyLock<Theme> = LazyLock::new(|| dim_theme(&RAIL_THEME));
 static TOKYO_NIGHT_DIM: LazyLock<Theme> = LazyLock::new(|| dim_theme(&TOKYO_NIGHT_THEME));
+static SAUCE_DARK_THEME: LazyLock<Theme> =
+    LazyLock::new(|| SAUCE_DARK.to_theme("Rustortion Sauce Dark"));
+static SAUCE_LIGHT_THEME: LazyLock<Theme> =
+    LazyLock::new(|| SAUCE_LIGHT.to_theme("Rustortion Sauce Light"));
+static SAUCE_DARK_DIM: LazyLock<Theme> = LazyLock::new(|| dim_theme(&SAUCE_DARK_THEME));
+static SAUCE_LIGHT_DIM: LazyLock<Theme> = LazyLock::new(|| dim_theme(&SAUCE_LIGHT_THEME));
 
 impl ColorTheme {
     /// In the theme picker's order.
-    pub const ALL: [Self; 2] = [Self::TokyoNight, Self::Rail];
+    pub const ALL: [Self; 4] = [
+        Self::TokyoNight,
+        Self::Rail,
+        Self::SauceDark,
+        Self::SauceLight,
+    ];
     /// Tokyo Night until the charcoal palette is finished (RL-1 update 2).
     pub const DEFAULT: Self = Self::TokyoNight;
 
@@ -273,6 +324,8 @@ impl ColorTheme {
         match self {
             Self::Rail => "rail",
             Self::TokyoNight => "tokyo_night",
+            Self::SauceDark => "sauce_dark",
+            Self::SauceLight => "sauce_light",
         }
     }
 
@@ -288,6 +341,8 @@ impl ColorTheme {
         match self {
             Self::Rail => &RAIL,
             Self::TokyoNight => &TOKYO_NIGHT,
+            Self::SauceDark => &SAUCE_DARK,
+            Self::SauceLight => &SAUCE_LIGHT,
         }
     }
 
@@ -296,6 +351,8 @@ impl ColorTheme {
         match self {
             Self::Rail => RAIL_THEME.clone(),
             Self::TokyoNight => TOKYO_NIGHT_THEME.clone(),
+            Self::SauceDark => SAUCE_DARK_THEME.clone(),
+            Self::SauceLight => SAUCE_LIGHT_THEME.clone(),
         }
     }
 
@@ -304,6 +361,8 @@ impl ColorTheme {
         match self {
             Self::Rail => &RAIL_DIM,
             Self::TokyoNight => &TOKYO_NIGHT_DIM,
+            Self::SauceDark => &SAUCE_DARK_DIM,
+            Self::SauceLight => &SAUCE_LIGHT_DIM,
         }
     }
 }
@@ -314,6 +373,8 @@ impl std::fmt::Display for ColorTheme {
         f.write_str(match self {
             Self::Rail => crate::tr!(theme_rail),
             Self::TokyoNight => crate::tr!(theme_tokyo_night),
+            Self::SauceDark => crate::tr!(theme_sauce_dark),
+            Self::SauceLight => crate::tr!(theme_sauce_light),
         })
     }
 }
@@ -943,6 +1004,128 @@ mod tests {
     }
 
     #[test]
+    fn sauce_dark_palette_is_the_brand_mapping() {
+        // sauce-brand rustortion/mapping.md e7fabfc.
+        let p = SAUCE_DARK;
+        for (c, hex, what) in [
+            (p.window, 0x0b_0b0b, "window"),
+            (p.field, 0x1f_1f1f, "field"),
+            (p.raised, 0x35_3535, "raised"),
+            (p.track, 0x5f_5f5f, "track"),
+            (p.title, 0xf2_f2f2, "title"),
+            (p.text, 0xb1_b1b1, "text"),
+            (p.label, 0x96_9696, "label"),
+            (p.meta, 0x79_7979, "meta"),
+            (p.disabled, 0x4a_4a4a, "disabled"),
+            (p.accent, 0xff_5caa, "accent"),
+            (p.success, 0x8c_c265, "success"),
+            (p.warning, 0xe3_c04a, "warning"),
+            (p.danger, 0xf0_506e, "danger"),
+            (p.band, 0x13_1313, "band"),
+            (p.line, 0x3e_3e3e, "line"),
+        ] {
+            assert_hex(c, hex, what);
+        }
+    }
+
+    #[test]
+    fn sauce_light_palette_is_the_brand_mapping() {
+        // sauce-brand rustortion/mapping.md e7fabfc.
+        let p = SAUCE_LIGHT;
+        for (c, hex, what) in [
+            (p.window, 0xff_ffff, "window"),
+            (p.field, 0xe8_e3ee, "field"),
+            (p.raised, 0xd2_cadd, "raised"),
+            (p.track, 0x97_90a0, "track"),
+            (p.title, 0x1d_1524, "title"),
+            (p.text, 0x5d_5469, "text"),
+            (p.label, 0x65_5a77, "label"),
+            (p.meta, 0x78_6f83, "meta"),
+            (p.disabled, 0xc1_bec6, "disabled"),
+            (p.accent, 0xe0_107a, "accent"),
+            (p.success, 0x54_8133, "success"),
+            (p.warning, 0x8d_7216, "warning"),
+            (p.danger, 0xe7_143b, "danger"),
+            (p.band, 0xf4_f1f7, "band"),
+            (p.line, 0xbd_b3ca, "line"),
+        ] {
+            assert_hex(c, hex, what);
+        }
+    }
+
+    #[test]
+    fn sauce_hierarchy_contrasts() {
+        // TH-2 spec, the mapping's table recomputed: label, band, line, accent on the window.
+        for (kind, label, band, line, accent) in [
+            (ColorTheme::SauceDark, 6.65, 1.06, 1.84, 6.90),
+            (ColorTheme::SauceLight, 6.40, 1.12, 2.01, 4.64),
+        ] {
+            let p = kind.palette();
+            for (actual, expected, what) in [
+                (contrast(p.label, p.window), label, "label"),
+                (contrast(p.band, p.window), band, "band"),
+                (contrast(p.line, p.window), line, "line"),
+                (contrast(p.accent, p.window), accent, "accent"),
+            ] {
+                assert!(
+                    (actual - expected).abs() <= 0.05,
+                    "{kind:?} {what}: {actual:.3} is not {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_sauce_themes_dim_to_the_computed_values() {
+        // TH-2 spec "Dimmed values": window, text at 0.6, danger at 0.6, then dim_text.
+        for (kind, [window, accent, danger, title, text, label, meta]) in [
+            (
+                ColorTheme::SauceDark,
+                [
+                    0x0b_0b0b, 0x6f_6f6f, 0x94_3446, 0x96_9696, 0x7a_7a7a, 0x7a_7a7a, 0x79_7979,
+                ],
+            ),
+            (
+                ColorTheme::SauceLight,
+                [
+                    0xff_ffff, 0x9e_98a5, 0xf1_7289, 0x77_737c, 0x7a_7384, 0x7b_718a, 0x7b_7285,
+                ],
+            ),
+        ] {
+            let d = Palette::of(kind.dimmed());
+            for (c, hex, what) in [
+                (d.window, window, "window"),
+                (d.accent, accent, "accent"),
+                (d.danger, danger, "danger"),
+                (d.title, title, "title"),
+                (d.text, text, "text"),
+                (d.label, label, "label"),
+                (d.meta, meta, "meta"),
+            ] {
+                assert_hex(c, hex, &format!("{kind:?} {what}"));
+            }
+            let fill = slider(kind.dimmed(), widget::slider::Status::Active)
+                .rail
+                .backgrounds
+                .0;
+            assert_eq!(fill, Background::Color(d.accent), "{kind:?} slider fill");
+        }
+    }
+
+    #[test]
+    fn only_the_light_theme_is_light() {
+        for kind in ColorTheme::ALL {
+            let dark = kind != ColorTheme::SauceLight;
+            assert_eq!(kind.theme().extended_palette().is_dark, dark, "{kind:?}");
+            assert_eq!(
+                kind.dimmed().extended_palette().is_dark,
+                dark,
+                "{kind:?} dimmed"
+            );
+        }
+    }
+
+    #[test]
     fn hierarchy_contrasts_match_the_rl2_spec() {
         // RL-2 spec H-4, H-8, H-10: label on window, band vs window, dimmed value. IX-2 lifts
         // the dimmed label to 4.5:1 (UX audit finding 6: keep 0.87 Tokyo, 0.80 Rail).
@@ -988,7 +1171,7 @@ mod tests {
     }
 
     #[test]
-    fn every_live_pair_meets_wcag_contrast_in_both_palettes() {
+    fn every_live_pair_meets_wcag_contrast_in_every_palette() {
         // IX-2, UX audit finding 6: 4.5:1 for text (SC 1.4.3), 3:1 for control parts (1.4.11).
         use crate::components::minimap::{BlockState, block_color};
         use widget::scrollable::Status;
@@ -1084,6 +1267,15 @@ mod tests {
             serde_json::to_string(&ColorTheme::Rail).unwrap(),
             r#""rail""#
         );
+        // TH-2.
+        assert_eq!(
+            serde_json::to_string(&ColorTheme::SauceDark).unwrap(),
+            r#""sauce_dark""#
+        );
+        assert_eq!(
+            serde_json::to_string(&ColorTheme::SauceLight).unwrap(),
+            r#""sauce_light""#
+        );
         for kind in ColorTheme::ALL {
             let json = serde_json::to_string(&kind).unwrap();
             assert_eq!(serde_json::from_str::<ColorTheme>(&json).unwrap(), kind);
@@ -1123,7 +1315,7 @@ mod tests {
     #[test]
     fn themes_show_their_proper_names_in_picker_order() {
         let names: Vec<String> = ColorTheme::ALL.iter().map(ToString::to_string).collect();
-        assert_eq!(names, ["Tokyo Night", "Rail"]);
+        assert_eq!(names, ["Tokyo Night", "Rail", "Sauce Dark", "Sauce Light"]);
     }
 
     #[test]

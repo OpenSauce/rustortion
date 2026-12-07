@@ -131,6 +131,8 @@ pub struct Translations {
     pub theme: &'static str,
     pub theme_tokyo_night: &'static str,
     pub theme_rail: &'static str,
+    pub theme_sauce_dark: &'static str,
+    pub theme_sauce_light: &'static str,
 
     // Tuner dialog
     pub tuner_title: &'static str,
@@ -498,6 +500,8 @@ pub static EN: Translations = Translations {
     theme: "Theme",
     theme_tokyo_night: "Tokyo Night",
     theme_rail: "Rail",
+    theme_sauce_dark: "Sauce Dark",
+    theme_sauce_light: "Sauce Light",
 
     // Tuner dialog
     tuner_title: "Tuner",
@@ -856,6 +860,8 @@ pub static ZH_CN: Translations = Translations {
     theme: "主题",
     theme_tokyo_night: "Tokyo Night",
     theme_rail: "Rail",
+    theme_sauce_dark: "Sauce Dark",
+    theme_sauce_light: "Sauce Light",
 
     // Tuner dialog
     tuner_title: "调音器",
@@ -1291,6 +1297,17 @@ mod tests {
             (ZH_CN.theme, ZH_CN.theme_tokyo_night, ZH_CN.theme_rail),
             ("主题", "Tokyo Night", "Rail")
         );
+    }
+
+    #[test]
+    fn sauce_theme_names_are_the_same_in_every_language() {
+        // TH-2: proper names are not translated (P-1).
+        for t in [&EN, &ZH_CN] {
+            assert_eq!(
+                (t.theme_sauce_dark, t.theme_sauce_light),
+                ("Sauce Dark", "Sauce Light")
+            );
+        }
     }
 
     #[test]
