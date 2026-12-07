@@ -669,6 +669,44 @@ fn a_hint_is_cleared_when_the_bar_changes_state() {
 }
 
 #[test]
+fn selecting_a_preset_shows_its_description_as_info() {
+    // TB-18: a description is a 6 s info line; a preset with none shows nothing.
+    let mut app = standalone_app();
+    let described = rustortion_core::preset::Preset {
+        description: Some("Plexi crunch, push Gain for rhythm".to_owned()),
+        ..preset_named("Crunch")
+    };
+    app.preset_handler = PresetHandler::new_from_presets(vec![described, preset_named("Plain")]);
+    let select = |app: &mut SharedApp<MockBackend>, name: &str| {
+        let _ = app.update(Message::Preset(PresetMessage::Select(name.to_owned())));
+    };
+
+    select(&mut app, "Crunch");
+    assert_eq!(
+        app.status.shown(app.bar_state()).map(|s| match s {
+            crate::components::status_slot::Shown::Line { kind, text, .. } =>
+                (Some(kind), text.to_owned()),
+            crate::components::status_slot::Shown::Hint(text) => (None, text.to_owned()),
+        }),
+        Some((
+            Some(StatusKind::Info),
+            "Plexi crunch, push Gain for rhythm".to_owned()
+        ))
+    );
+
+    select(&mut app, "Plain");
+    assert_eq!(status_text(&app), None, "no description, nothing shown");
+
+    // A name no preset has selects nothing, so it shows nothing either.
+    select(&mut app, "Crunch");
+    select(&mut app, "Missing");
+    assert_eq!(
+        status_text(&app).as_deref(),
+        Some("Plexi crunch, push Gain for rhythm")
+    );
+}
+
+#[test]
 fn readouts_are_in_the_tab_row_only_with_engine_status() {
     let plugin = app(Vec::new());
     assert!(!plugin.backend.capabilities().has_engine_status);

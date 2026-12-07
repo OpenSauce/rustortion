@@ -83,6 +83,8 @@ struct Line {
     text: String,
     action: Option<StatusAction>,
     expires: Option<Instant>,
+    /// A preset's description, which the next preset's selection replaces or clears.
+    describes_preset: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -138,13 +140,24 @@ impl StatusSlot {
             text: text.into(),
             action,
             expires,
+            describes_preset: false,
         });
     }
 
-    /// The selected preset's description as a timed info line; none, or blank, shows nothing (TB-18).
+    /// The selected preset's description as a timed info line; none, or blank, shows nothing
+    /// and clears the previous preset's description (TB-18).
     pub fn describe_preset(&mut self, description: Option<&str>) {
+        self.describe_preset_at(Instant::now(), description);
+    }
+
+    fn describe_preset_at(&mut self, now: Instant, description: Option<&str>) {
         if let Some(description) = description.map(str::trim).filter(|d| !d.is_empty()) {
-            self.report(StatusKind::Info, description, None);
+            self.report_at(now, StatusKind::Info, description, None);
+            if let Some(line) = self.line.as_mut().filter(|l| l.kind == StatusKind::Info) {
+                line.describes_preset = true;
+            }
+        } else if self.line.as_ref().is_some_and(|l| l.describes_preset) {
+            self.line = None;
         }
     }
 
@@ -504,6 +517,33 @@ mod tests {
         assert_eq!(shown_text(&slot), Some("Bright clean with a little hair"));
         assert_eq!(shown_kind(&slot), Some(StatusKind::Info));
         assert!(slot.needs_tick());
+        let t0 = Instant::now();
+        slot.describe_preset_at(t0, Some("Bright clean"));
+        tick(&mut slot, at(t0, 5));
+        assert_eq!(shown_text(&slot), Some("Bright clean"));
+        tick(&mut slot, at(t0, 6));
+        assert!(shown_text(&slot).is_none(), "gone after 6 s");
+    }
+
+    #[test]
+    fn a_preset_without_a_description_clears_the_last_one_but_no_other_line() {
+        let mut slot = StatusSlot::default();
+        slot.describe_preset(Some("Bright clean"));
+        slot.describe_preset(None);
+        assert!(shown_text(&slot).is_none(), "the old description stays up");
+
+        slot.report(StatusKind::Success, "Saved 'Lead'", None);
+        slot.describe_preset(None);
+        assert_eq!(shown_text(&slot), Some("Saved 'Lead'"));
+        slot.report(StatusKind::Error, "boom", None);
+        slot.describe_preset(Some("Bright clean"));
+        assert_eq!(
+            shown_text(&slot),
+            Some("boom"),
+            "info never covers an error"
+        );
+        slot.describe_preset(None);
+        assert_eq!(shown_text(&slot), Some("boom"));
     }
 
     #[test]

@@ -23,7 +23,7 @@ use crate::components::status_slot::{self, StatusSlot};
 use crate::components::widgets::common::SPACING_NORMAL;
 use crate::handlers::hotkey::HotkeyHandler;
 use crate::handlers::preset::PresetHandler;
-use crate::messages::{Message, StatusMessage};
+use crate::messages::{Message, PresetMessage, StatusMessage};
 use crate::stages::{ParamUpdate, StageCategory, StageConfig, StageType, apply_stage_config};
 use crate::tabs::Tab;
 use crate::theme::{ColorTheme, TOP_ROW_HEIGHT};
@@ -256,6 +256,10 @@ impl<B: ParamBackend> SharedApp<B> {
             Message::CloseSettingsSheet => self.show_settings = false,
             Message::Status(msg) => self.status.update(msg, self.bar_state()),
             Message::Preset(msg) => {
+                let selecting = match &msg {
+                    PresetMessage::Select(name) => Some(name.clone()),
+                    _ => None,
+                };
                 let task = self.preset_handler.handle(
                     msg,
                     self.stages.clone(),
@@ -265,6 +269,14 @@ impl<B: ParamBackend> SharedApp<B> {
                     self.pitch_shift_control.get_semitones(),
                     self.input_filter_config,
                 );
+                // TB-18: the description of the preset now selected (not of one a guard refused).
+                if let Some(name) = selecting
+                    && self.preset_handler.selected_preset_name() == Some(name.as_str())
+                {
+                    let preset = self.preset_handler.get_preset_by_name(&name);
+                    self.status
+                        .describe_preset(preset.and_then(|p| p.description.as_deref()));
+                }
                 // Notify backend of the new preset index for DAW state persistence
                 if let Some(idx) = self.preset_handler.selected_preset_index() {
                     self.backend.set_preset_index(idx);
