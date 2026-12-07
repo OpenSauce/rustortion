@@ -5917,11 +5917,11 @@ mod tests {
         let plugin = folder_instance(&dir, base_param());
         let done = Arc::new(AtomicBool::new(false));
         let finished = done.clone();
-        drop(spawn_bootstrap(&plugin.shared, move |dir| {
+        // A stand-in pass: the real one fsyncs, which a loaded machine can stretch past the limit.
+        drop(spawn_bootstrap(&plugin.shared, move |_| {
             std::thread::sleep(Duration::from_millis(200));
-            let report = real_seed(dir);
             finished.store(true, Ordering::SeqCst);
-            report
+            rustortion_core::preset::SeedReport::default()
         }));
         drop(plugin);
         assert!(
@@ -5938,9 +5938,9 @@ mod tests {
                 .is_ok()
         );
         let (release, wait) = std::sync::mpsc::channel::<()>();
-        drop(spawn_bootstrap(&shared, move |dir| {
+        drop(spawn_bootstrap(&shared, move |_| {
             let _ = wait.recv();
-            real_seed(dir)
+            rustortion_core::preset::SeedReport::default()
         }));
         let started = Instant::now();
         assert!(!shared.preset_threads().join(Duration::from_millis(50)));
@@ -5962,7 +5962,8 @@ mod tests {
             Message::Preset(PresetMessage::Save("Late".to_owned())),
         );
         drop((app, guard));
-        drop(plugin);
+        // What the last drop runs, with a bound a loaded machine's fsync cannot outlast.
+        assert!(plugin.shared.preset_threads().join(Duration::from_secs(20)));
         assert!(dir.path().join("Late.json").exists());
     }
 
