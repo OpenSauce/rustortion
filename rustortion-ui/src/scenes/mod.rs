@@ -30,8 +30,8 @@ use crate::handlers::hotkey::HotkeyHandler;
 use crate::handlers::preset::PresetHandler;
 use crate::hotkey::HotkeySettings;
 use crate::i18n::{self, Language};
-use crate::messages::Message;
-use crate::stages::{StageConfig, StageType};
+use crate::messages::{Message, NamTabMessage};
+use crate::stages::{NamMessage, StageConfig, StageMessage, StageType};
 use crate::tabs::Tab;
 use crate::theme::ColorTheme;
 use backend::SceneBackend;
@@ -42,6 +42,16 @@ pub const SCENE_NAM_MODEL: &str = "Scene Amps/Crunch Plexi";
 pub const SCENE_PRESET: &str = "Scene Crunch";
 /// Number of `.nam` files under `src/scenes/nam/`.
 pub const SCENE_NAM_MODEL_COUNT: usize = 5;
+/// The chain index of the scene chain's NAM stage.
+const SCENE_NAM_INDEX: usize = 2;
+/// Where a NAM stage added to the scene chain lands: the end of the amp stages.
+const SCENE_SECOND_NAM_INDEX: usize = 5;
+/// A fixture at 44.1 kHz whose metadata says it includes a cab.
+const SCENE_RATE_MODEL: &str = "Scene Amps/Lead 5150 Full Rig";
+/// A fixture with no loudness in its metadata.
+const SCENE_NO_LOUDNESS_MODEL: &str = "Bass/SVT Classic";
+/// A name no fixture has.
+const SCENE_MISSING_MODEL: &str = "Scene Amps/Deleted Capture";
 
 /// Which shell's capabilities, default font and root wrapper a scene uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,6 +201,68 @@ pub fn all() -> Vec<Scene> {
             },
         )
         .with_theme(ColorTheme::Rail),
+        // NAM states (RL-2 N-8). Bypassed in Rail, to compare with the Rail mockups.
+        Scene::new(
+            "standalone-nam-bypassed-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || {
+                vec![
+                    Message::TabSelected(Tab::Nam),
+                    Message::ToggleStageBypass(SCENE_NAM_INDEX),
+                ]
+            },
+        )
+        .with_theme(ColorTheme::Rail),
+        Scene::new(
+            "standalone-nam-missing-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || {
+                vec![
+                    Message::TabSelected(Tab::Nam),
+                    Message::Stage(
+                        SCENE_NAM_INDEX,
+                        StageMessage::Nam(NamMessage::ModelSelected(SCENE_MISSING_MODEL.into())),
+                    ),
+                ]
+            },
+        ),
+        // A 44.1 kHz model with a cab, at 48 kHz with the IR on: the notice and the two-cab line.
+        Scene::new(
+            "standalone-nam-rate-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || {
+                vec![
+                    Message::TabSelected(Tab::Nam),
+                    Message::Nam(NamTabMessage::ModelClicked(SCENE_RATE_MODEL.into())),
+                ]
+            },
+        ),
+        // A second NAM stage, selected, holding a model with no loudness (Normalize disabled).
+        Scene::new(
+            "standalone-nam-two-stages-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || {
+                vec![
+                    Message::StageTypeSelected(StageType::Nam),
+                    Message::AddStage,
+                    Message::TabSelected(Tab::Nam),
+                    Message::Nam(NamTabMessage::StageFocused(SCENE_SECOND_NAM_INDEX)),
+                    Message::Nam(NamTabMessage::ModelClicked(SCENE_NO_LOUDNESS_MODEL.into())),
+                ]
+            },
+        ),
+        // No NAM stage, with filter text (the flat list and its clear button).
+        Scene::new("plugin-nam-none-900x700", Plugin, (900.0, 700.0), || {
+            vec![
+                Message::TabSelected(Tab::Nam),
+                Message::RemoveStage(SCENE_NAM_INDEX),
+                Message::Nam(NamTabMessage::FilterChanged("scene".into())),
+            ]
+        }),
     ]
 }
 
@@ -330,9 +402,13 @@ mod tests {
     }
 
     #[test]
-    fn scenes_draw_tokyo_night_except_the_rail_one() {
+    fn scenes_draw_tokyo_night_except_the_rail_ones() {
+        const RAIL_SCENES: [&str; 2] = [
+            "standalone-amp-rail-800x600",
+            "standalone-nam-bypassed-800x600",
+        ];
         for s in all() {
-            let expected = if s.id == "standalone-amp-rail-800x600" {
+            let expected = if RAIL_SCENES.contains(&s.id) {
                 ColorTheme::Rail
             } else {
                 ColorTheme::TokyoNight
@@ -340,6 +416,62 @@ mod tests {
             assert_eq!(s.theme, expected, "{}", s.id);
             assert_eq!(s.app().theme, expected, "{}", s.id);
         }
+    }
+
+    #[test]
+    fn nam_state_scenes_put_the_tab_in_the_state_they_name() {
+        use crate::components::nam_browser::selection::{PaneState, pane_state};
+        assert_eq!(install_nam_models(), Ok(SCENE_NAM_MODEL_COUNT));
+        let state = |id: &str| {
+            let app = by_id(id)
+                .unwrap_or_else(|| panic!("missing scene {id}"))
+                .app();
+            assert_eq!(app.active_tab, Tab::Nam, "{id}");
+            let focus = app.nam_browser.focused_stage(&app.stages);
+            (app, focus)
+        };
+        let registered = |k: &str| registry::get(k).is_some();
+
+        let (app, focus) = state("standalone-nam-bypassed-800x600");
+        assert!(app.stages[SCENE_NAM_INDEX].bypassed());
+        assert_eq!(focus, Some(SCENE_NAM_INDEX));
+
+        let (app, focus) = state("standalone-nam-missing-800x600");
+        assert!(matches!(
+            pane_state(&app.stages, focus, registered),
+            PaneState::Missing { .. }
+        ));
+
+        let (app, focus) = state("standalone-nam-rate-800x600");
+        assert_eq!(
+            pane_state(&app.stages, focus, registered),
+            PaneState::Loaded {
+                idx: SCENE_NAM_INDEX,
+                key: SCENE_RATE_MODEL.into()
+            }
+        );
+        let rate = registry::get(SCENE_RATE_MODEL).expect("fixture");
+        assert_ne!(
+            rate.expected_sample_rate() as u32,
+            backend::SCENE_SAMPLE_RATE
+        );
+
+        let (app, focus) = state("standalone-nam-two-stages-800x600");
+        assert_eq!(
+            pane_state(&app.stages, focus, registered),
+            PaneState::Loaded {
+                idx: SCENE_SECOND_NAM_INDEX,
+                key: SCENE_NO_LOUDNESS_MODEL.into()
+            }
+        );
+        let info = registry::info(SCENE_NO_LOUDNESS_MODEL).expect("fixture");
+        assert_eq!(info.loudness_dbfs, None);
+
+        let (app, focus) = state("plugin-nam-none-900x700");
+        assert_eq!(
+            pane_state(&app.stages, focus, registered),
+            PaneState::NoStage
+        );
     }
 
     #[test]
