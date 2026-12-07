@@ -8,8 +8,8 @@ use rustortion_core::amp::chain::AmplifierChain;
 use rustortion_core::amp::stages::StageMeter;
 use rustortion_core::audio::engine::EngineHandle;
 use rustortion_core::ir::loader::IrLoader;
-use rustortion_core::preset::InputFilterConfig;
 use rustortion_core::preset::stage_config::StageConfig;
+use rustortion_core::preset::{InputFilterConfig, Preset, PresetRef};
 use rustortion_ui::backend::{Capabilities, ExternalEvent, ParamBackend};
 
 use crate::SharedState;
@@ -289,6 +289,52 @@ impl PluginBackend {
         self.notify_host_param_changed(param.as_ptr(), value);
     }
 
+    /// The editor now lists the folder: Save, Update and Delete show.
+    pub(crate) const fn set_manages_presets(&mut self, on: bool) {
+        self.capabilities.has_preset_management = on;
+    }
+
+    /// The editor selected `preset_ref` (or a save wrote it), whose bytes are `preset`: record
+    /// it, then write `number` to the host param. Without a number it is recorded under the
+    /// param's value. A stale editor's capture is refused and writes nothing (PS-5a m2).
+    pub(crate) fn capture_preset(
+        &self,
+        preset_ref: PresetRef,
+        preset: Preset,
+        number: Option<i32>,
+    ) -> bool {
+        let param = &self.params.preset_idx;
+        // A GUI write not yet applied is the value the host will hold.
+        let held = self
+            .shared_state
+            .preset_echo()
+            .unwrap_or_else(|| param.value());
+        let current = CurrentPreset {
+            preset_ref,
+            host_idx: number.unwrap_or(held),
+            preset,
+        };
+        let seen = self.seen_revision.load(Ordering::Acquire);
+        if !self
+            .params
+            .chain_state
+            .store_current_from_editor(current, seen)
+        {
+            log::debug!("GUI preset capture refused: the state changed under the editor");
+            return false;
+        }
+        match number.filter(|&idx| idx != held) {
+            Some(idx) => {
+                self.shared_state.arm_preset_echo(idx);
+                self.lock_sync().preset_idx = Some(Pending::new(idx));
+                self.notify_host_param_changed(param.as_ptr(), param.preview_normalized(idx));
+            }
+            // m3: an unchanged value arms nothing; the write is only the dirty nudge.
+            None => self.mark_state_dirty(),
+        }
+        true
+    }
+
     /// Notify the host that a parameter value changed from the GUI.
     /// SAFETY: `ptr` must be a valid `ParamPtr` from one of our `RustortionParams` fields.
     fn notify_host_param_changed(&self, ptr: nice_plug::prelude::ParamPtr, normalized: f32) {
@@ -451,43 +497,6 @@ impl ParamBackend for PluginBackend {
         }
         let param = &self.params.pitch_shift;
         self.notify_host_param_changed(param.as_ptr(), param.preview_normalized(semitones));
-    }
-
-    /// `index` is the editor's (display) position; the host param takes the host number.
-    fn set_preset_index(&self, index: usize) {
-        let embedded = self.shared_state.embedded();
-        let Some((_, entry)) = embedded.by_display(index) else {
-            log::debug!("GUI preset pick {index} ignored: no such preset");
-            return;
-        };
-        // The editor lists only embedded (manifest) presets for now, so no user-only name ranks.
-        let Some(idx) = embedded.host_number(&entry.preset.name, std::iter::empty()) else {
-            return;
-        };
-        // Only a new preset is captured: every PresetMessage (keystrokes too) lands here.
-        // The sync guard below is a temporary, so the chain lock is never taken under it.
-        if self.params.chain_state.current_ref().as_ref() != Some(&entry.preset_ref) {
-            let current = CurrentPreset {
-                preset_ref: entry.preset_ref.clone(),
-                host_idx: idx,
-                preset: entry.preset.clone(),
-            };
-            let seen = self.seen_revision.load(Ordering::Acquire);
-            if !self
-                .params
-                .chain_state
-                .store_current_from_editor(current, seen)
-            {
-                // PS-5a m2: no param write either, so the session and a reopen agree.
-                log::debug!("GUI preset pick refused: the state changed under the editor");
-                return;
-            }
-        }
-        let param = &self.params.preset_idx;
-        // On every write, so the echo always stands for the latest pick.
-        self.shared_state.arm_preset_echo(idx);
-        self.lock_sync().preset_idx = Some(Pending::new(idx));
-        self.notify_host_param_changed(param.as_ptr(), param.preview_normalized(idx));
     }
 
     fn set_oversampling(&self, factor: u32) {
