@@ -39,7 +39,8 @@ impl<B: ParamBackend> SharedApp<B> {
         tail = tail.push(self.settings_glyph());
 
         row![
-            self.preset_handler.view(caps.has_preset_management),
+            self.preset_handler
+                .view(caps.has_preset_management, self.history.names()),
             space::horizontal(),
             tail,
         ]

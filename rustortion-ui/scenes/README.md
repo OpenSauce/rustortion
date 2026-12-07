@@ -39,7 +39,12 @@ preset as loaded, the reference the bar checks compare with. `standalone-bar-edi
 are the edited mark (TB-8: ` *`, the `*` in the accent; `Update` and `Revert` on) in Rail and Tokyo
 Night, and `standalone-bar-edited-locked-rail-800x600` the locked look-alike while edited. Their one
 edit is the IR level, which the AMP tab does not show. Any scene that changes what a preset stores
-(a bypass, a stage, a filter) shows the mark too. `plugin-amp-900x700` is the plugin's bar before it can
+(a bypass, a stage, a filter) shows the mark too, and an `↩` that acts (RL-3d2). The history glyphs
+(UN-1): `standalone-bar-redo-rail-800x600` (an edit undone: only `↪`),
+`standalone-bar-undo-redo-rail-800x600` and `plugin-bar-undo-redo-rail-900x700` (both on),
+`standalone-bar-undo-hint-rail-800x600` (the pointer on `↩`, the hint naming the step, UN-6);
+`standalone-status-removed-undo-rail-800x600` and `standalone-status-edits-kept-rail-800x600` are
+result lines carrying `Undo` (AM-6, TB-10). `plugin-amp-900x700` is the plugin's bar before it can
 save (row A6). `standalone-bar-shared-*-rail-800x600` are the same looks over the shared library
 (PS-4c), computed by the store rather than forced: the four scene presets are written to a fresh folder
 under `target/scene-presets/` (cleared by the first scene of each run), listed in one A-Z list with the

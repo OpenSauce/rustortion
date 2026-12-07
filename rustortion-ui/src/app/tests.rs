@@ -15,6 +15,7 @@ use crate::messages::{
 use crate::theme;
 
 mod gate;
+mod undo;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Call {
@@ -142,6 +143,7 @@ fn app(stages: Vec<StageConfig>) -> SharedApp<MockBackend> {
         show_settings: false,
         status: StatusSlot::default(),
         gate_meters: GateMeters::default(),
+        history: crate::history::HistoryHandle::default(),
     }
 }
 
@@ -554,11 +556,11 @@ fn escape_cancels_the_overwrite_prompt_like_no() {
     preset_gui(&mut app, PresetGuiMessage::ShowSave);
     preset_gui(&mut app, PresetGuiMessage::NameChanged("Lead".into()));
     let _ = app.update(Message::Preset(PresetMessage::Save("Lead".into())));
-    assert!(app.preset_handler.is_overwrite_confirmation_visible());
+    assert!(app.preset_handler.is_prompt_visible());
 
     // TB-15: the one task refocuses the name field; nothing is saved.
     assert_eq!(escape(&mut app), 1, "No only refocuses the field");
-    assert!(!app.preset_handler.is_overwrite_confirmation_visible());
+    assert!(!app.preset_handler.is_prompt_visible());
     // Back to the name field, as the No button leaves it.
     assert!(app.preset_handler.is_save_input_visible());
 }
@@ -596,7 +598,7 @@ fn escape_with_nothing_open_changes_nothing_and_fires_no_hotkey() {
     assert!(!app.show_settings);
     assert!(!app.hotkey_handler.is_visible());
     assert!(!app.preset_handler.is_save_input_visible());
-    assert!(!app.preset_handler.is_overwrite_confirmation_visible());
+    assert!(!app.preset_handler.is_prompt_visible());
     assert_eq!(app.active_tab, tab);
 }
 
@@ -728,7 +730,7 @@ fn a_hint_is_cleared_when_the_bar_changes_state() {
     app.update(slider_hint());
     assert!(status_text(&app).is_some(), "prompt: hint shown");
     let _ = app.update(Message::Preset(PresetMessage::Save("Lead".into())));
-    assert!(app.preset_handler.is_overwrite_confirmation_visible());
+    assert!(app.preset_handler.is_prompt_visible());
     assert_eq!(status_text(&app), None, "prompt: hint still shown");
 }
 
@@ -1208,7 +1210,7 @@ fn loading_by_name_withdraws_the_deleted_warning() {
     );
 
     app.preset_handler.load_preset_by_name("B");
-    let _ = app.update(Message::RebuildTick);
+    let _ = app.update(Message::ToggleStageCollapse(0));
     assert_eq!(app.preset_handler.selected_preset_name(), Some("B"));
     assert_eq!(status_text(&app), None);
 }
@@ -1237,7 +1239,7 @@ fn a_load_that_never_arrives_shows_the_mark_after_its_turns() {
     let mut app = crunch_app();
     let _ = app.update(Message::Preset(PresetMessage::Select("Lead".to_owned())));
     let shown_after = (1..=16).find(|_| {
-        let _ = app.update(Message::RebuildTick);
+        let _ = app.update(Message::ToggleStageCollapse(0));
         app.preset_handler.shows_edited()
     });
     // Lead's load is four messages: the mark is back by the fifth update after the switch.

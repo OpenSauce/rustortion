@@ -43,6 +43,23 @@ impl HotkeyMapping {
             && modifiers.shift() == expected_mods.shift()
             && modifiers.logo() == expected_mods.logo()
     }
+
+    /// Bound to Undo or Redo's keys, which preset hotkeys may not use (UN-1).
+    pub fn is_reserved(&self) -> bool {
+        is_reserved(
+            &Key::Character(self.key.as_str().into()),
+            deserialize_modifiers(&self.modifiers),
+        )
+    }
+}
+
+/// Ctrl/Cmd+Z (Undo) or Ctrl/Cmd+Shift+Z (Redo), nothing else held (UN-1).
+pub fn is_reserved(key: &Key, modifiers: Modifiers) -> bool {
+    matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("z"))
+        && modifiers.contains(Modifiers::COMMAND)
+        && modifiers
+            .difference(Modifiers::COMMAND | Modifiers::SHIFT)
+            .is_empty()
 }
 
 /// Serialize an iced key to a string for storage
@@ -249,6 +266,36 @@ mod tests {
         assert!(!is_uncapturable_key(&Key::Character("a".into())));
     }
 
+    /// UN-1: Undo's and Redo's keys, whatever case the key was stored in; others are free.
+    #[test]
+    fn undo_and_redo_keys_are_reserved() {
+        let cmd = if cfg!(target_os = "macos") {
+            "Super"
+        } else {
+            "Ctrl"
+        };
+        let mapping = |key: &str, mods: &[&str]| {
+            let mods = mods.iter().map(|m| (*m).to_owned()).collect();
+            HotkeyMapping::new(key.to_owned(), mods, "Clean".to_owned())
+        };
+        assert!(mapping("z", &[cmd]).is_reserved());
+        assert!(mapping("Z", &[cmd, "Shift"]).is_reserved());
+        assert!(mapping("z", &[cmd, "Shift"]).is_reserved());
+        assert!(!mapping("z", &[]).is_reserved());
+        assert!(!mapping("z", &[cmd, "Alt"]).is_reserved());
+        assert!(!mapping("y", &[cmd]).is_reserved());
+        assert!(!mapping("F1", &[cmd]).is_reserved());
+
+        let mut settings = HotkeySettings {
+            mappings: vec![mapping("F1", &[]), mapping("z", &[cmd])],
+        };
+        let dropped = settings.drop_reserved();
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].key, "z");
+        assert_eq!(settings.mappings.len(), 1);
+        assert_eq!(settings.mappings[0].key, "F1");
+    }
+
     #[test]
     fn test_mapping_character_key() {
         let mapping = HotkeyMapping::new("1".to_string(), vec![], "Clean".to_string());
@@ -260,6 +307,17 @@ mod tests {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct HotkeySettings {
     pub mappings: Vec<HotkeyMapping>,
+}
+
+impl HotkeySettings {
+    /// Remove the mappings on Undo's or Redo's keys and return them (UN-1).
+    pub fn drop_reserved(&mut self) -> Vec<HotkeyMapping> {
+        let (reserved, kept) = std::mem::take(&mut self.mappings)
+            .into_iter()
+            .partition(HotkeyMapping::is_reserved);
+        self.mappings = kept;
+        reserved
+    }
 }
 
 impl std::fmt::Display for HotkeySettings {

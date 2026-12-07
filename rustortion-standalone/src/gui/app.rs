@@ -199,7 +199,15 @@ impl AmplifierApp {
             show_settings: false,
             status: rustortion_ui::components::status_slot::StatusSlot::default(),
             gate_meters: rustortion_ui::app::gate_meters::GateMeters::default(),
+            history: rustortion_ui::history::HistoryHandle::default(),
         };
+        // UN-1: before the preset lines, so an error from those outranks it (SS-3).
+        if shared.report_reserved_hotkeys() {
+            settings.hotkeys = shared.hotkey_handler.settings().clone();
+            if let Err(e) = settings.save() {
+                error!("Failed to save settings: {e}");
+            }
+        }
         report_preset_setup(
             &mut shared.status,
             &migration,
@@ -295,7 +303,7 @@ impl AmplifierApp {
 
         let deleted_preset = deleted_by(&message);
 
-        if let Message::KeyPressed(key, _) = &message {
+        if let Message::KeyPressed(key, modifiers) = &message {
             match route_key(
                 key,
                 self.topmost_own_sheet(),
@@ -304,9 +312,18 @@ impl AmplifierApp {
             ) {
                 KeyRoute::Own(close) => return self.update(close),
                 KeyRoute::Blocked => return Task::none(),
-                KeyRoute::Shared => {}
+                KeyRoute::Shared => {
+                    // UN-1: Ctrl/Cmd+Z and Ctrl/Cmd+Shift+Z, in the standalone only, and not
+                    // while a text field has focus.
+                    if let Some(step) = self.shared.history_key_message(key, *modifiers) {
+                        return rustortion_ui::app::unless_typing(step);
+                    }
+                }
             }
         }
+
+        // An undo or redo puts the IR switch back without an `IrBypassed` message.
+        let travels = matches!(message, Message::Undo | Message::Redo);
 
         // Handle SetStages with collapse state restoration from settings
         if let Message::SetStages(ref stages) = message
@@ -335,6 +352,12 @@ impl AmplifierApp {
         }
 
         if needs_ir_bypass_persist && let Some(bypassed) = ir_bypassed_value {
+            self.settings.ir_bypassed = bypassed;
+            self.save_settings();
+        }
+
+        let bypassed = self.shared.ir_cabinet_control.is_bypassed();
+        if travels && self.settings.ir_bypassed != bypassed {
             self.settings.ir_bypassed = bypassed;
             self.save_settings();
         }
@@ -492,7 +515,7 @@ impl AmplifierApp {
             // A preset-switch hotkey fired between Save and Yes would swap the
             // whole chain out from under the pending confirmation, which then
             // writes the newly loaded chain over the confirmed name.
-            || self.shared.preset_handler.is_overwrite_confirmation_visible()
+            || self.shared.preset_handler.is_prompt_visible()
     }
 
     fn persist_collapse_state(&mut self) {
@@ -989,6 +1012,7 @@ mod tests {
             show_settings: false,
             status: rustortion_ui::components::status_slot::StatusSlot::default(),
             gate_meters: rustortion_ui::app::gate_meters::GateMeters::default(),
+            history: rustortion_ui::history::HistoryHandle::default(),
         }
     }
 
@@ -1190,10 +1214,10 @@ mod tests {
             PresetGuiMessage::ShowSave,
         )));
         let _ = app.update(Message::Preset(PresetMessage::Save("Lead".to_owned())));
-        assert!(app.preset_handler.is_overwrite_confirmation_visible());
+        assert!(app.preset_handler.is_prompt_visible());
         // `other_dialog_visible` is true while the prompt is up.
         let _ = escape_to_shared(&mut app, true);
-        assert!(!app.preset_handler.is_overwrite_confirmation_visible());
+        assert!(!app.preset_handler.is_prompt_visible());
     }
 
     #[test]
@@ -1926,11 +1950,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, mut settings) = deleting_setup(dir.path());
         let _ = app.update(Message::Preset(PresetMessage::Save("Zone A".to_owned())));
-        assert!(app.preset_handler.is_overwrite_confirmation_visible());
+        assert!(app.preset_handler.is_prompt_visible());
         assert!(!settle_presets(&mut settings, &app.preset_handler, None));
         assert_eq!(settings.selected_preset.as_deref(), Some("Zone B"));
 
-        let no = PresetGuiMessage::CancelOverwrite;
+        let no = PresetGuiMessage::PromptNo;
         let _ = app.update(Message::Preset(PresetMessage::Gui(no)));
         let pick = PresetMessage::Pick(PresetRef::user("Zone A"));
         let _ = app.update(Message::Preset(pick));

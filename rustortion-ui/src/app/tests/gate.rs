@@ -368,7 +368,7 @@ fn polls_during_a_load_leave_its_budget_alone() {
         assert!(!app.preset_handler.shows_edited(), "poll {n}");
     }
     let shown_after = (1..=16).find(|_| {
-        let _ = app.update(Message::RebuildTick);
+        let _ = app.update(Message::ToggleStageCollapse(0));
         app.preset_handler.shows_edited()
     });
     // As `a_load_that_never_arrives_shows_the_mark_after_its_turns`: four messages, fifth update.
@@ -386,7 +386,7 @@ fn the_poll_does_not_refresh_the_edited_mark() {
         !app.preset_handler.shows_edited(),
         "not refreshed by a poll"
     );
-    let _ = app.update(Message::RebuildTick);
+    let _ = app.update(Message::ToggleStageCollapse(0));
     assert!(
         app.preset_handler.shows_edited(),
         "refreshed by any other message"

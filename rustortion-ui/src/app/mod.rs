@@ -19,26 +19,28 @@ use crate::components::nam_browser::NamBrowser;
 use crate::components::nam_browser::selection::ChainEdit;
 use crate::components::peak_meter::PeakMeterDisplay;
 use crate::components::pitch_shift_control::PitchShiftControl;
-use crate::components::preset_bar::Recording;
+use crate::components::preset_bar::{REDO_HINT, Recording, UNDO_HINT};
 use crate::components::settings_sheet;
-use crate::components::status_slot::{self, HintKey, StatusKind, StatusSlot};
+use crate::components::status_slot::{self, HintKey, StatusAction, StatusKind, StatusSlot};
 use crate::components::widgets::common::SPACING_NORMAL;
 use crate::components::widgets::gate_dot::{self, DotState};
 use crate::handlers::hotkey::HotkeyHandler;
 use crate::handlers::preset::PresetHandler;
+use crate::history::{self, Group, HistoryHandle, Snapshot};
 use crate::i18n::fill;
-use crate::messages::{Message, NamTabMessage, PresetMessage, StatusMessage};
-use crate::stages::{
-    ParamUpdate, StageCategory, StageConfig, StageType, apply_stage_config, stage_type_label,
+use crate::messages::{
+    Message, NamTabMessage, PresetMessage, StatusMessage, StoreOp, StoreOutcome,
 };
+use crate::stages::{ParamUpdate, StageCategory, StageConfig, StageType, apply_stage_config};
 use crate::tabs::{Tab, tab_for_stage};
 use crate::theme::ColorTheme;
 pub use crate::theme::{tab_active as tab_button_active, tab_inactive as tab_button_inactive};
 use crate::tr;
 use gate_meters::GateMeters;
+pub use keys::unless_typing;
 pub use layout::view_tab_panel;
 use layout::{content_column, on_list_edge, on_word_edge};
-use rustortion_core::preset::InputFilterConfig;
+use rustortion_core::preset::{InputFilterConfig, Preset};
 
 const REBUILD_INTERVAL: Duration = Duration::from_millis(100);
 const PEAK_METER_POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -81,6 +83,34 @@ pub struct SharedApp<B: ParamBackend> {
     pub status: StatusSlot,
     /// Stage readings per chain position, for the gate dots (NG-4).
     pub gate_meters: GateMeters,
+    /// Undo / Redo (RL-3 §UN); the shell creates it (the plugin's editor, for now).
+    pub history: HistoryHandle,
+}
+
+/// What a message records, worked out before it is applied (UN-2, UN-4).
+enum StepPlan {
+    /// A further change to the control the step on top is taking.
+    Join,
+    New(Box<NewStep>),
+}
+
+struct NewStep {
+    name: StepName,
+    group: Option<Group>,
+    /// The state the step returns to.
+    before: Snapshot,
+    /// A step even though nothing has changed yet (Revert's load arrives later).
+    force: bool,
+    /// A switch away from this edited preset says its edits are kept (TB-10).
+    kept: Option<String>,
+    /// The message itself posts a line whose `Undo` takes this step (AM-6, TB-9).
+    posts_line: bool,
+}
+
+enum StepName {
+    Fixed(String),
+    /// `Load '<name>'`, named after the preset selected once the message is applied.
+    Load,
 }
 
 impl<B: ParamBackend> SharedApp<B> {
@@ -90,11 +120,24 @@ impl<B: ParamBackend> SharedApp<B> {
     }
 
     pub fn update(&mut self, message: Message) -> UpdateResult {
-        // The poll changes no rig state: no preset copy per tick, and no turn of a load (m2, m3).
-        let refresh = !matches!(message, Message::StageMeterPoll(_));
+        // Ticks change no rig state: no preset copy per tick, and no turn of a load (m2, m3).
+        let tick = matches!(
+            message,
+            Message::StageMeterPoll(_)
+                | Message::PeakMeterUpdate
+                | Message::RebuildTick
+                | Message::Status(StatusMessage::Tick(_))
+                | Message::Preset(PresetMessage::Poll | PresetMessage::BusyTick)
+        );
+        let now = self.history.now();
+        let step = self.begin_step(&message, now);
         let result = self.apply(message);
-        // UN-7: the edited mark is recomputed after every change, never set by one.
-        if refresh {
+        if let Some(step) = step {
+            self.end_step(step, now);
+        }
+        // UN-7: the edited mark is recomputed after every change, never set by one. A message
+        // left to the shell (its tuner and MIDI ticks among them) has not happened yet.
+        if !tick && matches!(result, UpdateResult::Handled(_)) {
             self.refresh_edited();
         }
         if !self.gate_poll_wanted() {
@@ -155,11 +198,10 @@ impl<B: ParamBackend> SharedApp<B> {
             Message::RemoveStage(idx) => {
                 if idx < self.stages.len() {
                     self.flush_dirty_params();
-                    // AM-6; its Undo action comes with the history (RL-3d2).
-                    let removed = stage_type_label(&self.stages[idx].stage_type());
-                    let label = format!("{removed} {}", idx + 1);
+                    // AM-6, with its Undo.
+                    let label = history::stage_label(self.stages[idx].stage_type(), idx);
                     let line = fill(tr!(status_removed), &[&label]);
-                    self.status.report(StatusKind::Info, line, None);
+                    report_undoable(&mut self.status, line);
                     self.stages.remove(idx);
                     self.collapsed_stages.remove(idx);
                     self.nam_browser.chain_edited(ChainEdit::Removed(idx));
@@ -297,6 +339,8 @@ impl<B: ParamBackend> SharedApp<B> {
                     self.gate_meters.rebuild_sent(mark);
                 }
             }
+            Message::Undo => self.travel(true),
+            Message::Redo => self.travel(false),
             Message::Hotkey(msg) => return self.handle_hotkey(msg),
             Message::KeyPressed(key, modifiers) => {
                 return self.handle_key_pressed(&key, modifiers);
@@ -372,6 +416,259 @@ impl<B: ParamBackend> SharedApp<B> {
         self.nam_browser.chain_edited(ChainEdit::Replaced);
         // C3e: readings belong to the old list's positions.
         self.gate_meters.clear();
+    }
+
+    // -- Undo / Redo (RL-3 §UN) ---------------------------------------------------
+
+    /// The rig, the selection and its baseline, as a step keeps them.
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            rig: self.rig_preset(),
+            selection: self.preset_handler.selection(),
+        }
+    }
+
+    /// The step `message` would make: its name, the slider it joins, the state before (UN-6,
+    /// UN-4). `None` for what is not covered (UN-3) and for the messages of a load in flight.
+    fn begin_step(&self, message: &Message, now: iced::time::Instant) -> Option<StepPlan> {
+        let fixed = StepName::Fixed;
+        let loading = self.preset_handler.load_in_flight();
+        let stage_label = |idx: usize| {
+            self.stages
+                .get(idx)
+                .map(|s| history::stage_label(s.stage_type(), idx))
+        };
+        let (name, group, force) = match message {
+            Message::Stage(idx, msg) => {
+                let (name, continuous) = history::stage_step(self.stages.get(*idx)?, *idx, msg);
+                let group = continuous.then(|| Group::StageParam {
+                    stage: *idx,
+                    param: name.clone(),
+                });
+                (fixed(name), group, false)
+            }
+            Message::ToggleStageBypass(idx) => {
+                let words = if self.stages.get(*idx)?.bypassed() {
+                    tr!(step_on)
+                } else {
+                    tr!(step_off)
+                };
+                (fixed(fill(words, &[&stage_label(*idx)?])), None, false)
+            }
+            Message::AddStage => {
+                let kind = self.selected_stage_type;
+                let at = self.category_end_index(kind.category());
+                let label = history::stage_label(kind, at);
+                (fixed(fill(tr!(step_add), &[&label])), None, false)
+            }
+            Message::RemoveStage(idx) => (
+                fixed(fill(tr!(step_remove), &[&stage_label(*idx)?])),
+                None,
+                false,
+            ),
+            Message::MoveStageUp(idx) | Message::MoveStageDown(idx) => (
+                fixed(fill(tr!(step_move), &[&stage_label(*idx)?])),
+                None,
+                false,
+            ),
+            Message::Nam(NamTabMessage::ModelClicked(_)) => {
+                let name = if self.nam_browser.focused_stage(&self.stages).is_some() {
+                    tr!(step_model).to_owned()
+                } else {
+                    let at = self.category_end_index(StageCategory::Amp);
+                    fill(tr!(step_add), &[&history::stage_label(StageType::Nam, at)])
+                };
+                (fixed(name), None, false)
+            }
+            Message::IrSelected(_) | Message::IrBypassed(_) if !loading => {
+                (fixed(tr!(step_cabinet_ir).to_owned()), None, false)
+            }
+            Message::IrGainChanged(_) if !loading => (
+                fixed(tr!(step_cabinet_ir).to_owned()),
+                Some(Group::IrGain),
+                false,
+            ),
+            Message::PitchShiftChanged(_) if !loading => {
+                (fixed(tr!(step_pitch_shift).to_owned()), None, false)
+            }
+            Message::InputFilterHighpassToggle(_) | Message::InputFilterLowpassToggle(_) => {
+                (fixed(tr!(step_input_filters).to_owned()), None, false)
+            }
+            Message::InputFilterHighpassCutoff(_) => (
+                fixed(tr!(step_input_filters).to_owned()),
+                Some(Group::HighpassCutoff),
+                false,
+            ),
+            Message::InputFilterLowpassCutoff(_) => (
+                fixed(tr!(step_input_filters).to_owned()),
+                Some(Group::LowpassCutoff),
+                false,
+            ),
+            // A delete of the selected preset loads the next one (TB-15).
+            Message::Preset(
+                PresetMessage::Select(_)
+                | PresetMessage::Pick(_)
+                | PresetMessage::Stored(StoreOutcome {
+                    op: StoreOp::Delete { .. },
+                    ..
+                }),
+            ) => (StepName::Load, None, false),
+            Message::Preset(PresetMessage::Revert) => {
+                let reverts = self
+                    .preset_handler
+                    .revert_messages(&self.rig_preset())
+                    .is_some();
+                (fixed(tr!(revert).to_owned()), None, reverts)
+            }
+            _ => return None,
+        };
+        if self.history.joins(group.as_ref(), now) {
+            return Some(StepPlan::Join);
+        }
+        // A switch, not the load after a delete, which says `Deleted` instead (m3).
+        let switch = matches!(
+            message,
+            Message::Preset(PresetMessage::Select(_) | PresetMessage::Pick(_))
+        );
+        let posts_line = matches!(
+            message,
+            Message::RemoveStage(_) | Message::Preset(PresetMessage::Revert)
+        );
+        let kept = (switch && self.preset_handler.shows_edited())
+            .then(|| {
+                self.preset_handler
+                    .selected_preset_name()
+                    .map(str::to_owned)
+            })
+            .flatten();
+        Some(StepPlan::New(Box::new(NewStep {
+            name,
+            group,
+            before: self.snapshot(),
+            force,
+            kept,
+            posts_line,
+        })))
+    }
+
+    /// Record the planned step if the message changed anything.
+    fn end_step(&mut self, plan: StepPlan, now: iced::time::Instant) {
+        let step = match plan {
+            StepPlan::Join => return self.history.touch(now),
+            StepPlan::New(step) => step,
+        };
+        let moved = step.before.selection.selected() != self.preset_handler.selected_ref();
+        if !(step.force || moved || !same_rig(&step.before.rig, &self.rig_preset())) {
+            return;
+        }
+        let name = match step.name {
+            StepName::Fixed(name) => name,
+            // A delete that leaves nothing to load is no step (ruling 3).
+            StepName::Load => match self.preset_handler.selected_preset_name() {
+                Some(selected) => fill(tr!(step_load), &[selected]),
+                None => return,
+            },
+        };
+        self.history.push(name, step.group, step.before, now);
+        // An earlier line's `Undo` would now take this step instead of its own.
+        if !step.posts_line {
+            self.status.withdraw(history::UNDO_LINE);
+        }
+        if let Some(old) = step.kept.filter(|_| moved) {
+            report_undoable(&mut self.status, fill(tr!(status_edits_kept), &[&old]));
+        }
+        self.retext_history_hints();
+    }
+
+    /// Undo (`back`) or redo one step and say which (UN-6). Nothing moves under a prompt (TB-17).
+    fn travel(&mut self, back: bool) {
+        if self.preset_handler.is_prompt_visible() {
+            return;
+        }
+        self.flush_dirty_params();
+        let current = self.snapshot();
+        let taken = if back {
+            self.history.undo(current)
+        } else {
+            self.history.redo(current)
+        };
+        let Some((name, snapshot)) = taken else {
+            return;
+        };
+        self.status.withdraw(history::UNDO_LINE);
+        self.apply_snapshot(snapshot);
+        let words = if back {
+            tr!(status_undid)
+        } else {
+            tr!(status_redid)
+        };
+        self.status
+            .report(StatusKind::Info, fill(words, &[&name]), None);
+        self.retext_history_hints();
+    }
+
+    /// Put `snapshot` back at once, telling the backend only what differs.
+    fn apply_snapshot(&mut self, snapshot: Snapshot) {
+        let Snapshot { rig, selection } = snapshot;
+        let now = self.rig_preset();
+        if serde_json::to_value(&rig.stages).ok() != serde_json::to_value(&now.stages).ok() {
+            self.show_stages(rig.stages);
+            let mark = self.gate_meters.mark();
+            self.update_processor_chain();
+            self.gate_meters.edit_sent(mark);
+            self.backend.persist_chain_state(&self.stages);
+        }
+        // As a load: a rig without an IR leaves the IR alone.
+        if let Some(ir) = rig.ir_name.filter(|ir| now.ir_name.as_ref() != Some(ir)) {
+            self.backend.set_ir(&ir);
+            self.ir_cabinet_control.set_selected_ir(Some(ir));
+        }
+        if let Some(bypassed) = rig.ir_enabled.map(|on| !on)
+            && bypassed != self.ir_cabinet_control.is_bypassed()
+        {
+            self.ir_cabinet_control.set_bypassed(bypassed);
+            self.backend.set_ir_bypass(bypassed);
+        }
+        if rig.ir_gain.to_bits() != now.ir_gain.to_bits() {
+            self.ir_cabinet_control.set_gain(rig.ir_gain);
+            self.backend.set_ir_gain(rig.ir_gain);
+        }
+        if rig.pitch_shift_semitones != now.pitch_shift_semitones {
+            self.pitch_shift_control
+                .set_semitones(rig.pitch_shift_semitones);
+            self.backend.set_pitch_shift(rig.pitch_shift_semitones);
+        }
+        if serde_json::to_value(rig.input_filters).ok()
+            != serde_json::to_value(now.input_filters).ok()
+        {
+            self.input_filter_config = rig.input_filters;
+            self.backend.set_input_filter(&self.input_filter_config);
+        }
+        if self
+            .preset_handler
+            .restore_selection(selection, &mut self.status)
+            && let Some(idx) = self.preset_handler.selected_preset_index()
+        {
+            self.backend.set_preset_index(idx);
+        }
+    }
+
+    /// A glyph hint still up names the step the glyph takes now.
+    fn retext_history_hints(&mut self) {
+        let steps = self.history.names();
+        let Some(key) = self.status.hint_key() else {
+            return;
+        };
+        let text = match key {
+            HintKey::Named(UNDO_HINT) => history::hint_text(true, steps.undo.as_deref()),
+            HintKey::Named(REDO_HINT) => history::hint_text(false, steps.redo.as_deref()),
+            _ => return,
+        };
+        let hint = StatusMessage::Hint {
+            key,
+            text: text.into(),
+        };
+        self.status.update(hint, self.bar_state());
     }
 
     // -- Gate dots (NG-4) ------------------------------------------------------
@@ -544,6 +841,17 @@ impl<B: ParamBackend> SharedApp<B> {
     fn update_processor_chain(&self) {
         self.backend.set_amp_chain(&self.stages);
     }
+}
+
+/// A line whose `Undo` word takes the step just made (SS-6); the next step withdraws it.
+fn report_undoable(status: &mut StatusSlot, line: String) {
+    let undo = StatusAction::new(tr!(undo), Message::Undo);
+    status.report_as(history::UNDO_LINE, StatusKind::Info, line, Some(undo));
+}
+
+/// The rigs store the same (a preset's JSON; `StageConfig` has no `PartialEq`).
+fn same_rig(a: &Preset, b: &Preset) -> bool {
+    serde_json::to_value(a).ok() == serde_json::to_value(b).ok()
 }
 
 /// Key presses no widget took, plus Esc even when a focused text field took it to blur

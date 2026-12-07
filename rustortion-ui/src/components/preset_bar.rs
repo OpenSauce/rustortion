@@ -13,11 +13,12 @@ use crate::components::widgets::common::{
     TEXT_BUTTON_PADDING, hint, styled_pick_list, target_button,
 };
 use crate::font::{EMBEDDED_FONT, HEAD_FONT};
+use crate::history;
 use crate::i18n::fill;
 use crate::messages::{Message, PresetGuiMessage, PresetMessage};
 use crate::theme::{
     self, FIELD_HEIGHT, GLYPH_SIZE, Palette, RADIUS, SPACE_M, SPACE_S, SPACE_XS, SPACE_XXS,
-    TYPE_BODY, TYPE_META,
+    TARGET_CELL, TYPE_BODY, TYPE_META,
 };
 use crate::tr;
 use rustortion_core::preset::PresetRef;
@@ -27,7 +28,7 @@ pub const PRESET_LIST_WIDTH: f32 = 180.0;
 /// TB-14 / F-4: the Save As field, fixed at every width.
 const NAME_FIELD_WIDTH: f32 = 200.0;
 /// The name field, focused when Save As... opens it (IX-4).
-const NAME_FIELD_ID: &str = "preset-name";
+pub const NAME_FIELD_ID: &str = "preset-name";
 /// TB-15: the question is one line, cut at this width.
 const QUESTION_MAX: f32 = 240.0;
 /// Gaps after `›` (TB-2, TB-14, TB-15): to the words' boxes, the tag, the field, the question.
@@ -37,6 +38,8 @@ const FIELD_LEAD: f32 = SPACE_M;
 const PROMPT_LEAD: f32 = 16.0;
 /// Between `Revert`'s box and `↩` (TB-2).
 const HISTORY_LEAD: f32 = SPACE_S;
+/// How far below the cell's centre `↩ ↪` sit, onto the words' baseline.
+const HISTORY_GLYPH_DROP: f32 = 1.0;
 /// The pick list's vertical padding, so a 13 px line makes a 22 px field.
 const FIELD_PAD_Y: f32 = (FIELD_HEIGHT - TYPE_BODY * 1.3) / 2.0;
 /// The chevrons the app already draws (TB-4), and the history glyphs (F-17).
@@ -44,6 +47,9 @@ const PREV_GLYPH: &str = "\u{2039}";
 const NEXT_GLYPH: &str = "\u{203a}";
 const UNDO_GLYPH: &str = "\u{21a9}";
 const REDO_GLYPH: &str = "\u{21aa}";
+/// The glyphs' hint keys; the app re-words a hint still up after an undo or redo.
+pub const UNDO_HINT: &str = "undo";
+pub const REDO_HINT: &str = "redo";
 /// The pick list's handle (`styled_pick_list`).
 const HANDLE_GLYPH: &str = "\u{2304}";
 /// TB-8: the edited mark after the name; only the `*` takes a colour.
@@ -91,6 +97,13 @@ impl fmt::Display for PresetItem {
     }
 }
 
+/// The steps `↩` and `↪` would take (UN-1, UN-6); `None` disables the glyph.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StepNames {
+    pub undo: Option<String>,
+    pub redo: Option<String>,
+}
+
 /// What the bar draws, from the handler's state.
 #[derive(Debug, Clone, Default)]
 pub struct BarModel {
@@ -107,6 +120,8 @@ pub struct BarModel {
     pub looks: ShareLooks,
     /// The rig differs from the selected preset as loaded or last saved (TB-8, UN-7).
     pub edited: bool,
+    /// The history's next steps, passed in by the app (RL-3d2).
+    pub steps: StepNames,
 }
 
 impl BarModel {
@@ -136,6 +151,15 @@ impl BarModel {
 
     fn delete_hint(&self) -> Option<&'static str> {
         self.looks.gone.then(|| tr!(hint_gone_no_delete))
+    }
+
+    /// What `↩` sends: nothing with no step to take (UN-1).
+    fn undo_message(&self) -> Option<Message> {
+        self.steps.undo.as_ref().map(|_| Message::Undo)
+    }
+
+    fn redo_message(&self) -> Option<Message> {
+        self.steps.redo.as_ref().map(|_| Message::Redo)
     }
 }
 
@@ -330,7 +354,7 @@ impl PresetBar {
                 };
             }
             // TB-15: after Overwrite's No the name field is back, focused, with the typed name.
-            PresetGuiMessage::CancelOverwrite => {
+            PresetGuiMessage::PromptNo => {
                 let overwrite = matches!(self.prompt.take(), Some(Prompt::Overwrite(_)));
                 if overwrite && self.show_save_input {
                     return operation::focus(Id::new(NAME_FIELD_ID));
@@ -480,7 +504,7 @@ impl PresetBar {
                     model.delete_hint().map(|h| ("delete", h)),
                 ));
         }
-        // Revert works without storage too (TB-20); the history glyphs wait for RL-3d2.
+        // Revert works without storage too (TB-20).
         let revert = model.can_revert().then(|| PresetMessage::Revert.into());
         words = words.push(word(
             tr!(revert),
@@ -488,9 +512,19 @@ impl PresetBar {
             theme::text_button,
             Some(("revert", tr!(hint_nothing_to_revert))),
         ));
+        // UN-1, UN-6: the hint names the step each glyph would take.
+        let steps = &model.steps;
         let history = row![
-            target_button(UNDO_GLYPH, None, theme::icon_button),
-            target_button(REDO_GLYPH, None, theme::icon_button),
+            hint(
+                history_glyph(UNDO_GLYPH, model.undo_message()),
+                HintKey::Named(UNDO_HINT),
+                history::hint_text(true, steps.undo.as_deref()),
+            ),
+            hint(
+                history_glyph(REDO_GLYPH, model.redo_message()),
+                HintKey::Named(REDO_HINT),
+                history::hint_text(false, steps.redo.as_deref()),
+            ),
         ];
 
         out.push(gap(WORDS_LEAD))
@@ -552,7 +586,7 @@ impl PresetBar {
             ),
             word(
                 tr!(no),
-                answer(PresetGuiMessage::CancelOverwrite),
+                answer(PresetGuiMessage::PromptNo),
                 theme::text_button,
                 None
             ),
@@ -562,6 +596,29 @@ impl PresetBar {
             .align_y(Alignment::Center)
             .into()
     }
+}
+
+/// `↩` / `↪`: a 24 px glyph cell (`target_button`) whose glyph sits 1 px lower, on the bar
+/// text's baseline (user, RL-3d2 review).
+fn history_glyph(glyph: &'static str, message: Option<Message>) -> Element<'static, Message> {
+    button(
+        text(glyph)
+            .size(GLYPH_SIZE)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+    )
+    .width(TARGET_CELL)
+    .height(TARGET_CELL)
+    // The centred glyph moves by half the top padding.
+    .padding(Padding {
+        top: 2.0 * HISTORY_GLYPH_DROP,
+        ..Padding::ZERO
+    })
+    .style(theme::icon_button)
+    .on_press_maybe(message)
+    .into()
 }
 
 /// A recording in progress: when it started and how long it has run as of the last tick.
@@ -698,7 +755,7 @@ mod tests {
         let _ = bar.handle(PresetGuiMessage::ShowSave);
         let _ = bar.handle(PresetGuiMessage::NameChanged("Lead".into()));
         bar.show_overwrite_confirmation("Lead".into());
-        let task = bar.handle(PresetGuiMessage::CancelOverwrite);
+        let task = bar.handle(PresetGuiMessage::PromptNo);
         assert!(!bar.has_prompt());
         assert!(bar.is_save_input_visible());
         assert_eq!(bar.preset_name_input, "Lead");
@@ -713,7 +770,7 @@ mod tests {
         assert_eq!(asked.units(), 0, "asking deletes nothing");
         assert_eq!(bar.prompt(), Some(&Prompt::Delete("Lead".into())));
 
-        assert_eq!(bar.handle(PresetGuiMessage::CancelOverwrite).units(), 0);
+        assert_eq!(bar.handle(PresetGuiMessage::PromptNo).units(), 0);
         assert!(!bar.has_prompt());
         assert!(!bar.is_save_input_visible(), "No returns the bar to rest");
 
@@ -800,6 +857,7 @@ mod tests {
             manages_presets: true,
             looks,
             edited: true,
+            steps: StepNames::default(),
         }
     }
 
@@ -831,6 +889,31 @@ mod tests {
             ..edited
         };
         assert!(!none.can_revert() && !none.can_update());
+    }
+
+    /// UN-1: a glyph with no step to take sends nothing.
+    #[test]
+    fn the_history_glyphs_act_only_with_a_step() {
+        let none = model(ShareLooks::default());
+        assert!(none.undo_message().is_none() && none.redo_message().is_none());
+        let undo_only = BarModel {
+            steps: StepNames {
+                undo: Some("Cabinet IR".into()),
+                redo: None,
+            },
+            ..none.clone()
+        };
+        assert!(matches!(undo_only.undo_message(), Some(Message::Undo)));
+        assert!(undo_only.redo_message().is_none());
+        let redo_only = BarModel {
+            steps: StepNames {
+                undo: None,
+                redo: Some("Cabinet IR".into()),
+            },
+            ..none
+        };
+        assert!(redo_only.undo_message().is_none());
+        assert!(matches!(redo_only.redo_message(), Some(Message::Redo)));
     }
 
     /// TB-5, TB-5a, TB-15a: which words act under each PS-SHARE state.

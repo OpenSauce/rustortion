@@ -302,9 +302,10 @@ pub fn view(slot: &StatusSlot, bar: BarState) -> Element<'_, Message> {
         Shown::Hint(text) => (None, text, None),
     };
 
-    let mut line = row![]
+    // Height Shrink with a 24 px strut: iced lays a Fill-height child out after the fixed
+    // ones, so the text gets only what the action and × leave (SS-5) and shrinks to fit (SS-6).
+    let mut line = row![Space::new().height(SLOT_HEIGHT)]
         .width(Length::Fill)
-        .height(SLOT_HEIGHT)
         .align_y(Alignment::Center);
     let mark = match kind {
         Some(StatusKind::Success) => Some(("\u{2713}", None)),
@@ -331,7 +332,8 @@ pub fn view(slot: &StatusSlot, bar: BarState) -> Element<'_, Message> {
                 color: Some(color_of(kind, t)),
             }),
     )
-    .width(Length::Fill)
+    .height(Length::Fill)
+    .align_y(Alignment::Center)
     .clip(true);
     line = line.push(tip(words, full, tooltip::Position::Bottom));
 
@@ -343,6 +345,7 @@ pub fn view(slot: &StatusSlot, bar: BarState) -> Element<'_, Message> {
                 .on_press(action.message.clone()),
         );
     }
+    line = line.push(Space::new().width(Length::Fill));
     if kind.is_some_and(StatusKind::is_sticky) {
         line = line.push(Space::new().width(SPACE_XXS)).push(target_button(
             "\u{d7}",
@@ -350,7 +353,8 @@ pub fn view(slot: &StatusSlot, bar: BarState) -> Element<'_, Message> {
             theme::icon_button,
         ));
     }
-    line.into()
+    // After the pushes: `push` widens the row's height to its Fill child's.
+    line.height(Length::Shrink).into()
 }
 
 fn meta_text(content: &str) -> text::Text<'_> {

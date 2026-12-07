@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use crate::app::SharedApp;
 use crate::backend::ParamBackend;
-use crate::components::preset_bar::{BarModel, PresetBar, Prompt, ShareLooks};
-use crate::components::status_slot::{StatusKind, StatusSlot};
+use crate::components::preset_bar::{BarModel, PresetBar, Prompt, ShareLooks, StepNames};
+use crate::components::status_slot::{StatusAction, StatusKind, StatusSlot};
 use crate::handlers::preset_io::{IoError, Polled, PresetIo, Reply};
 use crate::i18n::fill;
 use crate::messages::{
@@ -35,6 +35,7 @@ pub type StoreFuture = Pin<Box<dyn Future<Output = PresetMessage> + Send>>;
 
 /// The selected preset as this window loaded or last saved it (UN-7): a copy, never re-read
 /// from disk and never moved by a rescan.
+#[derive(Clone)]
 struct EditBaseline {
     preset: Preset,
     /// `preset.stages` serialised once (`StageConfig` has no `PartialEq`).
@@ -133,6 +134,19 @@ enum Doing<'a> {
     Saving(&'a str),
     Deleting(&'a str),
     Polling,
+}
+
+/// The selection and its baseline, as an undo step keeps them (UN-2).
+#[derive(Clone)]
+pub struct PresetSelection {
+    selected: Option<PresetRef>,
+    baseline: Option<EditBaseline>,
+}
+
+impl PresetSelection {
+    pub const fn selected(&self) -> Option<&PresetRef> {
+        self.selected.as_ref()
+    }
 }
 
 pub struct PresetHandler {
@@ -294,6 +308,36 @@ impl PresetHandler {
         Task::batch(messages.into_iter().map(Task::done))
     }
 
+    /// A load this handler sent has not had all its turns: its messages are not edits.
+    pub const fn load_in_flight(&self) -> bool {
+        self.load_pending > 0
+    }
+
+    /// The selection and its baseline, for an undo step (UN-2).
+    pub fn selection(&self) -> PresetSelection {
+        PresetSelection {
+            selected: self.selected.clone(),
+            baseline: self.baseline.clone(),
+        }
+    }
+
+    /// Go back to `selection` (undo or redo), the rig already put back. The same preset keeps
+    /// the baseline it has now, which a save may have moved. Returns whether the selection moved.
+    pub fn restore_selection(
+        &mut self,
+        selection: PresetSelection,
+        status: &mut StatusSlot,
+    ) -> bool {
+        self.load_pending = 0;
+        if selection.selected == self.selected {
+            return false;
+        }
+        self.selected = selection.selected;
+        self.baseline = selection.baseline;
+        self.forget_gone(status);
+        true
+    }
+
     /// The edited mark the bar shows, as of the last `refresh_edited`.
     pub const fn shows_edited(&self) -> bool {
         self.edited
@@ -412,7 +456,15 @@ impl PresetHandler {
                         .baseline
                         .as_ref()
                         .map_or("", |b| b.preset.name.as_str());
-                    status.report(StatusKind::Info, fill(tr!(status_reverted), &[name]), None);
+                    // TB-9: one undoable step; the next step withdraws the line.
+                    let undo = StatusAction::new(tr!(undo), Message::Undo);
+                    let line = fill(tr!(status_reverted), &[name]);
+                    status.report_as(
+                        crate::history::UNDO_LINE,
+                        StatusKind::Info,
+                        line,
+                        Some(undo),
+                    );
                     return (self.send_load(messages), None);
                 }
             }
@@ -447,7 +499,7 @@ impl PresetHandler {
     /// delete prompt does not open for a file already gone (TB-15a).
     fn gui(&mut self, msg: PresetGuiMessage, status: &mut StatusSlot) -> Task<Message> {
         match msg {
-            PresetGuiMessage::ConfirmOverwrite | PresetGuiMessage::CancelOverwrite => {
+            PresetGuiMessage::ConfirmOverwrite | PresetGuiMessage::PromptNo => {
                 status.withdraw(CHANGED_ELSEWHERE);
             }
             PresetGuiMessage::ShowSave => {
@@ -731,7 +783,8 @@ impl PresetHandler {
         }
     }
 
-    pub fn view(&self, manages_presets: bool) -> Element<'static, Message> {
+    /// The bar; `steps` are the history's, which the app holds.
+    pub fn view(&self, manages_presets: bool, steps: StepNames) -> Element<'static, Message> {
         let (prev, next) = self.neighbours();
         self.preset_bar.view(BarModel {
             presets: self.refs.clone(),
@@ -742,6 +795,7 @@ impl PresetHandler {
             manages_presets,
             looks: self.share_looks(),
             edited: self.edited,
+            steps,
         })
     }
 
@@ -814,7 +868,7 @@ impl PresetHandler {
     }
 
     /// Whether a prompt is on screen: the overwrite or, since TB-15, the delete prompt.
-    pub const fn is_overwrite_confirmation_visible(&self) -> bool {
+    pub const fn is_prompt_visible(&self) -> bool {
         self.preset_bar.has_prompt()
     }
 
@@ -1271,7 +1325,7 @@ mod tests {
         assert_eq!(handler.selected_preset_name(), Some("A"));
         assert_eq!(handler.prompt(), Some(&Prompt::Delete("A".to_owned())));
 
-        let no = PresetMessage::Gui(PresetGuiMessage::CancelOverwrite);
+        let no = PresetMessage::Gui(PresetGuiMessage::PromptNo);
         send(&mut handler, &mut status, no, false);
         select(&mut handler, "B");
         assert_eq!(handler.selected_preset_name(), Some("B"));
@@ -1307,7 +1361,7 @@ mod tests {
         // Yes sends `Delete`, which the app routes back here.
         let yes = PresetMessage::Gui(PresetGuiMessage::ConfirmOverwrite);
         assert_eq!(send(&mut handler, &mut status, yes, false), 1);
-        assert!(!handler.is_overwrite_confirmation_visible());
+        assert!(!handler.is_prompt_visible());
         send(
             &mut handler,
             &mut status,
@@ -1407,7 +1461,7 @@ mod tests {
                 "'Rig' was changed in another window.".to_owned()
             ))
         );
-        let no = PresetMessage::Gui(PresetGuiMessage::CancelOverwrite);
+        let no = PresetMessage::Gui(PresetGuiMessage::PromptNo);
         send(&mut handler, &mut status, no, false);
         assert_eq!(shown(&status), None);
     }
@@ -1524,10 +1578,7 @@ mod tests {
             send_rig(&mut handler, &mut status, PresetMessage::Update, &rig(0)),
             0
         );
-        assert!(
-            !handler.is_overwrite_confirmation_visible(),
-            "it never wrote"
-        );
+        assert!(!handler.is_prompt_visible(), "it never wrote");
         assert_eq!(stored(&dir, "Rig").pitch_shift_semitones, 9);
         assert!(handler.revert_messages(&rig(0)).is_none());
         assert_eq!(
@@ -1571,7 +1622,7 @@ mod tests {
             PresetMessage::Save("Other".into()),
             &rig(4),
         );
-        assert!(handler.is_overwrite_confirmation_visible());
+        assert!(handler.is_prompt_visible());
         assert_eq!(
             handler
                 .get_preset_by_name("Rig")
@@ -1580,7 +1631,7 @@ mod tests {
             9,
             "the rescan read the disk"
         );
-        let no = PresetMessage::Gui(PresetGuiMessage::CancelOverwrite);
+        let no = PresetMessage::Gui(PresetGuiMessage::PromptNo);
         send_rig(&mut handler, &mut status, no, &rig(4));
         assert_eq!(handler.selected_preset_name(), Some("Rig"));
         assert!(!handler.is_edited(&rig(0)), "the baseline did not move");
@@ -1717,7 +1768,7 @@ mod tests {
 
         type_name(&mut handler, "Rig");
         save(&mut handler, PresetMessage::Save("Rig".to_owned()), true);
-        assert!(handler.is_overwrite_confirmation_visible());
+        assert!(handler.is_prompt_visible());
         assert_eq!(
             stored_ir_enabled(&dir, "Rig"),
             Some(true),
@@ -1761,7 +1812,7 @@ mod tests {
         type_name(&mut handler, "Rig");
         save(&mut handler, PresetMessage::Save("Rig".to_owned()), false);
 
-        assert!(handler.is_overwrite_confirmation_visible());
+        assert!(handler.is_prompt_visible());
         assert_eq!(files_named(&dir, "Rig"), 1, "a second file was written");
         assert_eq!(
             stored_ir_enabled(&dir, "Rig"),
@@ -1797,7 +1848,7 @@ mod tests {
 
         // Edited (IR bypassed), so Update acts, and finds the file changed.
         save(&mut handler, PresetMessage::Update, true);
-        assert!(handler.is_overwrite_confirmation_visible());
+        assert!(handler.is_prompt_visible());
         assert_eq!(
             stored(&dir, "Rig").pitch_shift_semitones,
             7,
@@ -2256,7 +2307,7 @@ mod tests {
     fn name_taken_warns_until_the_prompt_is_answered() {
         crate::i18n::set_language(crate::i18n::Language::English);
         for answer in [
-            PresetGuiMessage::CancelOverwrite,
+            PresetGuiMessage::PromptNo,
             PresetGuiMessage::ConfirmOverwrite,
         ] {
             let dir = ScratchDir::new("name-taken-warning");
@@ -2432,7 +2483,7 @@ mod tests {
         let ask = gui(PresetGuiMessage::AskDelete("Crunch".into()));
         let _ = handler.step(ask, &mut status, rig(7));
         assert_eq!(handler.prompt(), Some(&Prompt::Delete("Crunch".into())));
-        let _ = handler.step(gui(PresetGuiMessage::CancelOverwrite), &mut status, rig(7));
+        let _ = handler.step(gui(PresetGuiMessage::PromptNo), &mut status, rig(7));
         let delete = PresetMessage::Delete("Crunch".into());
         drive(&mut handler, &mut status, delete, &rig(7));
         assert!(!dir.0.join("Crunch.json").exists(), "Delete was refused");

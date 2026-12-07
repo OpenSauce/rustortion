@@ -416,6 +416,24 @@ pub struct Translations {
     pub status_record_failed: &'static str,
     pub status_models_found: &'static str,
     pub status_settings_discarded: &'static str,
+
+    // Undo / Redo (RL-3 UN-1, UN-6); step names fill the hint and the result
+    pub status_edits_kept: &'static str,
+    pub status_undid: &'static str,
+    pub status_redid: &'static str,
+    pub status_hotkey_reserved: &'static str,
+    pub hint_undo: &'static str,
+    pub hint_redo: &'static str,
+    pub step_add: &'static str,
+    pub step_remove: &'static str,
+    pub step_move: &'static str,
+    pub step_on: &'static str,
+    pub step_off: &'static str,
+    pub step_model: &'static str,
+    pub step_cabinet_ir: &'static str,
+    pub step_pitch_shift: &'static str,
+    pub step_input_filters: &'static str,
+    pub step_load: &'static str,
 }
 
 impl Translations {
@@ -756,6 +774,24 @@ pub static EN: Translations = Translations {
     status_record_failed: "Could not start recording: {}",
     status_models_found: "Found {} models",
     status_settings_discarded: "Changes were not applied",
+
+    // Undo / Redo (RL-3 UN-1, UN-6)
+    status_edits_kept: "Edits to '{}' are kept in Undo",
+    status_undid: "Undid: {}",
+    status_redid: "Redid: {}",
+    status_hotkey_reserved: "{} is now Undo / Redo. Its preset hotkey was removed.",
+    hint_undo: "Undo: {}",
+    hint_redo: "Redo: {}",
+    step_add: "Add {}",
+    step_remove: "Remove {}",
+    step_move: "Move {}",
+    step_on: "{} on",
+    step_off: "{} off",
+    step_model: "Model",
+    step_cabinet_ir: "Cabinet IR",
+    step_pitch_shift: "Pitch Shift",
+    step_input_filters: "Input Filters",
+    step_load: "Load '{}'",
 };
 
 pub static ZH_CN: Translations = Translations {
@@ -1087,6 +1123,24 @@ pub static ZH_CN: Translations = Translations {
     status_record_failed: "无法开始录音：{}",
     status_models_found: "找到 {} 个模型",
     status_settings_discarded: "更改未应用",
+
+    // Undo / Redo (RL-3 UN-1, UN-6)
+    status_edits_kept: "对 '{}' 的修改已保留在撤销记录中",
+    status_undid: "已撤销：{}",
+    status_redid: "已重做：{}",
+    status_hotkey_reserved: "{} 现用于撤销/重做，原预设快捷键已移除。",
+    hint_undo: "撤销：{}",
+    hint_redo: "重做：{}",
+    step_add: "添加 {}",
+    step_remove: "移除 {}",
+    step_move: "移动 {}",
+    step_on: "开启 {}",
+    step_off: "关闭 {}",
+    step_model: "模型",
+    step_cabinet_ir: "箱体 IR",
+    step_pitch_shift: "音高移位",
+    step_input_filters: "输入滤波器",
+    step_load: "载入 '{}'",
 };
 
 #[cfg(test)]
@@ -1295,6 +1349,41 @@ mod tests {
             assert_eq!((get(&EN), get(&ZH_CN)), (en, zh));
         }
         assert_eq!((EN.record_button, ZH_CN.record_button), ("Record", "录音"));
+    }
+
+    /// RL-3 §L: the undo lines and step names (UN-6), and the dropped-hotkey warning (UN-1).
+    #[test]
+    fn undo_keys_match_rl3_section_l() {
+        let keys: [(Getter, &str, &str); 17] = [
+            (|t| t.undo, "Undo", "撤销"),
+            (|t| t.redo, "Redo", "重做"),
+            (
+                |t| t.status_edits_kept,
+                "Edits to '{}' are kept in Undo",
+                "对 '{}' 的修改已保留在撤销记录中",
+            ),
+            (|t| t.status_undid, "Undid: {}", "已撤销：{}"),
+            (|t| t.status_redid, "Redid: {}", "已重做：{}"),
+            (
+                |t| t.status_hotkey_reserved,
+                "{} is now Undo / Redo. Its preset hotkey was removed.",
+                "{} 现用于撤销/重做，原预设快捷键已移除。",
+            ),
+            (|t| t.step_add, "Add {}", "添加 {}"),
+            (|t| t.step_remove, "Remove {}", "移除 {}"),
+            (|t| t.step_move, "Move {}", "移动 {}"),
+            (|t| t.step_on, "{} on", "开启 {}"),
+            (|t| t.step_off, "{} off", "关闭 {}"),
+            (|t| t.step_model, "Model", "模型"),
+            (|t| t.step_cabinet_ir, "Cabinet IR", "箱体 IR"),
+            (|t| t.step_pitch_shift, "Pitch Shift", "音高移位"),
+            (|t| t.step_input_filters, "Input Filters", "输入滤波器"),
+            (|t| t.step_load, "Load '{}'", "载入 '{}'"),
+            (|t| t.revert, "Revert", "还原"),
+        ];
+        for (get, en, zh) in keys {
+            assert_eq!((get(&EN), get(&ZH_CN)), (en, zh));
+        }
     }
 
     /// PS-4 Q3: the failure lines §L has no text for (PS-SEED M1: the read-only fallback).

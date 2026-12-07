@@ -99,6 +99,10 @@ pub enum Message {
 
     /// The status and hint slot in the tab row.
     Status(StatusMessage),
+
+    /// Take the last step back, or do the last undone step again (RL-3 §UN).
+    Undo,
+    Redo,
 }
 
 /// Messages to the status slot (RL-3 §SS); lines are shown with `StatusSlot::report`.
