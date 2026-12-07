@@ -26,6 +26,8 @@ pub enum PresetMessage {
     Poll,
     /// A request to the preset I/O worker came back.
     Stored(StoreOutcome),
+    /// The 1 s tick while a save or delete is out: past it, the slot says `Saving...` (TB-5a).
+    BusyTick,
     Gui(PresetGuiMessage),
 }
 

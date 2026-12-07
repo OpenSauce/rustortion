@@ -20,7 +20,7 @@ use crate::theme::{
     TYPE_BODY, TYPE_META,
 };
 use crate::tr;
-use rustortion_core::preset::PresetRef;
+use rustortion_core::preset::{PresetRef, Source};
 
 /// TB-3: 180, so the Factory tag fits at 800.
 pub const PRESET_LIST_WIDTH: f32 = 180.0;
@@ -115,6 +115,16 @@ impl fmt::Display for PresetItem {
             f.write_str(name)
         }
     }
+}
+
+/// The open list's entries in display order; every factory preset is marked (TB-13). A local
+/// store lists user refs only, so the plugin's list is unmarked.
+fn list_items(model: &BarModel) -> Vec<PresetItem> {
+    model
+        .presets
+        .iter()
+        .map(|r| PresetItem::new(r.clone(), r.source == Source::Factory))
+        .collect()
 }
 
 /// What the bar draws, from the handler's state.
@@ -390,6 +400,19 @@ impl PresetBar {
         self.preset_name_input = name;
     }
 
+    /// The name typed in the Save As field.
+    pub fn new_preset_name(&self) -> &str {
+        &self.preset_name_input
+    }
+
+    /// Open Save As on `name`, focused and selected so typing replaces it (TB-12).
+    pub fn open_save_with(&mut self, name: String) -> Task<Message> {
+        self.show_save_input(true);
+        self.preset_name_input = name;
+        let id = Id::new(NAME_FIELD_ID);
+        operation::focus(id.clone()).chain(operation::select_all(id))
+    }
+
     pub fn show_save_input(&mut self, show: bool) {
         self.show_save_input = show;
         if !show {
@@ -453,12 +476,7 @@ impl PresetBar {
         let list: Element<'static, Message> = if locked {
             locked_list(selected_name, model.edited)
         } else {
-            let factory = |r: &PresetRef| model.looks.factory && model.selected.as_ref() == Some(r);
-            let items: Vec<PresetItem> = model
-                .presets
-                .iter()
-                .map(|r| PresetItem::new(r.clone(), factory(r)))
-                .collect();
+            let items = list_items(&model);
             let selected = model
                 .selected
                 .clone()
@@ -831,6 +849,46 @@ mod tests {
             PresetItem::new(PresetRef::user("Lead"), false).to_string(),
             "Lead"
         );
+    }
+
+    /// TB-13: every factory preset in the open list carries the mark, whichever is selected; a
+    /// list of user presets only (the plugin's) is unmarked, so its text does not change.
+    #[test]
+    fn factory_items_are_marked_in_the_open_list() {
+        crate::i18n::set_language(crate::i18n::Language::English);
+        let shared = BarModel {
+            presets: vec![
+                PresetRef::user("Clean"),
+                PresetRef::factory("Clean"),
+                PresetRef::factory("Lead"),
+            ],
+            selected: Some(PresetRef::user("Clean")),
+            by_ref: true,
+            ..BarModel::default()
+        };
+        let shown = |model: &BarModel| -> Vec<String> {
+            list_items(model).iter().map(ToString::to_string).collect()
+        };
+        assert_eq!(
+            shown(&shared),
+            ["Clean", "Clean \u{b7} Factory", "Lead \u{b7} Factory"]
+        );
+        let local = BarModel {
+            presets: vec![PresetRef::user("Clean"), PresetRef::user("Crunch")],
+            ..BarModel::default()
+        };
+        assert_eq!(shown(&local), ["Clean", "Crunch"]);
+    }
+
+    /// TB-12: Save As opened on a name shows it in the field; the focus comes first, then the
+    /// select-all, so typing replaces it.
+    #[test]
+    fn save_as_can_open_on_a_prefilled_name() {
+        let mut bar = PresetBar::new();
+        let task = bar.open_save_with("Crunch copy".into());
+        assert!(bar.is_save_input_visible());
+        assert_eq!(bar.new_preset_name(), "Crunch copy");
+        assert_eq!(task.units(), 2, "focus, then select all");
     }
 
     /// An edited user preset, `Clean`, under `looks`.

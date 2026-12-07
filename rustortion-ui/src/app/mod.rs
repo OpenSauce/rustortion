@@ -41,6 +41,8 @@ const REBUILD_INTERVAL: Duration = Duration::from_millis(100);
 const PEAK_METER_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// How often the shared preset folder is checked for changes made elsewhere (PS-4).
 const PRESET_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// A write still out after this says `Saving...` (TB-5a); `every` first fires one interval in.
+const PRESET_BUSY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Result of `SharedApp::update()` — either handled (with a task) or unhandled
 /// (the message is returned so the outer shell can process it).
@@ -391,12 +393,19 @@ impl<B: ParamBackend> SharedApp<B> {
             Subscription::none()
         };
 
+        let busy_sub = if self.preset_handler.is_saving() {
+            time::every(PRESET_BUSY_INTERVAL).map(|_| Message::Preset(PresetMessage::BusyTick))
+        } else {
+            Subscription::none()
+        };
+
         Subscription::batch(vec![
             rebuild_sub,
             peak_meter_sub,
             keyboard_sub,
             status_sub,
             preset_sub,
+            busy_sub,
         ])
     }
 
