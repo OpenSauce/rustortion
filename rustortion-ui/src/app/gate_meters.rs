@@ -62,17 +62,12 @@ impl GateMeters {
     }
 
     fn absorb(&mut self, generation: Option<u32>, now: Instant) {
-        if !self.trusts(generation, now) {
-            self.clear();
-            return;
-        }
+        // An untrusted take counts as empty: each dot keeps its state until 250 ms pass (C1).
+        let trusted = self.trusts(generation, now);
         for (view, reading) in self.views.iter_mut().zip(&self.buf) {
-            match reading {
+            match reading.filter(|_| trusted) {
                 Some(meter) => {
-                    *view = Some(GateView {
-                        meter: *meter,
-                        seen: now,
-                    });
+                    *view = Some(GateView { meter, seen: now });
                 }
                 // C3c: an empty poll keeps the last reading until it is 250 ms old.
                 None => {
@@ -85,7 +80,7 @@ impl GateMeters {
         }
     }
 
-    /// Whether a take that returned `generation` at `now` can be shown (R-4, C3a, C3d).
+    /// Whether a take that returned `generation` at `now` can be shown (C3a, C3d).
     fn trusts(&mut self, generation: Option<u32>, now: Instant) -> bool {
         // A clear landed during the take.
         let Some(generation) = generation else {
@@ -134,6 +129,12 @@ impl GateMeters {
         self.clear();
     }
 
+    /// A rebuild went out after `mark`: wait for its bump (C3a), keeping every state, since
+    /// no stage moved.
+    pub const fn rebuild_sent(&mut self, mark: EditMark) {
+        self.pending = Some(mark);
+    }
+
     /// Every position to no data (R-4; C3e when the GUI's stage list is replaced).
     pub const fn clear(&mut self) {
         self.views = [None; SLOTS];
@@ -159,11 +160,26 @@ mod tests {
         t0 + Duration::from_millis(n)
     }
 
+    const CLOSED: StageMeter = StageMeter {
+        gain: 0.0,
+        level: 0.001,
+        open: false,
+    };
+
     /// A poll whose take returned `generation`, with `OPEN` at position 0 or nothing.
     fn poll(m: &mut GateMeters, generation: Option<u32>, reading: bool, now: Instant) {
+        poll_with(m, generation, reading.then_some(OPEN), now);
+    }
+
+    fn poll_with(
+        m: &mut GateMeters,
+        generation: Option<u32>,
+        reading: Option<StageMeter>,
+        now: Instant,
+    ) {
         m.buf = [None; SLOTS];
-        if reading && generation.is_some() {
-            m.buf[0] = Some(OPEN);
+        if generation.is_some() {
+            m.buf[0] = reading;
         }
         m.absorb(generation, now);
     }
@@ -215,15 +231,45 @@ mod tests {
 
     /// R-4: a generation that moved since the last poll, or moved mid-poll, is discarded.
     #[test]
-    fn a_moved_generation_discards_the_poll_and_shows_no_data() {
+    fn a_moved_generation_discards_the_poll_but_keeps_the_state() {
         let t0 = Instant::now();
         let mut m = showing_open(t0);
-        poll(&mut m, Some(8), true, ms(t0, 66));
-        assert_eq!(m.reading(0), None);
-        poll(&mut m, Some(8), true, ms(t0, 99));
+        // A host reset or a rebuild: the take is not trusted, the dot keeps its state (D-6).
+        poll_with(&mut m, Some(8), Some(CLOSED), ms(t0, 66));
         assert_eq!(m.reading(0), Some(OPEN));
-        poll(&mut m, None, true, ms(t0, 132));
-        assert_eq!(m.reading(0), None, "a clear landed mid-poll");
+        poll_with(&mut m, Some(8), Some(CLOSED), ms(t0, 99));
+        assert_eq!(m.reading(0), Some(CLOSED), "the next poll is trusted");
+        poll_with(&mut m, None, None, ms(t0, 132));
+        assert_eq!(m.reading(0), Some(CLOSED), "a clear landed mid-poll");
+    }
+
+    /// C1: untrusted polls age the views as empty ones do; 250 ms without a trusted reading is
+    /// no data.
+    #[test]
+    fn untrusted_polls_reach_no_data_at_250_ms_not_249() {
+        let t0 = Instant::now();
+        let mut m = showing_open(t0);
+        for (generation, n) in (8..).zip([66, 99, 132, 165, 198, 231, 264, 282]) {
+            poll(&mut m, Some(generation), true, ms(t0, n));
+            assert_eq!(m.reading(0), Some(OPEN), "{n} ms");
+        }
+        poll(&mut m, Some(20), true, ms(t0, 283));
+        assert_eq!(m.reading(0), None, "250 ms since the last trusted reading");
+    }
+
+    /// A rebuild waits for its bump like an edit (C3a) but shows no dash: positions stay.
+    #[test]
+    fn a_rebuild_waits_for_its_bump_without_clearing() {
+        let t0 = Instant::now();
+        let mut m = showing_open(t0);
+        m.rebuild_sent(m.mark_at(ms(t0, 40)));
+        assert_eq!(m.reading(0), Some(OPEN));
+        poll_with(&mut m, Some(7), Some(CLOSED), ms(t0, 66));
+        assert_eq!(m.reading(0), Some(OPEN), "not applied yet");
+        poll_with(&mut m, Some(8), Some(CLOSED), ms(t0, 99));
+        assert_eq!(m.reading(0), Some(OPEN), "the bump's own poll");
+        poll_with(&mut m, Some(8), Some(CLOSED), ms(t0, 132));
+        assert_eq!(m.reading(0), Some(CLOSED));
     }
 
     /// C3a: polls wait for the edit's generation bump, but not past 250 ms.

@@ -90,9 +90,13 @@ impl<B: ParamBackend> SharedApp<B> {
     }
 
     pub fn update(&mut self, message: Message) -> UpdateResult {
+        // The poll changes no rig state: no preset copy per tick, and no turn of a load (m2, m3).
+        let refresh = !matches!(message, Message::StageMeterPoll(_));
         let result = self.apply(message);
         // UN-7: the edited mark is recomputed after every change, never set by one.
-        self.refresh_edited();
+        if refresh {
+            self.refresh_edited();
+        }
         if !self.gate_poll_wanted() {
             self.gate_meters.stopped();
         }
@@ -260,7 +264,7 @@ impl<B: ParamBackend> SharedApp<B> {
                 self.flush_dirty_params();
                 let mark = self.gate_meters.mark();
                 self.backend.set_amp_chain(&self.stages);
-                self.gate_meters.edit_sent(mark);
+                self.gate_meters.rebuild_sent(mark);
             }
             Message::Stage(idx, stage_msg) => {
                 if let Some(stage) = self.stages.get_mut(idx) {
@@ -273,7 +277,7 @@ impl<B: ParamBackend> SharedApp<B> {
                             self.flush_dirty_params();
                             let mark = self.gate_meters.mark();
                             self.backend.rebuild_stage(idx, &self.stages[idx]);
-                            self.gate_meters.edit_sent(mark);
+                            self.gate_meters.rebuild_sent(mark);
                             self.backend.persist_chain_state(&self.stages);
                         }
                         None => {}
@@ -287,8 +291,10 @@ impl<B: ParamBackend> SharedApp<B> {
                 self.handle_nam(msg);
                 let rebuilt =
                     rescan && self.stages.iter().any(|s| matches!(s, StageConfig::Nam(_)));
-                if self.stages.len() != len || rebuilt {
+                if self.stages.len() != len {
                     self.gate_meters.edit_sent(mark);
+                } else if rebuilt {
+                    self.gate_meters.rebuild_sent(mark);
                 }
             }
             Message::Hotkey(msg) => return self.handle_hotkey(msg),

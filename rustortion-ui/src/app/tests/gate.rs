@@ -282,3 +282,113 @@ fn the_hint_follows_the_dot_while_hovered() {
     poll(&mut app, ms(t0, 99));
     assert_eq!(hint_text(&app), None, "left: nothing to follow");
 }
+
+const CLOSED: StageMeter = StageMeter {
+    gain: 0.0,
+    level: 0.001,
+    open: false,
+};
+
+/// C1: a pick-list rebuild bumps the generation but moves no stage; the dot keeps its state
+/// through the bump's poll, and the next poll is trusted.
+#[test]
+fn c1_a_rebuild_keeps_the_dot() {
+    use rustortion_core::amp::stages::clipper::ClipperType;
+    let t0 = Instant::now();
+    let mut app = showing_open(t0);
+    app.backend.meters.lock().unwrap().bump_on_edit = true;
+    let _ = app.update(Message::Stage(
+        1,
+        crate::stages::StageMessage::Preamp(crate::stages::PreampMessage::ClipperChanged(
+            ClipperType::Hard,
+        )),
+    ));
+    assert_eq!(app.gate_dot(0), Some(DotState::Open), "at the send");
+    feed(&app, &[(0, CLOSED)]);
+    let sent = Instant::now();
+    poll(&mut app, ms(sent, 33));
+    assert_eq!(app.gate_dot(0), Some(DotState::Open), "the bump's poll");
+    poll(&mut app, ms(sent, 66));
+    assert_eq!(app.gate_dot(0), Some(DotState::Closed), "trusted again");
+}
+
+/// C1: a bare generation move (a host reset on every DAW play or seek) keeps the dot.
+#[test]
+fn c1_a_host_reset_keeps_the_dot() {
+    let t0 = Instant::now();
+    let mut app = showing_open(t0);
+    app.backend.meters.lock().unwrap().generation += 1;
+    feed(&app, &[(0, CLOSED)]);
+    poll(&mut app, ms(t0, 66));
+    assert_eq!(app.gate_dot(0), Some(DotState::Open), "the reset's poll");
+    poll(&mut app, ms(t0, 99));
+    assert_eq!(app.gate_dot(0), Some(DotState::Closed), "trusted again");
+}
+
+/// C1/R-4: a move shifts positions, so every dot shows a dash at once, not another's state.
+#[test]
+fn c1_a_structural_edit_shows_a_dash_at_once() {
+    let t0 = Instant::now();
+    let mut app = app(vec![gate(-20.0), gate(-20.0)]);
+    poll(&mut app, t0);
+    feed(&app, &[(0, OPEN), (1, CLOSED)]);
+    poll(&mut app, ms(t0, 33));
+    assert_eq!(app.gate_dot(0), Some(DotState::Open));
+    assert_eq!(app.gate_dot(1), Some(DotState::Closed));
+    let _ = app.update(Message::MoveStageDown(0));
+    assert_eq!(app.gate_dot(0), Some(DotState::NoData));
+    assert_eq!(app.gate_dot(1), Some(DotState::NoData));
+}
+
+/// C1: polls that stay untrusted (the generation moving at every take) end in a dash once the
+/// last trusted reading is 250 ms old, not at 249.
+#[test]
+fn c1_untrusted_polls_reach_a_dash_at_250_ms() {
+    let t0 = Instant::now();
+    let mut app = showing_open(t0);
+    for n in [66, 99, 132, 165, 198, 231, 264, 282] {
+        app.backend.meters.lock().unwrap().generation += 1;
+        poll(&mut app, ms(t0, n));
+        assert_eq!(app.gate_dot(0), Some(DotState::Open), "{n} ms");
+    }
+    app.backend.meters.lock().unwrap().generation += 1;
+    poll(&mut app, ms(t0, 283));
+    assert_eq!(app.gate_dot(0), Some(DotState::NoData));
+}
+
+/// m3: a poll is not one of a load's turns, so polls landing mid-load never use up the budget
+/// that keeps the edited mark off.
+#[test]
+fn polls_during_a_load_leave_its_budget_alone() {
+    let mut app = crunch_app();
+    let _ = app.update(Message::Preset(PresetMessage::Select("Lead".to_owned())));
+    let t0 = Instant::now();
+    for n in 0..10 {
+        poll(&mut app, ms(t0, 33 * n));
+        assert!(!app.preset_handler.shows_edited(), "poll {n}");
+    }
+    let shown_after = (1..=16).find(|_| {
+        let _ = app.update(Message::RebuildTick);
+        app.preset_handler.shows_edited()
+    });
+    // As `a_load_that_never_arrives_shows_the_mark_after_its_turns`: four messages, fifth update.
+    assert_eq!(shown_after, Some(5));
+}
+
+/// m2: the poll arm skips the edited-mark refresh (no preset copy per 33 ms tick).
+#[test]
+fn the_poll_does_not_refresh_the_edited_mark() {
+    let mut app = crunch_app();
+    app.pitch_shift_control.set_semitones(7);
+    assert!(app.is_edited());
+    poll(&mut app, Instant::now());
+    assert!(
+        !app.preset_handler.shows_edited(),
+        "not refreshed by a poll"
+    );
+    let _ = app.update(Message::RebuildTick);
+    assert!(
+        app.preset_handler.shows_edited(),
+        "refreshed by any other message"
+    );
+}
