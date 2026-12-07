@@ -1,0 +1,408 @@
+mod chain;
+mod header;
+mod keys;
+mod layout;
+mod nam;
+mod tab_views;
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+
+use iced::widget::{column, row};
+use iced::{Alignment, Element, Subscription, Task, keyboard, time, time::Duration};
+
+use crate::backend::{ExternalEvent, ParamBackend};
+use crate::components::ir_cabinet_control::IrCabinetControl;
+use crate::components::nam_browser::NamBrowser;
+use crate::components::nam_browser::selection::ChainEdit;
+use crate::components::peak_meter::PeakMeterDisplay;
+use crate::components::pitch_shift_control::PitchShiftControl;
+use crate::components::settings_sheet;
+use crate::components::widgets::common::SPACING_NORMAL;
+use crate::handlers::hotkey::HotkeyHandler;
+use crate::handlers::preset::PresetHandler;
+use crate::messages::Message;
+use crate::stages::{ParamUpdate, StageCategory, StageConfig, StageType, apply_stage_config};
+use crate::tabs::Tab;
+use crate::theme::{ColorTheme, TOP_ROW_HEIGHT};
+pub use crate::theme::{tab_active as tab_button_active, tab_inactive as tab_button_inactive};
+pub use layout::view_tab_panel;
+use layout::{content_column, on_list_edge, on_word_edge};
+use rustortion_core::preset::InputFilterConfig;
+
+const REBUILD_INTERVAL: Duration = Duration::from_millis(100);
+const PEAK_METER_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Result of `SharedApp::update()` — either handled (with a task) or unhandled
+/// (the message is returned so the outer shell can process it).
+pub enum UpdateResult {
+    Handled(Task<Message>),
+    Unhandled(Message),
+}
+
+/// Shared application state that is common across standalone and plugin GUIs.
+/// Generic over the audio backend (`B: ParamBackend`).
+pub struct SharedApp<B: ParamBackend> {
+    pub backend: B,
+    pub stages: Vec<StageConfig>,
+    pub collapsed_stages: Vec<bool>,
+    pub dirty_params: HashMap<(usize, &'static str), f32>,
+    pub active_tab: Tab,
+    pub selected_stage_type: StageType,
+    pub ir_cabinet_control: IrCabinetControl,
+    pub pitch_shift_control: PitchShiftControl,
+    pub preset_handler: PresetHandler,
+    pub peak_meter_display: PeakMeterDisplay,
+    pub hotkey_handler: HotkeyHandler,
+    pub input_filter_config: InputFilterConfig,
+    pub oversampling_factor: u32,
+    /// Whether recording is active — set by standalone, displayed in header.
+    pub is_recording: bool,
+    pub nam_browser: NamBrowser,
+    /// The palette the GUI draws with; each shell persists it.
+    pub theme: ColorTheme,
+    /// The plugin's ⚙ settings sheet is open.
+    pub show_settings: bool,
+}
+
+impl<B: ParamBackend> SharedApp<B> {
+    /// The iced theme both shells hand to iced.
+    pub fn iced_theme(&self) -> iced::Theme {
+        self.theme.theme()
+    }
+
+    pub fn update(&mut self, message: Message) -> UpdateResult {
+        match message {
+            Message::TabSelected(tab) => {
+                self.active_tab = tab;
+                self.sync_stage_type_with_tab(tab);
+                // Pin the implicit "first NAM stage" so a later reorder can't change what is shown.
+                if tab == Tab::Nam
+                    && let Some(idx) = self.nam_browser.focused_stage(&self.stages)
+                {
+                    self.nam_browser.focus_stage(idx);
+                }
+            }
+            Message::SetStages(stages) => {
+                self.show_stages(stages);
+                self.update_processor_chain();
+                self.backend.persist_chain_state(&self.stages);
+            }
+            Message::SetInputFilters(config) => {
+                self.input_filter_config = config;
+                self.backend.set_input_filter(&self.input_filter_config);
+            }
+            Message::InputFilterHighpassToggle(enabled) => {
+                self.input_filter_config.hp_enabled = enabled;
+                self.backend.set_input_filter(&self.input_filter_config);
+            }
+            Message::InputFilterHighpassCutoff(cutoff) => {
+                self.input_filter_config.hp_cutoff = cutoff;
+                self.backend.set_input_filter(&self.input_filter_config);
+            }
+            Message::InputFilterLowpassToggle(enabled) => {
+                self.input_filter_config.lp_enabled = enabled;
+                self.backend.set_input_filter(&self.input_filter_config);
+            }
+            Message::InputFilterLowpassCutoff(cutoff) => {
+                self.input_filter_config.lp_cutoff = cutoff;
+                self.backend.set_input_filter(&self.input_filter_config);
+            }
+            Message::RebuildTick => self.flush_dirty_params(),
+            Message::AddStage => {
+                self.insert_stage(StageConfig::from(self.selected_stage_type));
+            }
+            Message::RemoveStage(idx) => {
+                if idx < self.stages.len() {
+                    self.flush_dirty_params();
+                    self.stages.remove(idx);
+                    self.collapsed_stages.remove(idx);
+                    self.nam_browser.chain_edited(ChainEdit::Removed(idx));
+                    self.backend.remove_stage(idx);
+                    self.backend.persist_chain_state(&self.stages);
+                }
+            }
+            Message::MoveStageUp(idx) => {
+                if idx < self.stages.len() {
+                    let category = self.stages[idx].category();
+                    if let Some(prev) = (0..idx)
+                        .rev()
+                        .find(|&i| self.stages[i].category() == category)
+                    {
+                        self.flush_dirty_params();
+                        self.stages.swap(prev, idx);
+                        self.collapsed_stages.swap(prev, idx);
+                        self.nam_browser.chain_edited(ChainEdit::Swapped(prev, idx));
+                        self.backend.swap_stages(prev, idx);
+                        self.backend.persist_chain_state(&self.stages);
+                    }
+                }
+            }
+            Message::MoveStageDown(idx) => {
+                if idx < self.stages.len() {
+                    let category = self.stages[idx].category();
+                    if let Some(next) = (idx + 1..self.stages.len())
+                        .find(|&i| self.stages[i].category() == category)
+                    {
+                        self.flush_dirty_params();
+                        self.stages.swap(idx, next);
+                        self.collapsed_stages.swap(idx, next);
+                        self.nam_browser.chain_edited(ChainEdit::Swapped(idx, next));
+                        self.backend.swap_stages(idx, next);
+                        self.backend.persist_chain_state(&self.stages);
+                    }
+                }
+            }
+            Message::ToggleStageCollapse(idx) => {
+                if let Some(collapsed) = self.collapsed_stages.get_mut(idx) {
+                    *collapsed = !*collapsed;
+                }
+            }
+            Message::ToggleAllStagesCollapse => {
+                if let Some(cat) = self.active_tab.stage_category() {
+                    let category_indices: Vec<usize> = self
+                        .stages
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| s.category() == cat && !matches!(s, StageConfig::Nam(_)))
+                        .map(|(i, _)| i)
+                        .collect();
+
+                    let any_expanded = category_indices
+                        .iter()
+                        .any(|&i| !self.collapsed_stages.get(i).copied().unwrap_or(false));
+
+                    for &i in &category_indices {
+                        if let Some(c) = self.collapsed_stages.get_mut(i) {
+                            *c = any_expanded;
+                        }
+                    }
+                }
+            }
+            Message::ToggleStageBypass(idx) => {
+                if let Some(stage) = self.stages.get_mut(idx) {
+                    let new_state = !stage.bypassed();
+                    stage.set_bypassed(new_state);
+                    self.backend.set_bypass(idx, new_state);
+                    self.backend.persist_chain_state(&self.stages);
+                }
+            }
+            Message::StageTypeSelected(stage_type) => {
+                self.selected_stage_type = stage_type;
+            }
+            Message::IrSelected(ir_name) => {
+                self.ir_cabinet_control
+                    .set_selected_ir(Some(ir_name.clone()));
+                self.backend.set_ir(&ir_name);
+            }
+            Message::IrBypassed(bypassed) => {
+                self.ir_cabinet_control.set_bypassed(bypassed);
+                self.backend.set_ir_bypass(bypassed);
+            }
+            Message::IrGainChanged(gain) => {
+                self.ir_cabinet_control.set_gain(gain);
+                self.backend.set_ir_gain(gain);
+            }
+            Message::PitchShiftChanged(semitones) => {
+                self.pitch_shift_control.set_semitones(semitones);
+                self.backend.set_pitch_shift(semitones);
+            }
+            Message::OversamplingChanged(factor) => {
+                self.oversampling_factor = factor;
+                self.backend.set_oversampling(factor);
+                self.flush_dirty_params();
+                self.backend.set_amp_chain(&self.stages);
+            }
+            Message::Stage(idx, stage_msg) => {
+                if let Some(stage) = self.stages.get_mut(idx) {
+                    match apply_stage_config(stage, stage_msg) {
+                        Some(ParamUpdate::Changed(name, value)) => {
+                            self.dirty_params.insert((idx, name), value);
+                            self.backend.persist_chain_state(&self.stages);
+                        }
+                        Some(ParamUpdate::NeedsStageRebuild) => {
+                            self.flush_dirty_params();
+                            self.backend.rebuild_stage(idx, &self.stages[idx]);
+                            self.backend.persist_chain_state(&self.stages);
+                        }
+                        None => {}
+                    }
+                }
+            }
+            Message::Nam(msg) => self.handle_nam(msg),
+            Message::Hotkey(msg) => return self.handle_hotkey(msg),
+            Message::KeyPressed(key, modifiers) => {
+                return self.handle_key_pressed(&key, modifiers);
+            }
+            Message::PeakMeterUpdate => {
+                if let Some(ExternalEvent::PeakMeterUpdate {
+                    info,
+                    xrun_count,
+                    cpu_load,
+                }) = self.backend.get_peak_meter_info()
+                {
+                    self.peak_meter_display.update(info, xrun_count, cpu_load);
+                }
+            }
+            Message::ThemeChanged(theme) => self.theme = theme,
+            // Only a shell without a Settings dialog has the ⚙ that opens the sheet.
+            Message::OpenSettingsSheet => {
+                self.show_settings = !self.backend.capabilities().has_settings_dialog;
+            }
+            Message::CloseSettingsSheet => self.show_settings = false,
+            Message::Preset(msg) => {
+                let task = self.preset_handler.handle(
+                    msg,
+                    self.stages.clone(),
+                    self.ir_cabinet_control.get_selected_ir(),
+                    self.ir_cabinet_control.get_gain(),
+                    self.ir_cabinet_control.is_bypassed(),
+                    self.pitch_shift_control.get_semitones(),
+                    self.input_filter_config,
+                );
+                // Notify backend of the new preset index for DAW state persistence
+                if let Some(idx) = self.preset_handler.selected_preset_index() {
+                    self.backend.set_preset_index(idx);
+                }
+                return UpdateResult::Handled(task);
+            }
+            other => return UpdateResult::Unhandled(other),
+        }
+
+        UpdateResult::Handled(Task::none())
+    }
+
+    /// Show `stages` as the chain without telling the backend (a chain the engine
+    /// already runs, such as one a plugin host loaded).
+    pub fn show_stages(&mut self, stages: Vec<StageConfig>) {
+        self.collapsed_stages.resize(stages.len(), false);
+        self.stages = stages;
+        self.dirty_params.clear();
+        self.nam_browser.chain_edited(ChainEdit::Replaced);
+    }
+
+    // -- View methods --------------------------------------------------------
+
+    /// Main content view (header, preset bar, tab bar, tab content, footer).
+    /// Does NOT include dialog overlays — those are added by the outer shell.
+    pub fn view(&self) -> Element<'_, Message> {
+        let tab_bar = self.view_tab_bar();
+        let tab_content = match self.active_tab {
+            Tab::Amp => self.view_amp_tab(),
+            Tab::Effects => self.view_effects_tab(),
+            Tab::Cabinet => self.view_cabinet_tab(),
+            Tab::Io => self.view_io_tab(),
+            Tab::Nam => self.view_nam_tab(),
+        };
+        let footer = self.view_footer();
+
+        let caps = self.backend.capabilities();
+        let mut preset_row = row![self.preset_handler.view(!caps.has_preset_management)]
+            .height(TOP_ROW_HEIGHT)
+            .align_y(Alignment::Center);
+        if let Some(glyph) = self.settings_glyph() {
+            preset_row = preset_row.push(glyph);
+        }
+
+        // The plugin has no meter row (T-4), so its preset row starts on the top gutter.
+        let has_header = caps.has_peak_meter
+            || caps.has_midi_config
+            || caps.has_tuner
+            || caps.has_settings_dialog
+            || caps.has_recorder;
+        let mut main = column![].spacing(SPACING_NORMAL);
+        if has_header {
+            main = main.push(on_word_edge(self.view_header()));
+        }
+        let main = main
+            // The last word, or the ⚙ glyph, ends on the edge; its cell padding runs past it.
+            .push(on_word_edge(preset_row))
+            .push(on_list_edge(tab_bar))
+            .push(tab_content)
+            .push(on_list_edge(footer));
+
+        let root = content_column(main);
+        if self.show_settings {
+            settings_sheet::over(root, self.theme)
+        } else {
+            root
+        }
+    }
+
+    // -- Subscription --------------------------------------------------------
+
+    pub fn subscription(&self) -> Subscription<Message> {
+        let rebuild_sub = if self.dirty_params.is_empty() {
+            Subscription::none()
+        } else {
+            time::every(REBUILD_INTERVAL).map(|_| Message::RebuildTick)
+        };
+
+        let peak_meter_sub = if self.backend.capabilities().has_peak_meter {
+            time::every(PEAK_METER_POLL_INTERVAL).map(|_| Message::PeakMeterUpdate)
+        } else {
+            Subscription::none()
+        };
+
+        let keyboard_sub = keyboard::listen().filter_map(|event| match event {
+            keyboard::Event::KeyPressed {
+                key,
+                modifiers,
+                repeat: false,
+                ..
+            } => Some(Message::KeyPressed(key, modifiers)),
+            _ => None,
+        });
+
+        Subscription::batch(vec![rebuild_sub, peak_meter_sub, keyboard_sub])
+    }
+
+    // -- Helpers -------------------------------------------------------------
+
+    /// Reset `selected_stage_type` to the first stage of the new tab's category.
+    fn sync_stage_type_with_tab(&mut self, tab: Tab) {
+        let Some(category) = tab.stage_category() else {
+            return;
+        };
+
+        if self.selected_stage_type.category() == category {
+            return;
+        }
+
+        if let Some(first) = StageType::ALL
+            .iter()
+            .copied()
+            .find(|s| s.category() == category)
+        {
+            self.selected_stage_type = first;
+        }
+    }
+
+    /// Find the index after the last stage of the given category.
+    fn category_end_index(&self, category: StageCategory) -> usize {
+        match category {
+            StageCategory::Amp => self
+                .stages
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.category() == StageCategory::Amp)
+                .map(|(i, _)| i + 1)
+                .next_back()
+                .unwrap_or(0),
+            StageCategory::Effect => self.stages.len(),
+        }
+    }
+
+    pub fn flush_dirty_params(&mut self) {
+        for ((idx, name), value) in self.dirty_params.drain() {
+            self.backend.begin_edit(idx, name);
+            self.backend.set_parameter(idx, name, value);
+            self.backend.end_edit(idx, name);
+        }
+    }
+
+    fn update_processor_chain(&self) {
+        self.backend.set_amp_chain(&self.stages);
+    }
+}
