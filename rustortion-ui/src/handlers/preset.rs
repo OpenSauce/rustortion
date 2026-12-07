@@ -2126,9 +2126,129 @@ mod tests {
             shown(&status),
             Some((
                 StatusKind::Error,
-                "Presets can no longer be saved. Restart Rustortion.".to_owned()
+                "Presets can no longer be saved or deleted. Restart Rustortion.".to_owned()
             ))
         );
         assert!(!handler.polls());
+    }
+
+    /// A NameTaken save warns beside the prompt; answering it either way withdraws the line.
+    #[test]
+    fn name_taken_warns_until_the_prompt_is_answered() {
+        crate::i18n::set_language(crate::i18n::Language::English);
+        for answer in [
+            PresetGuiMessage::CancelOverwrite,
+            PresetGuiMessage::ConfirmOverwrite,
+        ] {
+            let dir = ScratchDir::new("name-taken-warning");
+            let mut handler = PresetHandler::new(&dir.0).unwrap();
+            let mut other = Manager::new(&dir.0).unwrap();
+            other
+                .save_preset(&rig_with_ir(false), SaveMode::New)
+                .unwrap();
+
+            let mut status = StatusSlot::default();
+            type_name(&mut handler, "Rig");
+            send(
+                &mut handler,
+                &mut status,
+                PresetMessage::Save("Rig".to_owned()),
+                false,
+            );
+            assert_eq!(handler.prompt(), Some(&Prompt::Overwrite("Rig".to_owned())));
+            assert_eq!(
+                shown(&status),
+                Some((
+                    StatusKind::Warning,
+                    "'Rig' was just saved in another window.".to_owned()
+                ))
+            );
+            send(
+                &mut handler,
+                &mut status,
+                PresetMessage::Gui(answer.clone()),
+                false,
+            );
+            assert_eq!(shown(&status), None, "{answer:?} left the warning up");
+        }
+    }
+
+    /// A save reply that lands after the player picked another preset leaves that preset
+    /// selected with its own baseline, so the next Update writes its file, not the saved one.
+    #[test]
+    fn a_late_save_reply_keeps_the_selection_the_player_moved_to() {
+        crate::i18n::set_language(crate::i18n::Language::English);
+        let dir = ScratchDir::new("shared-late-save");
+        let mut handler = shared_with(&dir, &[("A", 1), ("B", 2)], None);
+        let mut status = StatusSlot::default();
+
+        let save = PresetMessage::Save("Rig".into());
+        let (_, reply) = handler.step(save, &mut status, rig(4));
+        let reply = reply.expect("the save was sent");
+        let pick = PresetMessage::Pick(PresetRef::user("B"));
+        assert!(
+            drive(&mut handler, &mut status, pick, &rig(4)) > 0,
+            "B loaded"
+        );
+
+        let (task, store) = handler.step(wait(reply), &mut status, rig(2));
+        assert!(store.is_none());
+        assert_eq!(task.units(), 0, "the reply loads nothing");
+        assert_eq!(handler.selected_ref(), Some(&PresetRef::user("B")));
+        assert!(!handler.is_edited(&rig(2)), "B's baseline stays");
+        assert_eq!(
+            shown(&status),
+            Some((StatusKind::Success, "Saved 'Rig'".to_owned()))
+        );
+
+        drive(&mut handler, &mut status, PresetMessage::Update, &rig(7));
+        assert_eq!(stored(&dir, "B").pitch_shift_semitones, 7);
+        assert_eq!(
+            stored(&dir, "Rig").pitch_shift_semitones,
+            4,
+            "Update hit Rig"
+        );
+    }
+
+    /// A delete reply that lands after the player picked another preset loads nothing over
+    /// it, so their edits stay.
+    #[test]
+    fn a_late_delete_reply_keeps_the_preset_the_player_moved_to() {
+        let dir = ScratchDir::new("shared-late-delete");
+        let user = [("A", 1), ("B", 2), ("C", 3)];
+        let mut handler = shared_with(&dir, &user, Some(PresetRef::user("B")));
+        let mut status = StatusSlot::default();
+
+        let delete = PresetMessage::Delete("B".into());
+        let (_, reply) = handler.step(delete, &mut status, rig(2));
+        let reply = reply.expect("the delete was sent");
+        let pick = PresetMessage::Pick(PresetRef::user("A"));
+        drive(&mut handler, &mut status, pick, &rig(2));
+
+        // The player has edited A by the time the reply lands.
+        let (task, store) = handler.step(wait(reply), &mut status, rig(5));
+        assert!(store.is_none());
+        assert_eq!(task.units(), 0, "a load would drop the edits");
+        assert_eq!(handler.selected_ref(), Some(&PresetRef::user("A")));
+        assert!(handler.is_edited(&rig(5)), "the edits are still edits");
+        assert!(!handler.is_edited(&rig(1)), "A's baseline stays");
+        assert!(!dir.0.join("B.json").exists());
+    }
+
+    /// A poll tick while the last poll is still out sends nothing (m1).
+    #[test]
+    fn a_poll_is_skipped_while_another_is_out() {
+        let dir = ScratchDir::new("shared-poll-overlap");
+        let mut handler = shared_with(&dir, &[], None);
+        let mut status = StatusSlot::default();
+
+        let (_, first) = handler.step(PresetMessage::Poll, &mut status, rig(0));
+        let first = first.expect("the poll was sent");
+        let (_, second) = handler.step(PresetMessage::Poll, &mut status, rig(0));
+        assert!(second.is_none(), "a second poll went out");
+
+        let _ = handler.step(wait(first), &mut status, rig(0));
+        let (_, next) = handler.step(PresetMessage::Poll, &mut status, rig(0));
+        assert!(next.is_some(), "polls resume after the reply");
     }
 }
