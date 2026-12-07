@@ -176,8 +176,9 @@ impl SettingsView {
         let mismatch = !(rate.1 && buffer.1);
         let sheet = sheet
             .band(tr!(jack_server_status), None)
-            .row(tr!(sample_rate), status_text(rate))
-            .row(tr!(buffer_size), status_text(buffer));
+            .text_row(tr!(sample_rate), status_text(rate))
+            .gap(ROW_GAP)
+            .text_row(tr!(buffer_size), status_text(buffer));
         if !mismatch {
             return sheet;
         }
@@ -332,7 +333,7 @@ impl SettingsView {
             })
             .height(Length::Fill)
             .align_y(Alignment::Center);
-        sheet.part(note, NOTE_HEIGHT)
+        sheet.gap(ROW_GAP).part(note, NOTE_HEIGHT)
     }
 
     /// SE-7: Hotkeys... and MIDI... from the row inset, the hint at the right inset.

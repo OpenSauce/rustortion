@@ -202,7 +202,7 @@ pub fn press_at(
     size: Size,
     at: iced::Point,
 ) -> Result<Vec<Message>, Error> {
-    pointer_at(root, size, at, false)
+    pointer_at(root, size, at, false, &[])
 }
 
 /// The messages `root` publishes for a left click (press and release) at `at`: what a
@@ -212,7 +212,18 @@ pub fn click_at(
     size: Size,
     at: iced::Point,
 ) -> Result<Vec<Message>, Error> {
-    pointer_at(root, size, at, true)
+    pointer_at(root, size, at, true, &[])
+}
+
+/// The messages `root` publishes for a click at `at` followed by `then` (key presses into
+/// the widget the click focused), all in one pass.
+pub fn click_then(
+    root: Element<'_, Message>,
+    size: Size,
+    at: iced::Point,
+    then: &[Event],
+) -> Result<Vec<Message>, Error> {
+    pointer_at(root, size, at, true, then)
 }
 
 fn pointer_at(
@@ -220,6 +231,7 @@ fn pointer_at(
     size: Size,
     at: iced::Point,
     release: bool,
+    then: &[Event],
 ) -> Result<Vec<Message>, Error> {
     install_fonts(FontSet::Embedded)?;
     let mut renderer = headless(crate::font::EMBEDDED_FONT)?;
@@ -234,6 +246,7 @@ fn pointer_at(
             mouse::Button::Left,
         )));
     }
+    events.extend_from_slice(then);
     let _ = ui.update(
         &events,
         mouse::Cursor::Available(at),

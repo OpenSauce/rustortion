@@ -11,8 +11,8 @@ use crate::components::widgets::common::{TEXT_BUTTON_PADDING, column_label};
 use crate::font::{EMBEDDED_FONT, HEAD_FONT};
 use crate::theme::{
     self, DIALOG_LABEL_COLUMN, FIELD_HEIGHT, GLYPH_SIZE, GUTTER, HEADER_HEIGHT, ICON_CELL,
-    ROW_PITCH, SCROLLBAR_WIDTH, SPACE_L, SPACE_M, SPACE_S, SPACE_XS, SPACE_XXS, TYPE_BODY,
-    TYPE_HEAD, TYPE_META,
+    ROW_HEIGHT, ROW_PITCH, SCROLLBAR_WIDTH, SPACE_L, SPACE_M, SPACE_S, SPACE_XS, SPACE_XXS,
+    TYPE_BODY, TYPE_HEAD, TYPE_META,
 };
 use crate::tr;
 
@@ -227,6 +227,12 @@ impl<'a, M: Clone + 'a> Sheet<'a, M> {
     pub fn row(self, label: &'a str, field: impl Into<Element<'a, M>>) -> Self {
         let row = label_row(label, field).padding([0.0, ROW_INSET]);
         self.part(row, FIELD_HEIGHT)
+    }
+
+    /// `label` | a value without a field, on a 20 px body row (the JACK status rows).
+    pub fn text_row(self, label: &'a str, value: impl Into<Element<'a, M>>) -> Self {
+        let row = label_row(label, value).padding([0.0, ROW_INSET]);
+        self.part(row, ROW_HEIGHT)
     }
 
     /// `label` | `field` | `action`, the action's word ending on the right inset.
