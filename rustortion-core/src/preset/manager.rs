@@ -560,7 +560,7 @@ const HEX_DIGITS: [u8; 16] = *b"0123456789ABCDEF";
 /// Hand-rolled rather than using `DefaultHasher`, whose algorithm is explicitly
 /// not stable across Rust releases — these hashes end up in filenames, so they
 /// have to survive a toolchain upgrade.
-fn stable_hash(bytes: &[u8]) -> u64 {
+pub(crate) fn stable_hash(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &byte in bytes {
         hash ^= u64::from(byte);
