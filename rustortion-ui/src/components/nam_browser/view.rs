@@ -23,6 +23,9 @@ use crate::theme::{
 };
 use crate::tr;
 
+/// The filter field's id, so the undo keys can tell it has focus (UN-1).
+pub const FILTER_ID: &str = "nam-filter";
+
 /// The two panes share the row 9 : 11, a gutter apart, with no rule between (N-1).
 pub(super) const LIST_PORTION: u16 = 9;
 pub(super) const STAGE_PORTION: u16 = 11;
@@ -77,6 +80,7 @@ impl NamBrowser {
         let dir = ctx.models_dir.as_ref().map(|p| p.display().to_string());
 
         let input = text_input(tr!(nam_filter_placeholder), &self.filter)
+            .id(FILTER_ID)
             .on_input(|f| Message::Nam(NamTabMessage::FilterChanged(f)))
             .padding([FIELD_PAD_Y, SPACE_M])
             .style(theme::text_input)

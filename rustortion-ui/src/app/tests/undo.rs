@@ -492,3 +492,157 @@ fn the_capture_sheet_refuses_the_undo_keys() {
     let _ = app.update(Message::Hotkey(HotkeyMessage::ConfirmMapping));
     assert_eq!(app.hotkey_handler.settings().mappings.len(), 1);
 }
+
+// -- RL-3d2 review fix round ------------------------------------------------------
+
+/// Whether the slot shows a line whose action is `Undo`.
+fn shows_undo_line(app: &SharedApp<MockBackend>) -> bool {
+    matches!(line_with_action(app), Some((_, Some((_, Message::Undo)))))
+}
+
+/// B1: a line's `Undo` takes the step that posted it, so the next step withdraws the line;
+/// a message that makes no step leaves it up.
+#[test]
+fn a_new_step_withdraws_the_undo_line_it_would_misdirect() {
+    crate::i18n::set_language(crate::i18n::Language::English);
+    fn removal(app: &mut SharedApp<MockBackend>) {
+        let _ = app.update(Message::RemoveStage(1));
+    }
+    fn revert(app: &mut SharedApp<MockBackend>) {
+        let _ = app.update(Message::PitchShiftChanged(5));
+        send_settled(app, Message::Preset(PresetMessage::Revert));
+    }
+    fn kept(app: &mut SharedApp<MockBackend>) {
+        let _ = app.update(Message::PitchShiftChanged(5));
+        load(app, "Lead");
+    }
+    type Post = fn(&mut SharedApp<MockBackend>);
+    let posts: [(&str, Post); 3] = [("removed", removal), ("reverted", revert), ("kept", kept)];
+    for (what, post) in posts {
+        let mut app = fresh();
+        post(&mut app);
+        assert!(shows_undo_line(&app), "{what}: the line is up");
+        let _ = app.update(Message::TabSelected(Tab::Io));
+        assert!(shows_undo_line(&app), "{what}: no step, the line stays");
+
+        let before_edit = rig_json(&app);
+        let _ = app.update(Message::IrBypassed(true));
+        assert!(!shows_undo_line(&app), "{what}: withdrawn by the next step");
+        // The line's step is still there, one undo further back.
+        undo(&mut app);
+        assert_eq!(rig_json(&app), before_edit, "{what}");
+    }
+}
+
+/// B1: an undo takes the line down too; what it undid is in its own `Undid:` line.
+#[test]
+fn an_undo_withdraws_the_undo_line() {
+    crate::i18n::set_language(crate::i18n::Language::English);
+    let mut app = fresh();
+    let _ = app.update(Message::PitchShiftChanged(3));
+    let _ = app.update(Message::RemoveStage(1));
+    undo(&mut app);
+    assert!(!shows_undo_line(&app));
+    assert_eq!(
+        status_text(&app).as_deref(),
+        Some("Undid: Remove Tone Stack 2")
+    );
+}
+
+/// The shared library over `dir`, every shipped name recorded as seeded so only the folder's
+/// own presets are listed; `selected` selected.
+fn unseeded_store(dir: &std::path::Path, selected: &str) -> PresetHandler {
+    use rustortion_core::preset::seed::SEED_RECORD;
+    use rustortion_core::preset::{PresetLibrary, PresetRef, load_factory_presets};
+    let names: Vec<String> = load_factory_presets()
+        .unwrap()
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
+    let record = serde_json::json!({ "version": 1, "names": names });
+    std::fs::write(dir.join(SEED_RECORD), record.to_string()).unwrap();
+    let library = PresetLibrary::open(dir).unwrap();
+    let list = library.list();
+    let io = crate::handlers::preset_io::PresetIo::spawn(library);
+    PresetHandler::shared(io, list, Some(PresetRef::user(selected)))
+}
+
+/// C2 (ruling 3): deleting the only preset leaves nothing loaded, and that is no step.
+#[test]
+fn deleting_the_last_preset_records_no_step() {
+    let dir = preset_dir("undo-delete-only", &[("Solo", 0)]);
+    let mut app = standalone_app();
+    app.preset_handler = unseeded_store(&dir, "Solo");
+    app.update_preset_and_wait(PresetMessage::Delete("Solo".into()));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(app.preset_handler.selected_preset_name(), None, "deleted");
+    assert_eq!(steps(&app), (0, 0));
+}
+
+/// m3: deleting the edited preset loads the next as a step, and the slot keeps `Deleted`
+/// (no `Edits ... kept` line over it).
+#[test]
+fn deleting_an_edited_preset_says_deleted() {
+    crate::i18n::set_language(crate::i18n::Language::English);
+    let dir = preset_dir("undo-delete-edited", &[("A", 0), ("B", 1)]);
+    let mut app = standalone_app();
+    app.preset_handler = unseeded_store(&dir, "A");
+    let _ = app.update(Message::PitchShiftChanged(5));
+    assert!(edited(&app));
+    app.update_preset_and_wait(PresetMessage::Delete("A".into()));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(app.preset_handler.selected_preset_name(), Some("B"));
+    assert_eq!(steps(&app), (2, 0));
+    assert_eq!(app.history.names().undo.as_deref(), Some("Load 'B'"));
+    assert_eq!(status_text(&app).as_deref(), Some("Deleted 'A'"));
+}
+
+/// M1: meter, tuner and other ticks between a switch and its load messages are no turns of
+/// the load: no step from its messages, and the mark never shows.
+#[test]
+fn ticks_during_a_load_make_no_step_and_no_mark() {
+    let mut app = fresh();
+    let _ = app.update(Message::Preset(PresetMessage::Select("Lead".into())));
+    let messages = app
+        .preset_handler
+        .get_selected_preset()
+        .map(crate::handlers::preset::preset_load_messages)
+        .unwrap();
+    for tick in [
+        Message::PeakMeterUpdate,
+        Message::PeakMeterUpdate,
+        Message::PeakMeterUpdate,
+        Message::Tuner(crate::messages::tuner::TunerMessage::Update),
+        Message::RebuildTick,
+        Message::Status(StatusMessage::Tick(iced::time::Instant::now())),
+        Message::Preset(PresetMessage::BusyTick),
+    ] {
+        let label = format!("{tick:?}");
+        let _ = app.update(tick);
+        assert!(!app.preset_handler.shows_edited(), "after {label}");
+    }
+    for m in messages {
+        let label = format!("{m:?}");
+        let _ = app.update(m);
+        assert!(!app.preset_handler.shows_edited(), "after {label}");
+    }
+    assert_eq!(steps(&app), (1, 0), "the switch only");
+    assert!(!edited(&app));
+}
+
+/// UN-4 (m1): the window slides from the last change, so a slow drag stays one step; a pause
+/// longer than the window starts the next.
+#[test]
+fn a_drag_s_window_slides_from_its_last_change() {
+    let mut app = fresh();
+    let t0 = iced::time::Instant::now();
+    let at = |ms| t0 + std::time::Duration::from_millis(ms);
+    for (ms, gain) in [(0, 1.0), (900, 1.5), (1800, 2.0)] {
+        app.history.set_clock(Some(at(ms)));
+        let _ = app.update(preamp_gain(gain));
+    }
+    assert_eq!(steps(&app), (1, 0), "each change within 1 s of the last");
+    app.history.set_clock(Some(at(2900)));
+    let _ = app.update(preamp_gain(2.5));
+    assert_eq!(steps(&app), (2, 0), "1.1 s after the last change");
+}

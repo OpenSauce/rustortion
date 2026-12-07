@@ -1210,7 +1210,7 @@ fn loading_by_name_withdraws_the_deleted_warning() {
     );
 
     app.preset_handler.load_preset_by_name("B");
-    let _ = app.update(Message::RebuildTick);
+    let _ = app.update(Message::ToggleStageCollapse(0));
     assert_eq!(app.preset_handler.selected_preset_name(), Some("B"));
     assert_eq!(status_text(&app), None);
 }
@@ -1239,7 +1239,7 @@ fn a_load_that_never_arrives_shows_the_mark_after_its_turns() {
     let mut app = crunch_app();
     let _ = app.update(Message::Preset(PresetMessage::Select("Lead".to_owned())));
     let shown_after = (1..=16).find(|_| {
-        let _ = app.update(Message::RebuildTick);
+        let _ = app.update(Message::ToggleStageCollapse(0));
         app.preset_handler.shows_edited()
     });
     // Lead's load is four messages: the mark is back by the fifth update after the switch.

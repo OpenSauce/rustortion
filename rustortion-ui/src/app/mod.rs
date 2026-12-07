@@ -37,6 +37,7 @@ use crate::theme::ColorTheme;
 pub use crate::theme::{tab_active as tab_button_active, tab_inactive as tab_button_inactive};
 use crate::tr;
 use gate_meters::GateMeters;
+pub use keys::unless_typing;
 pub use layout::view_tab_panel;
 use layout::{content_column, on_list_edge, on_word_edge};
 use rustortion_core::preset::{InputFilterConfig, Preset};
@@ -102,6 +103,8 @@ struct NewStep {
     force: bool,
     /// A switch away from this edited preset says its edits are kept (TB-10).
     kept: Option<String>,
+    /// The message itself posts a line whose `Undo` takes this step (AM-6, TB-9).
+    posts_line: bool,
 }
 
 enum StepName {
@@ -117,16 +120,24 @@ impl<B: ParamBackend> SharedApp<B> {
     }
 
     pub fn update(&mut self, message: Message) -> UpdateResult {
-        // The poll changes no rig state: no preset copy per tick, and no turn of a load (m2, m3).
-        let refresh = !matches!(message, Message::StageMeterPoll(_));
-        let now = iced::time::Instant::now();
+        // Ticks change no rig state: no preset copy per tick, and no turn of a load (m2, m3).
+        let tick = matches!(
+            message,
+            Message::StageMeterPoll(_)
+                | Message::PeakMeterUpdate
+                | Message::RebuildTick
+                | Message::Status(StatusMessage::Tick(_))
+                | Message::Preset(PresetMessage::Poll | PresetMessage::BusyTick)
+        );
+        let now = self.history.now();
         let step = self.begin_step(&message, now);
         let result = self.apply(message);
         if let Some(step) = step {
             self.end_step(step, now);
         }
-        // UN-7: the edited mark is recomputed after every change, never set by one.
-        if refresh {
+        // UN-7: the edited mark is recomputed after every change, never set by one. A message
+        // left to the shell (its tuner and MIDI ticks among them) has not happened yet.
+        if !tick && matches!(result, UpdateResult::Handled(_)) {
             self.refresh_edited();
         }
         if !self.gate_poll_wanted() {
@@ -190,8 +201,7 @@ impl<B: ParamBackend> SharedApp<B> {
                     // AM-6, with its Undo.
                     let label = history::stage_label(self.stages[idx].stage_type(), idx);
                     let line = fill(tr!(status_removed), &[&label]);
-                    self.status
-                        .report(StatusKind::Info, line, Some(undo_action()));
+                    report_undoable(&mut self.status, line);
                     self.stages.remove(idx);
                     self.collapsed_stages.remove(idx);
                     self.nam_browser.chain_edited(ChainEdit::Removed(idx));
@@ -515,7 +525,16 @@ impl<B: ParamBackend> SharedApp<B> {
         if self.history.joins(group.as_ref(), now) {
             return Some(StepPlan::Join);
         }
-        let kept = (matches!(name, StepName::Load) && self.preset_handler.shows_edited())
+        // A switch, not the load after a delete, which says `Deleted` instead (m3).
+        let switch = matches!(
+            message,
+            Message::Preset(PresetMessage::Select(_) | PresetMessage::Pick(_))
+        );
+        let posts_line = matches!(
+            message,
+            Message::RemoveStage(_) | Message::Preset(PresetMessage::Revert)
+        );
+        let kept = (switch && self.preset_handler.shows_edited())
             .then(|| {
                 self.preset_handler
                     .selected_preset_name()
@@ -528,6 +547,7 @@ impl<B: ParamBackend> SharedApp<B> {
             before: self.snapshot(),
             force,
             kept,
+            posts_line,
         })))
     }
 
@@ -543,16 +563,19 @@ impl<B: ParamBackend> SharedApp<B> {
         }
         let name = match step.name {
             StepName::Fixed(name) => name,
-            StepName::Load => {
-                let selected = self.preset_handler.selected_preset_name().unwrap_or("");
-                fill(tr!(step_load), &[selected])
-            }
+            // A delete that leaves nothing to load is no step (ruling 3).
+            StepName::Load => match self.preset_handler.selected_preset_name() {
+                Some(selected) => fill(tr!(step_load), &[selected]),
+                None => return,
+            },
         };
         self.history.push(name, step.group, step.before, now);
+        // An earlier line's `Undo` would now take this step instead of its own.
+        if !step.posts_line {
+            self.status.withdraw(history::UNDO_LINE);
+        }
         if let Some(old) = step.kept.filter(|_| moved) {
-            let line = fill(tr!(status_edits_kept), &[&old]);
-            self.status
-                .report(StatusKind::Info, line, Some(undo_action()));
+            report_undoable(&mut self.status, fill(tr!(status_edits_kept), &[&old]));
         }
         self.retext_history_hints();
     }
@@ -572,6 +595,7 @@ impl<B: ParamBackend> SharedApp<B> {
         let Some((name, snapshot)) = taken else {
             return;
         };
+        self.status.withdraw(history::UNDO_LINE);
         self.apply_snapshot(snapshot);
         let words = if back {
             tr!(status_undid)
@@ -819,9 +843,10 @@ impl<B: ParamBackend> SharedApp<B> {
     }
 }
 
-/// The `Undo` word after a removal, a revert or a switch with edits (SS-6).
-fn undo_action() -> StatusAction {
-    StatusAction::new(tr!(undo), Message::Undo)
+/// A line whose `Undo` word takes the step just made (SS-6); the next step withdraws it.
+fn report_undoable(status: &mut StatusSlot, line: String) {
+    let undo = StatusAction::new(tr!(undo), Message::Undo);
+    status.report_as(history::UNDO_LINE, StatusKind::Info, line, Some(undo));
 }
 
 /// The rigs store the same (a preset's JSON; `StageConfig` has no `PartialEq`).

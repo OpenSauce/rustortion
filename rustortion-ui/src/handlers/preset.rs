@@ -456,10 +456,15 @@ impl PresetHandler {
                         .baseline
                         .as_ref()
                         .map_or("", |b| b.preset.name.as_str());
-                    // TB-9: one undoable step.
+                    // TB-9: one undoable step; the next step withdraws the line.
                     let undo = StatusAction::new(tr!(undo), Message::Undo);
                     let line = fill(tr!(status_reverted), &[name]);
-                    status.report(StatusKind::Info, line, Some(undo));
+                    status.report_as(
+                        crate::history::UNDO_LINE,
+                        StatusKind::Info,
+                        line,
+                        Some(undo),
+                    );
                     return (self.send_load(messages), None);
                 }
             }

@@ -28,7 +28,7 @@ pub const PRESET_LIST_WIDTH: f32 = 180.0;
 /// TB-14 / F-4: the Save As field, fixed at every width.
 const NAME_FIELD_WIDTH: f32 = 200.0;
 /// The name field, focused when Save As... opens it (IX-4).
-const NAME_FIELD_ID: &str = "preset-name";
+pub const NAME_FIELD_ID: &str = "preset-name";
 /// TB-15: the question is one line, cut at this width.
 const QUESTION_MAX: f32 = 240.0;
 /// Gaps after `›` (TB-2, TB-14, TB-15): to the words' boxes, the tag, the field, the question.

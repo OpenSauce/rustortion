@@ -313,9 +313,10 @@ impl AmplifierApp {
                 KeyRoute::Own(close) => return self.update(close),
                 KeyRoute::Blocked => return Task::none(),
                 KeyRoute::Shared => {
-                    // UN-1: Ctrl/Cmd+Z and Ctrl/Cmd+Shift+Z, in the standalone only.
+                    // UN-1: Ctrl/Cmd+Z and Ctrl/Cmd+Shift+Z, in the standalone only, and not
+                    // while a text field has focus.
                     if let Some(step) = self.shared.history_key_message(key, *modifiers) {
-                        return self.update(step);
+                        return rustortion_ui::app::unless_typing(step);
                     }
                 }
             }

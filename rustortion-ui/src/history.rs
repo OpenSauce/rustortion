@@ -21,6 +21,8 @@ use crate::tr;
 pub const DEPTH: usize = 50;
 /// UN-4: changes to one control without a release message, this close together, are one step.
 pub const GROUP_WINDOW: Duration = Duration::from_secs(1);
+/// The status key of a line carrying `Undo` for the step just made (AM-6, TB-9, TB-10).
+pub const UNDO_LINE: &str = "undo-line";
 
 /// What one step puts back: the rig, the selection and its baseline (UN-2).
 #[derive(Clone)]
@@ -51,6 +53,8 @@ pub struct History {
     redo: Vec<Step>,
     /// The step on top is still taking changes from this control, last at this time.
     open: Option<(Group, Instant)>,
+    /// A fixed time for tests of the UN-4 window; `None` reads the clock.
+    clock: Option<Instant>,
 }
 
 impl History {
@@ -145,6 +149,16 @@ impl HistoryHandle {
 
     pub fn joins(&self, group: Option<&Group>, now: Instant) -> bool {
         self.history().joins(group, now)
+    }
+
+    /// The time a step is stamped with.
+    pub fn now(&self) -> Instant {
+        self.history().clock.unwrap_or_else(Instant::now)
+    }
+
+    /// Stamp steps with `at` instead of the clock (tests of the UN-4 window).
+    pub fn set_clock(&self, at: Option<Instant>) {
+        self.history().clock = at;
     }
 
     pub fn touch(&self, now: Instant) {

@@ -10,7 +10,7 @@ pub mod status;
 pub mod tree;
 mod view;
 
-pub use view::NamViewContext;
+pub use view::{FILTER_ID, NamViewContext};
 
 #[derive(Debug, Default)]
 pub struct NamBrowser {

@@ -1,15 +1,35 @@
 use iced::Task;
 use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
+use iced::widget::{Id, operation};
 use log::warn;
 
 use super::{SharedApp, UpdateResult};
 use crate::backend::ParamBackend;
 use crate::components::status_slot::StatusKind;
+use crate::components::{nam_browser, preset_bar};
 use crate::hotkey;
 use crate::i18n::fill;
 use crate::messages::{HotkeyMessage, Message, PresetGuiMessage, PresetMessage, StatusMessage};
 use crate::tr;
+
+/// The main window's text fields; an undo key does nothing while one has focus (UN-1).
+pub const TEXT_FIELDS: [&str; 2] = [nam_browser::FILTER_ID, preset_bar::NAME_FIELD_ID];
+
+/// `message` (an undo key's), unless a text field has focus when the runtime asks: iced's
+/// fields let Ctrl+Z through, so the NAM filter would otherwise undo while typing (UN-1).
+pub fn unless_typing(message: Message) -> Task<Message> {
+    // A field not in the tree answers nothing, so the answers are collected, never awaited.
+    Task::batch(TEXT_FIELDS.map(|id| operation::is_focused(Id::new(id))))
+        .collect()
+        .then(move |focused| {
+            if focused.contains(&true) {
+                Task::none()
+            } else {
+                Task::done(message.clone())
+            }
+        })
+}
 
 /// Ctrl/Cmd+Z is Undo, Ctrl/Cmd+Shift+Z Redo (UN-1).
 pub fn history_key(key: &Key, modifiers: Modifiers) -> Option<Message> {
