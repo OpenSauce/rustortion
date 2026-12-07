@@ -455,6 +455,7 @@ pub fn stage_link_row<'a>(
         Space::new().width(SPACE_S),
         titled(
             text(label)
+                .size(TYPE_HEAD)
                 .font(HEAD_FONT)
                 .style(theme::text_title)
                 .wrapping(Wrapping::WordOrGlyph),
