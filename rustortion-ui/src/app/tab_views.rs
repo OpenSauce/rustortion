@@ -118,7 +118,7 @@ impl<B: ParamBackend> SharedApp<B> {
             tab: self.active_tab,
             sheet_open: self.show_settings || self.hotkey_handler.is_visible(),
             save_field: self.preset_handler.is_save_input_visible(),
-            prompt: self.preset_handler.is_overwrite_confirmation_visible(),
+            prompt: self.preset_handler.is_prompt_visible(),
         }
     }
 

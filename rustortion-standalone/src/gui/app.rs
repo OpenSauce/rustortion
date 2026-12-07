@@ -492,7 +492,7 @@ impl AmplifierApp {
             // A preset-switch hotkey fired between Save and Yes would swap the
             // whole chain out from under the pending confirmation, which then
             // writes the newly loaded chain over the confirmed name.
-            || self.shared.preset_handler.is_overwrite_confirmation_visible()
+            || self.shared.preset_handler.is_prompt_visible()
     }
 
     fn persist_collapse_state(&mut self) {
@@ -1190,10 +1190,10 @@ mod tests {
             PresetGuiMessage::ShowSave,
         )));
         let _ = app.update(Message::Preset(PresetMessage::Save("Lead".to_owned())));
-        assert!(app.preset_handler.is_overwrite_confirmation_visible());
+        assert!(app.preset_handler.is_prompt_visible());
         // `other_dialog_visible` is true while the prompt is up.
         let _ = escape_to_shared(&mut app, true);
-        assert!(!app.preset_handler.is_overwrite_confirmation_visible());
+        assert!(!app.preset_handler.is_prompt_visible());
     }
 
     #[test]
@@ -1926,11 +1926,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, mut settings) = deleting_setup(dir.path());
         let _ = app.update(Message::Preset(PresetMessage::Save("Zone A".to_owned())));
-        assert!(app.preset_handler.is_overwrite_confirmation_visible());
+        assert!(app.preset_handler.is_prompt_visible());
         assert!(!settle_presets(&mut settings, &app.preset_handler, None));
         assert_eq!(settings.selected_preset.as_deref(), Some("Zone B"));
 
-        let no = PresetGuiMessage::CancelOverwrite;
+        let no = PresetGuiMessage::PromptNo;
         let _ = app.update(Message::Preset(PresetMessage::Gui(no)));
         let pick = PresetMessage::Pick(PresetRef::user("Zone A"));
         let _ = app.update(Message::Preset(pick));

@@ -447,7 +447,7 @@ impl PresetHandler {
     /// delete prompt does not open for a file already gone (TB-15a).
     fn gui(&mut self, msg: PresetGuiMessage, status: &mut StatusSlot) -> Task<Message> {
         match msg {
-            PresetGuiMessage::ConfirmOverwrite | PresetGuiMessage::CancelOverwrite => {
+            PresetGuiMessage::ConfirmOverwrite | PresetGuiMessage::PromptNo => {
                 status.withdraw(CHANGED_ELSEWHERE);
             }
             PresetGuiMessage::ShowSave => {
@@ -814,7 +814,7 @@ impl PresetHandler {
     }
 
     /// Whether a prompt is on screen: the overwrite or, since TB-15, the delete prompt.
-    pub const fn is_overwrite_confirmation_visible(&self) -> bool {
+    pub const fn is_prompt_visible(&self) -> bool {
         self.preset_bar.has_prompt()
     }
 
@@ -1271,7 +1271,7 @@ mod tests {
         assert_eq!(handler.selected_preset_name(), Some("A"));
         assert_eq!(handler.prompt(), Some(&Prompt::Delete("A".to_owned())));
 
-        let no = PresetMessage::Gui(PresetGuiMessage::CancelOverwrite);
+        let no = PresetMessage::Gui(PresetGuiMessage::PromptNo);
         send(&mut handler, &mut status, no, false);
         select(&mut handler, "B");
         assert_eq!(handler.selected_preset_name(), Some("B"));
@@ -1307,7 +1307,7 @@ mod tests {
         // Yes sends `Delete`, which the app routes back here.
         let yes = PresetMessage::Gui(PresetGuiMessage::ConfirmOverwrite);
         assert_eq!(send(&mut handler, &mut status, yes, false), 1);
-        assert!(!handler.is_overwrite_confirmation_visible());
+        assert!(!handler.is_prompt_visible());
         send(
             &mut handler,
             &mut status,
@@ -1407,7 +1407,7 @@ mod tests {
                 "'Rig' was changed in another window.".to_owned()
             ))
         );
-        let no = PresetMessage::Gui(PresetGuiMessage::CancelOverwrite);
+        let no = PresetMessage::Gui(PresetGuiMessage::PromptNo);
         send(&mut handler, &mut status, no, false);
         assert_eq!(shown(&status), None);
     }
@@ -1524,10 +1524,7 @@ mod tests {
             send_rig(&mut handler, &mut status, PresetMessage::Update, &rig(0)),
             0
         );
-        assert!(
-            !handler.is_overwrite_confirmation_visible(),
-            "it never wrote"
-        );
+        assert!(!handler.is_prompt_visible(), "it never wrote");
         assert_eq!(stored(&dir, "Rig").pitch_shift_semitones, 9);
         assert!(handler.revert_messages(&rig(0)).is_none());
         assert_eq!(
@@ -1571,7 +1568,7 @@ mod tests {
             PresetMessage::Save("Other".into()),
             &rig(4),
         );
-        assert!(handler.is_overwrite_confirmation_visible());
+        assert!(handler.is_prompt_visible());
         assert_eq!(
             handler
                 .get_preset_by_name("Rig")
@@ -1580,7 +1577,7 @@ mod tests {
             9,
             "the rescan read the disk"
         );
-        let no = PresetMessage::Gui(PresetGuiMessage::CancelOverwrite);
+        let no = PresetMessage::Gui(PresetGuiMessage::PromptNo);
         send_rig(&mut handler, &mut status, no, &rig(4));
         assert_eq!(handler.selected_preset_name(), Some("Rig"));
         assert!(!handler.is_edited(&rig(0)), "the baseline did not move");
@@ -1717,7 +1714,7 @@ mod tests {
 
         type_name(&mut handler, "Rig");
         save(&mut handler, PresetMessage::Save("Rig".to_owned()), true);
-        assert!(handler.is_overwrite_confirmation_visible());
+        assert!(handler.is_prompt_visible());
         assert_eq!(
             stored_ir_enabled(&dir, "Rig"),
             Some(true),
@@ -1761,7 +1758,7 @@ mod tests {
         type_name(&mut handler, "Rig");
         save(&mut handler, PresetMessage::Save("Rig".to_owned()), false);
 
-        assert!(handler.is_overwrite_confirmation_visible());
+        assert!(handler.is_prompt_visible());
         assert_eq!(files_named(&dir, "Rig"), 1, "a second file was written");
         assert_eq!(
             stored_ir_enabled(&dir, "Rig"),
@@ -1797,7 +1794,7 @@ mod tests {
 
         // Edited (IR bypassed), so Update acts, and finds the file changed.
         save(&mut handler, PresetMessage::Update, true);
-        assert!(handler.is_overwrite_confirmation_visible());
+        assert!(handler.is_prompt_visible());
         assert_eq!(
             stored(&dir, "Rig").pitch_shift_semitones,
             7,
@@ -2256,7 +2253,7 @@ mod tests {
     fn name_taken_warns_until_the_prompt_is_answered() {
         crate::i18n::set_language(crate::i18n::Language::English);
         for answer in [
-            PresetGuiMessage::CancelOverwrite,
+            PresetGuiMessage::PromptNo,
             PresetGuiMessage::ConfirmOverwrite,
         ] {
             let dir = ScratchDir::new("name-taken-warning");
@@ -2432,7 +2429,7 @@ mod tests {
         let ask = gui(PresetGuiMessage::AskDelete("Crunch".into()));
         let _ = handler.step(ask, &mut status, rig(7));
         assert_eq!(handler.prompt(), Some(&Prompt::Delete("Crunch".into())));
-        let _ = handler.step(gui(PresetGuiMessage::CancelOverwrite), &mut status, rig(7));
+        let _ = handler.step(gui(PresetGuiMessage::PromptNo), &mut status, rig(7));
         let delete = PresetMessage::Delete("Crunch".into());
         drive(&mut handler, &mut status, delete, &rig(7));
         assert!(!dir.0.join("Crunch.json").exists(), "Delete was refused");

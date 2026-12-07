@@ -837,7 +837,7 @@ fn delete_asks_in_place_and_only_yes_answers_it() {
     }
     let has = |want: &str| sent.iter().any(|m| m == want);
     assert!(has("Preset(Gui(ConfirmOverwrite))"), "no Yes: {sent:?}");
-    assert!(has("Preset(Gui(CancelOverwrite))"), "no No: {sent:?}");
+    assert!(has("Preset(Gui(PromptNo))"), "no No: {sent:?}");
     assert!(!sent.iter().any(|m| m.contains("Delete(")), "{sent:?}");
 }
 

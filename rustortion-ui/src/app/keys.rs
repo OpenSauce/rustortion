@@ -55,8 +55,8 @@ impl<B: ParamBackend> SharedApp<B> {
             HotkeyMessage::CancelLearning.into()
         } else if self.hotkey_handler.is_visible() {
             HotkeyMessage::Close.into()
-        } else if self.preset_handler.is_overwrite_confirmation_visible() {
-            PresetMessage::Gui(PresetGuiMessage::CancelOverwrite).into()
+        } else if self.preset_handler.is_prompt_visible() {
+            PresetMessage::Gui(PresetGuiMessage::PromptNo).into()
         } else if self.preset_handler.is_save_input_visible() {
             PresetMessage::Gui(PresetGuiMessage::CancelSave).into()
         } else if self.status.is_dismissable() {

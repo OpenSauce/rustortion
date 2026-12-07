@@ -330,7 +330,7 @@ impl PresetBar {
                 };
             }
             // TB-15: after Overwrite's No the name field is back, focused, with the typed name.
-            PresetGuiMessage::CancelOverwrite => {
+            PresetGuiMessage::PromptNo => {
                 let overwrite = matches!(self.prompt.take(), Some(Prompt::Overwrite(_)));
                 if overwrite && self.show_save_input {
                     return operation::focus(Id::new(NAME_FIELD_ID));
@@ -552,7 +552,7 @@ impl PresetBar {
             ),
             word(
                 tr!(no),
-                answer(PresetGuiMessage::CancelOverwrite),
+                answer(PresetGuiMessage::PromptNo),
                 theme::text_button,
                 None
             ),
@@ -698,7 +698,7 @@ mod tests {
         let _ = bar.handle(PresetGuiMessage::ShowSave);
         let _ = bar.handle(PresetGuiMessage::NameChanged("Lead".into()));
         bar.show_overwrite_confirmation("Lead".into());
-        let task = bar.handle(PresetGuiMessage::CancelOverwrite);
+        let task = bar.handle(PresetGuiMessage::PromptNo);
         assert!(!bar.has_prompt());
         assert!(bar.is_save_input_visible());
         assert_eq!(bar.preset_name_input, "Lead");
@@ -713,7 +713,7 @@ mod tests {
         assert_eq!(asked.units(), 0, "asking deletes nothing");
         assert_eq!(bar.prompt(), Some(&Prompt::Delete("Lead".into())));
 
-        assert_eq!(bar.handle(PresetGuiMessage::CancelOverwrite).units(), 0);
+        assert_eq!(bar.handle(PresetGuiMessage::PromptNo).units(), 0);
         assert!(!bar.has_prompt());
         assert!(!bar.is_save_input_visible(), "No returns the bar to rest");
 

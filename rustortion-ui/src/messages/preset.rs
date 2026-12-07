@@ -104,7 +104,7 @@ pub enum PresetGuiMessage {
     /// `Yes` on the bar's prompt, overwrite or delete (the name predates the delete prompt).
     ConfirmOverwrite,
     /// `No` on the bar's prompt, or Esc; overwrite or delete.
-    CancelOverwrite,
+    PromptNo,
     /// The `Delete` word: ask about this preset in place (TB-15).
     AskDelete(String),
 }
