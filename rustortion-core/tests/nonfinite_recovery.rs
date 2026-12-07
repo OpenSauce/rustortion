@@ -416,7 +416,7 @@ fn every_stage_parameter_ignores_nonfinite_values() {
         (StageType::Level, &["gain"]),
         (
             StageType::NoiseGate,
-            &["threshold", "ratio", "attack", "hold", "release"],
+            &["threshold", "range", "attack", "hold", "release"],
         ),
         (
             StageType::MultibandSaturator,
@@ -659,8 +659,8 @@ fn unclamped_constructors_fall_back_to_the_default() {
                 Box::new(NoiseGateStage::new(bad, bad, bad, bad, bad, SR_F32)),
                 vec![
                     ("threshold", -40.0),
-                    ("ratio", 10.0),
-                    ("attack", 1.0),
+                    ("range", -90.0),
+                    ("attack", 0.5),
                     ("hold", 10.0),
                     ("release", 100.0),
                 ],
