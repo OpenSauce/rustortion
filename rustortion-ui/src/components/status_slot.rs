@@ -216,7 +216,8 @@ fn color_of(kind: Option<StatusKind>, theme: &Theme) -> Color {
 /// One 11 px line, cut at the slot's edge with the whole text in a tooltip (SS-5, F-11
 /// fallback: clipped, no ellipsis). Never taller than the × cell.
 pub fn view(slot: &StatusSlot, bar: BarState) -> Element<'_, Message> {
-    let empty = || Space::new().width(Length::Fill).height(SLOT_HEIGHT).into();
+    // No height of its own, so the empty slot is the layout the shown one is checked against.
+    let empty = || Space::new().width(Length::Fill).into();
     let Some(shown) = slot.shown(bar) else {
         return empty();
     };

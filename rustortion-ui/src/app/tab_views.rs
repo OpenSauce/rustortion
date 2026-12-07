@@ -90,7 +90,8 @@ impl<B: ParamBackend> SharedApp<B> {
             space().height(TAB_ROW_HEIGHT - theme::HAIRLINE),
             rule::horizontal(theme::HAIRLINE).style(theme::hairline),
         ];
-        // W-6: left-aligned on the column edge, like the labels and the chain.
+        // W-6: left-aligned on the column edge, like the labels and the chain. The hairline layer
+        // sizes the stack, so nothing in the row (the slot included) can change its height (SS-1).
         stack![hairline, tab_row].width(Length::Fill).into()
     }
 
