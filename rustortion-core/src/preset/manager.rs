@@ -1,9 +1,105 @@
+use super::atomic::{self, Placed};
 use super::{InputFilterConfig, Preset, StageCategory};
 use anyhow::{Context, Result};
-use log::warn;
+use log::{debug, warn};
 use std::collections::HashMap;
+use std::fmt;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+
+/// How a save treats a name that is already on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveMode {
+    /// Save As. Fails with [`SaveError::NameTaken`] if the name exists on disk.
+    New,
+    /// The user confirmed overwriting the name.
+    ConfirmedOverwrite,
+    /// Re-save the loaded preset. Fails with [`SaveError::ChangedElsewhere`] if
+    /// its file changed since this manager loaded it.
+    Update,
+}
+
+#[derive(Debug)]
+pub enum SaveError {
+    ReadOnly,
+    NameTaken,
+    ChangedElsewhere,
+    Serialize(serde_json::Error),
+    WriteFailed(io::Error),
+}
+
+impl fmt::Display for SaveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ReadOnly => f.write_str("cannot save presets in read-only mode"),
+            Self::NameTaken => f.write_str("a preset with this name already exists"),
+            Self::ChangedElsewhere => f.write_str("the preset file was changed elsewhere"),
+            Self::Serialize(e) => write!(f, "failed to serialize preset: {e}"),
+            Self::WriteFailed(e) => write!(f, "failed to write preset file: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for SaveError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Serialize(e) => Some(e),
+            Self::WriteFailed(e) => Some(e),
+            Self::ReadOnly | Self::NameTaken | Self::ChangedElsewhere => None,
+        }
+    }
+}
+
+/// Where a loaded preset came from, and a fingerprint of the bytes read.
+#[derive(Debug, Clone)]
+struct LoadedFile {
+    path: PathBuf,
+    len: usize,
+    hash: u64,
+}
+
+impl LoadedFile {
+    fn new(path: PathBuf, bytes: &[u8]) -> Self {
+        Self {
+            path,
+            len: bytes.len(),
+            hash: stable_hash(bytes),
+        }
+    }
+
+    fn matches(&self, bytes: &[u8]) -> bool {
+        self.len == bytes.len() && self.hash == stable_hash(bytes)
+    }
+}
+
+/// What a placement does when the name turns out to be on disk already.
+#[derive(Clone, Copy)]
+enum IfPresent {
+    NameTaken,
+    Replace,
+    ChangedElsewhere,
+}
+
+type FileOp<'a> = &'a dyn Fn(&Path, &Path) -> io::Result<()>;
+
+/// The two placement syscalls, injectable so tests can fail or race them.
+struct PlaceIo<'a> {
+    link: FileOp<'a>,
+    rename: FileOp<'a>,
+}
+
+impl PlaceIo<'static> {
+    fn production() -> Self {
+        Self {
+            link: &atomic::hard_link,
+            rename: &atomic::rename,
+        }
+    }
+}
+
+/// No-replace placements retried after losing a race for a filename.
+const MAX_PLACE_ATTEMPTS: usize = 3;
 
 pub struct Manager {
     presets_dir: PathBuf,
@@ -15,7 +111,7 @@ pub struct Manager {
     /// Remembering where each preset actually came from lets saves and deletes
     /// target the existing file — including files written by older versions
     /// under a different sanitising scheme — instead of orphaning them.
-    preset_paths: HashMap<String, PathBuf>,
+    preset_paths: HashMap<String, LoadedFile>,
 }
 
 impl Manager {
@@ -46,6 +142,16 @@ impl Manager {
     }
 
     pub fn load_presets(&mut self) -> Result<()> {
+        self.scan().map_err(Into::into)
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.presets_dir.as_os_str().is_empty()
+    }
+
+    /// Re-read the folder. Files are visited in path order, so when two carry one
+    /// `name` the same one wins on every scan; the other is skipped, never attributed.
+    fn scan(&mut self) -> io::Result<()> {
         self.presets.clear();
         self.preset_paths.clear();
 
@@ -53,19 +159,38 @@ impl Manager {
             return Ok(());
         }
 
-        for entry in fs::read_dir(&self.presets_dir)? {
-            let entry = entry?;
-            let path = entry.path();
+        atomic::remove_stale_temps(&self.presets_dir);
 
+        let mut paths = Vec::new();
+        for entry in fs::read_dir(&self.presets_dir)? {
+            let path = entry?.path();
             if path.extension().and_then(|s| s.to_str()) == Some("json") {
-                match self.load_preset_file(&path) {
-                    Ok(preset) => {
-                        self.preset_paths.insert(preset.name.clone(), path);
-                        self.presets.push(preset);
+                paths.push(path);
+            }
+        }
+        paths.sort();
+
+        for path in paths {
+            let loaded = fs::read(&path)
+                .context("Failed to read preset file")
+                .and_then(|bytes| parse_preset(&bytes).map(|preset| (preset, bytes)));
+            match loaded {
+                Ok((preset, bytes)) => {
+                    if let Some(first) = self.preset_paths.get(&preset.name) {
+                        warn!(
+                            "Ignoring {}: preset {:?} is already loaded from {}",
+                            path.display(),
+                            preset.name,
+                            first.path.display()
+                        );
+                        continue;
                     }
-                    Err(e) => {
-                        warn!("Failed to load preset {}: {e}", path.display());
-                    }
+                    self.preset_paths
+                        .insert(preset.name.clone(), LoadedFile::new(path, &bytes));
+                    self.presets.push(preset);
+                }
+                Err(e) => {
+                    warn!("Failed to load preset {}: {e}", path.display());
                 }
             }
         }
@@ -76,42 +201,118 @@ impl Manager {
         Ok(())
     }
 
-    #[allow(clippy::unused_self)]
-    fn load_preset_file<P: AsRef<Path>>(&self, path: P) -> Result<Preset> {
-        let content = fs::read_to_string(path.as_ref()).context("Failed to read preset file")?;
-
-        let mut preset: Preset = if let Ok(preset) = serde_json::from_str(&content) {
-            preset
-        } else {
-            // Try migration: parse as Value, strip Filter entries, extract input filters
-            let mut value: serde_json::Value =
-                serde_json::from_str(&content).context("Failed to parse preset JSON")?;
-            migrate_preset(&mut value);
-            serde_json::from_value(value).context("Failed to parse migrated preset")?
-        };
-
-        enforce_stage_ordering(&mut preset);
-        Ok(preset)
+    fn rescan(&mut self) -> Result<(), SaveError> {
+        self.scan().map_err(SaveError::WriteFailed)
     }
 
-    pub fn save_preset(&mut self, preset: &Preset) -> Result<()> {
-        if self.presets_dir.as_os_str().is_empty() {
-            return Err(anyhow::anyhow!("Cannot save presets in read-only mode"));
+    /// Write `preset` crash-safely: a synced temp file, then an atomic placement.
+    pub fn save_preset(&mut self, preset: &Preset, mode: SaveMode) -> Result<(), SaveError> {
+        self.save_with(preset, mode, &PlaceIo::production())
+    }
+
+    fn save_with(
+        &mut self,
+        preset: &Preset,
+        mode: SaveMode,
+        io: &PlaceIo<'_>,
+    ) -> Result<(), SaveError> {
+        if self.is_read_only() {
+            return Err(SaveError::ReadOnly);
         }
-        let path = self.path_for(&preset.name);
+        let json = serde_json::to_string_pretty(preset).map_err(SaveError::Serialize)?;
+        let (name, bytes) = (&preset.name, json.as_bytes());
 
-        let json = serde_json::to_string_pretty(preset).context("Failed to serialize preset")?;
-
-        fs::write(&path, json).context("Failed to write preset file")?;
+        match mode {
+            // Rescan in the same call, or a stale list lets `path_for` step aside
+            // onto a digest stem and create a second file carrying this name (M4).
+            SaveMode::New => {
+                self.rescan()?;
+                self.place(name, bytes, IfPresent::NameTaken, io)?;
+            }
+            SaveMode::ConfirmedOverwrite => {
+                self.rescan()?;
+                self.place(name, bytes, IfPresent::Replace, io)?;
+            }
+            SaveMode::Update => self.update(name, bytes, io)?,
+        }
 
         // Reload presets to include the new/updated one
-        self.load_presets()?;
+        self.rescan()
+    }
 
-        Ok(())
+    /// Overwrite the loaded file only if it still holds the bytes we loaded.
+    fn update(&mut self, name: &str, bytes: &[u8], io: &PlaceIo<'_>) -> Result<(), SaveError> {
+        let Some(loaded) = self.preset_paths.get(name) else {
+            self.rescan()?;
+            return self.place(name, bytes, IfPresent::ChangedElsewhere, io);
+        };
+        // Accepted TOCTOU: a write landing between this compare and the rename is lost.
+        // The baseline is the last scan's, not the rig-load's (review M1, a later PS task).
+        match fs::read(&loaded.path) {
+            Ok(current) if loaded.matches(&current) => {
+                let target = loaded.path.clone();
+                Self::replace(&target, bytes, io)
+            }
+            Ok(_) => Err(SaveError::ChangedElsewhere),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.rescan()?;
+                self.place(name, bytes, IfPresent::ChangedElsewhere, io)
+            }
+            Err(e) => Err(SaveError::WriteFailed(e)),
+        }
+    }
+
+    /// Put `bytes` at the file for `name`. A free filename is claimed without
+    /// replacing anything; losing that race rescans and tries again.
+    fn place(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+        if_present: IfPresent,
+        io: &PlaceIo<'_>,
+    ) -> Result<(), SaveError> {
+        let plain = self.file_for_stem(&sanitize_filename(name));
+        let mut rescanned_for_step_aside = false;
+        for _ in 0..MAX_PLACE_ATTEMPTS {
+            let mut target = self.path_for(name);
+            // Stepping aside means the plain filename is occupied, possibly by another
+            // writer's save of this very name that landed after our scan listed the folder.
+            if !rescanned_for_step_aside && target != plain && !self.preset_paths.contains_key(name)
+            {
+                rescanned_for_step_aside = true;
+                self.rescan()?;
+                target = self.path_for(name);
+            }
+            if self.preset_paths.contains_key(name) {
+                return match if_present {
+                    IfPresent::NameTaken => Err(SaveError::NameTaken),
+                    IfPresent::ChangedElsewhere => Err(SaveError::ChangedElsewhere),
+                    IfPresent::Replace => Self::replace(&target, bytes, io),
+                };
+            }
+
+            let tmp = write_temp_beside(&target, bytes)?;
+            match atomic::place_no_replace(&tmp, &target, io.link)
+                .map_err(SaveError::WriteFailed)?
+            {
+                Placed::Done => return Ok(()),
+                Placed::Taken => self.rescan()?,
+            }
+        }
+
+        Err(SaveError::WriteFailed(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "preset filename kept being taken by another writer",
+        )))
+    }
+
+    fn replace(target: &Path, bytes: &[u8], io: &PlaceIo<'_>) -> Result<(), SaveError> {
+        let tmp = write_temp_beside(target, bytes)?;
+        atomic::place_replace(&tmp, target, io.rename).map_err(SaveError::WriteFailed)
     }
 
     pub fn delete_preset(&mut self, preset_name: &str) -> Result<()> {
-        if self.presets_dir.as_os_str().is_empty() {
+        if self.is_read_only() {
             return Err(anyhow::anyhow!("Cannot delete presets in read-only mode"));
         }
 
@@ -122,11 +323,18 @@ impl Manager {
         let path = self
             .preset_paths
             .get(preset_name)
-            .filter(|path| path.exists())
             .ok_or_else(|| anyhow::anyhow!("Preset file not found: {preset_name}"))?
+            .path
             .clone();
 
-        fs::remove_file(&path).context("Failed to delete preset file")?;
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            // Someone else deleted it first: that is the outcome we wanted.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                debug!("Preset file already gone: {}", path.display());
+            }
+            Err(e) => return Err(e).context("Failed to delete preset file"),
+        }
 
         // Reload presets to reflect the deletion
         self.load_presets()?;
@@ -164,7 +372,7 @@ impl Manager {
     /// separate question, gated by the GUI's confirmation prompt.
     fn path_for(&self, preset_name: &str) -> PathBuf {
         if let Some(existing) = self.preset_paths.get(preset_name) {
-            return existing.clone();
+            return existing.path.clone();
         }
 
         let candidate = self.file_for_stem(&sanitize_filename(preset_name));
@@ -199,8 +407,38 @@ impl Manager {
     /// file, so anything already on disk belongs to something else — including
     /// files that failed to parse and so never made it into `preset_paths`.
     fn is_unoccupied(&self, path: &Path) -> bool {
-        !path.exists() && !self.preset_paths.values().any(|owned| owned == path)
+        !path.exists() && !self.preset_paths.values().any(|owned| owned.path == path)
     }
+}
+
+/// Write `bytes` to a hidden temp file in `target`'s folder, named after its stem.
+fn write_temp_beside(target: &Path, bytes: &[u8]) -> Result<PathBuf, SaveError> {
+    let dir = target.parent().unwrap_or_else(|| Path::new("."));
+    let stem = target
+        .file_stem()
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_default();
+    // The stem is cosmetic (pid and counter make the name unique); keep it short.
+    let mut cut = stem.len().min(MAX_STEM_BYTES);
+    while !stem.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    atomic::write_temp(dir, &stem[..cut], bytes).map_err(SaveError::WriteFailed)
+}
+
+fn parse_preset(bytes: &[u8]) -> Result<Preset> {
+    let mut preset: Preset = if let Ok(preset) = serde_json::from_slice(bytes) {
+        preset
+    } else {
+        // Try migration: parse as Value, strip Filter entries, extract input filters
+        let mut value: serde_json::Value =
+            serde_json::from_slice(bytes).context("Failed to parse preset JSON")?;
+        migrate_preset(&mut value);
+        serde_json::from_value(value).context("Failed to parse migrated preset")?
+    };
+
+    enforce_stage_ordering(&mut preset);
+    Ok(preset)
 }
 
 /// Migrate old preset format: strip `"Filter"` entries from stages and extract
@@ -547,7 +785,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut manager = Manager::new(dir.path()).unwrap();
 
-        manager.save_preset(&preset_named("重金属 v2")).unwrap();
+        manager
+            .save_preset(&preset_named("重金属 v2"), SaveMode::New)
+            .unwrap();
 
         // Re-read from scratch to prove the file, not the in-memory copy.
         let reloaded = Manager::new(dir.path()).unwrap();
@@ -568,7 +808,9 @@ mod tests {
         let mut manager = Manager::new(dir.path()).unwrap();
 
         for name in ["重金属", "清音", "布鲁斯"] {
-            manager.save_preset(&preset_named(name)).unwrap();
+            manager
+                .save_preset(&preset_named(name), SaveMode::New)
+                .unwrap();
         }
 
         assert_eq!(manager.get_presets().len(), 3);
@@ -598,7 +840,9 @@ mod tests {
         let mut manager = Manager::new(dir.path()).unwrap();
         assert_eq!(manager.get_presets().len(), 1);
 
-        manager.save_preset(&preset_named("My Preset")).unwrap();
+        manager
+            .save_preset(&preset_named("My Preset"), SaveMode::ConfirmedOverwrite)
+            .unwrap();
 
         assert!(legacy_path.exists(), "legacy file was orphaned");
         assert!(!dir.path().join("My%20Preset.json").exists());
@@ -629,7 +873,9 @@ mod tests {
         .unwrap();
 
         let mut manager = Manager::new(dir.path()).unwrap();
-        manager.save_preset(&preset_named("High_Gain")).unwrap();
+        manager
+            .save_preset(&preset_named("High_Gain"), SaveMode::New)
+            .unwrap();
 
         // The shipped file still holds the shipped preset.
         let on_disk: Preset =
@@ -665,8 +911,12 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let mut manager = Manager::new(dir.path()).unwrap();
-        manager.save_preset(&preset_named(&long)).unwrap();
-        manager.save_preset(&preset_named(&namesake)).unwrap();
+        manager
+            .save_preset(&preset_named(&long), SaveMode::New)
+            .unwrap();
+        manager
+            .save_preset(&preset_named(&namesake), SaveMode::New)
+            .unwrap();
 
         assert_eq!(json_files(dir.path()).len(), 2);
         let reloaded = Manager::new(dir.path()).unwrap();
@@ -717,6 +967,357 @@ mod tests {
 
         assert!(!legacy_path.exists());
         assert!(manager.get_presets().is_empty());
+    }
+
+    fn preset_with_pitch(name: &str, pitch: i32) -> Preset {
+        let mut preset = preset_named(name);
+        preset.pitch_shift_semitones = pitch;
+        preset
+    }
+
+    fn stored(path: &Path) -> Preset {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    /// Every `.json` file in `dir` whose `name` field is `name`, sorted.
+    fn files_named(dir: &Path, name: &str) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = json_files(dir)
+            .into_iter()
+            .filter(|path| stored(path).name == name)
+            .collect();
+        files.sort();
+        files
+    }
+
+    fn temp_files(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().and_then(|s| s.to_str()) == Some("tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn save_writes_via_temp_and_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = Manager::new(dir.path()).unwrap();
+        manager
+            .save_preset(&preset_with_pitch("Lead", 3), SaveMode::New)
+            .unwrap();
+
+        let path = dir.path().join("Lead.json");
+        assert_eq!(stored(&path).pitch_shift_semitones, 3);
+        assert!(temp_files(dir.path()).is_empty());
+
+        // Fail the placement after the temp file is written and synced.
+        let original = fs::read(&path).unwrap();
+        let failing = |_: &Path, _: &Path| -> io::Result<()> { Err(io::Error::other("injected")) };
+        let io = PlaceIo {
+            link: &failing,
+            rename: &failing,
+        };
+        for mode in [SaveMode::Update, SaveMode::ConfirmedOverwrite] {
+            let err = manager
+                .save_with(&preset_with_pitch("Lead", -5), mode, &io)
+                .unwrap_err();
+            assert!(matches!(err, SaveError::WriteFailed(_)), "{mode:?}: {err}");
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                original,
+                "{mode:?} changed the file"
+            );
+            assert!(temp_files(dir.path()).is_empty(), "{mode:?} left a temp");
+        }
+    }
+
+    /// Two stale managers race a `New` save of one name (M4: no clobber, no duplicate name).
+    #[test]
+    fn new_name_race_never_clobbers() {
+        for round in 0..50 {
+            let dir = tempfile::tempdir().unwrap();
+            let mut a = Manager::new(dir.path()).unwrap();
+            let mut b = Manager::new(dir.path()).unwrap();
+            let barrier = std::sync::Barrier::new(2);
+
+            let (ra, rb) = std::thread::scope(|s| {
+                let ta = s.spawn(|| {
+                    barrier.wait();
+                    a.save_preset(&preset_with_pitch("Lead", 1), SaveMode::New)
+                });
+                let tb = s.spawn(|| {
+                    barrier.wait();
+                    b.save_preset(&preset_with_pitch("Lead", 2), SaveMode::New)
+                });
+                (ta.join().unwrap(), tb.join().unwrap())
+            });
+
+            let winner = match (&ra, &rb) {
+                (Ok(()), Err(SaveError::NameTaken)) => 1,
+                (Err(SaveError::NameTaken), Ok(())) => 2,
+                other => panic!("round {round}: want one Ok and one NameTaken, got {other:?}"),
+            };
+            let files = files_named(dir.path(), "Lead");
+            assert_eq!(files.len(), 1, "round {round}: duplicate names {files:?}");
+            assert_eq!(stored(&files[0]).pitch_shift_semitones, winner);
+            assert_eq!(json_files(dir.path()).len(), 1, "round {round}");
+            assert!(temp_files(dir.path()).is_empty(), "round {round}");
+        }
+    }
+
+    /// The race forced deterministically: the winner lands between the loser's rescan and link.
+    #[test]
+    fn new_name_race_loser_gets_name_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let winner = std::cell::RefCell::new(Manager::new(dir.path()).unwrap());
+        let mut loser = Manager::new(dir.path()).unwrap();
+        let raced = std::cell::Cell::new(false);
+
+        let link = |from: &Path, to: &Path| -> io::Result<()> {
+            if !raced.replace(true) {
+                winner
+                    .borrow_mut()
+                    .save_preset(&preset_with_pitch("Lead", 1), SaveMode::New)
+                    .unwrap();
+            }
+            fs::hard_link(from, to)
+        };
+        let io = PlaceIo {
+            link: &link,
+            rename: &atomic::rename,
+        };
+
+        let err = loser
+            .save_with(&preset_with_pitch("Lead", 2), SaveMode::New, &io)
+            .unwrap_err();
+        assert!(matches!(err, SaveError::NameTaken), "{err}");
+        assert!(raced.get(), "the link hook never ran");
+
+        let files = files_named(dir.path(), "Lead");
+        assert_eq!(files.len(), 1, "duplicate names {files:?}");
+        assert_eq!(stored(&files[0]).pitch_shift_semitones, 1);
+        assert!(temp_files(dir.path()).is_empty());
+    }
+
+    /// The race the opening rescan cannot see: A's file lands after B's scan listed the
+    /// folder. B's `path_for` steps aside from the occupied plain name; the step-aside
+    /// rescan must find "Lead" rather than write a second file carrying it.
+    #[test]
+    fn step_aside_rescans_before_writing_a_second_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = Manager::new(dir.path()).unwrap();
+        let mut b = Manager::new(dir.path()).unwrap();
+        a.save_preset(&preset_with_pitch("Lead", 1), SaveMode::New)
+            .unwrap();
+
+        // Straight to placement, skipping `save_with`'s opening rescan: B is still stale.
+        assert!(!b.preset_exists("Lead"));
+        let bytes = serde_json::to_vec_pretty(&preset_with_pitch("Lead", 2)).unwrap();
+        let err = b
+            .place("Lead", &bytes, IfPresent::NameTaken, &PlaceIo::production())
+            .unwrap_err();
+
+        assert!(matches!(err, SaveError::NameTaken), "{err}");
+        assert_eq!(files_named(dir.path(), "Lead").len(), 1, "duplicate name");
+        assert_eq!(json_files(dir.path()).len(), 1);
+        assert!(temp_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn new_save_rescans_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = Manager::new(dir.path()).unwrap();
+        let mut b = Manager::new(dir.path()).unwrap();
+
+        a.save_preset(&preset_with_pitch("Lead", 1), SaveMode::New)
+            .unwrap();
+        let err = b
+            .save_preset(&preset_with_pitch("Lead", 2), SaveMode::New)
+            .unwrap_err();
+
+        assert!(matches!(err, SaveError::NameTaken), "{err}");
+        assert_eq!(json_files(dir.path()).len(), 1, "a second file was written");
+        assert_eq!(
+            stored(&dir.path().join("Lead.json")).pitch_shift_semitones,
+            1
+        );
+        assert!(b.preset_exists("Lead"), "B's list was not refreshed");
+    }
+
+    #[test]
+    fn update_detects_change_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        Manager::new(dir.path())
+            .unwrap()
+            .save_preset(&preset_with_pitch("Lead", 1), SaveMode::New)
+            .unwrap();
+        let path = dir.path().join("Lead.json");
+
+        let mut a = Manager::new(dir.path()).unwrap();
+        let mut b = Manager::new(dir.path()).unwrap();
+        b.save_preset(&preset_with_pitch("Lead", 2), SaveMode::Update)
+            .unwrap();
+        let b_bytes = fs::read(&path).unwrap();
+
+        let err = a
+            .save_preset(&preset_with_pitch("Lead", 3), SaveMode::Update)
+            .unwrap_err();
+        assert!(matches!(err, SaveError::ChangedElsewhere), "{err}");
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b_bytes,
+            "B's save was overwritten"
+        );
+
+        a.save_preset(&preset_with_pitch("Lead", 3), SaveMode::ConfirmedOverwrite)
+            .unwrap();
+        assert_eq!(stored(&path).pitch_shift_semitones, 3);
+        assert_eq!(files_named(dir.path(), "Lead"), [path]);
+    }
+
+    #[test]
+    fn update_recreates_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = Manager::new(dir.path()).unwrap();
+        a.save_preset(&preset_with_pitch("Lead", 1), SaveMode::New)
+            .unwrap();
+        let path = dir.path().join("Lead.json");
+
+        // Unchanged since load: Update replaces it.
+        a.save_preset(&preset_with_pitch("Lead", 2), SaveMode::Update)
+            .unwrap();
+        assert_eq!(stored(&path).pitch_shift_semitones, 2);
+
+        fs::remove_file(&path).unwrap();
+        a.save_preset(&preset_with_pitch("Lead", 4), SaveMode::Update)
+            .unwrap();
+        assert_eq!(stored(&path).pitch_shift_semitones, 4);
+        assert!(a.preset_exists("Lead"));
+    }
+
+    /// Our own saves refresh the Update baseline, so back-to-back saves are never "changed elsewhere".
+    #[test]
+    fn update_after_own_save_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = Manager::new(dir.path()).unwrap();
+        let path = dir.path().join("Lead.json");
+
+        let saves = [
+            (SaveMode::New, 1),
+            (SaveMode::Update, 2),
+            (SaveMode::Update, 3),
+            (SaveMode::ConfirmedOverwrite, 4),
+            (SaveMode::Update, 5),
+        ];
+        for (mode, pitch) in saves {
+            a.save_preset(&preset_with_pitch("Lead", pitch), mode)
+                .unwrap_or_else(|e| panic!("{mode:?} after own save: {e}"));
+            assert_eq!(stored(&path).pitch_shift_semitones, pitch, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn scan_ignores_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let ghost = serde_json::to_string(&preset_named("Ghost")).unwrap();
+        fs::write(dir.path().join(".Ghost.1.2.tmp"), &ghost).unwrap();
+        fs::write(dir.path().join("Ghost.json.tmp"), &ghost).unwrap();
+
+        let manager = Manager::new(dir.path()).unwrap();
+        assert!(manager.get_presets().is_empty());
+    }
+
+    #[test]
+    fn scan_removes_only_own_stale_temps() {
+        let dir = tempfile::tempdir().unwrap();
+        let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_hours(2);
+        let old_own = dir.path().join(".x.1.2.tmp");
+        let fresh_own = dir.path().join(".y.3.4.tmp");
+        let old_notes = dir.path().join("notes.tmp");
+        let old_hidden = dir.path().join(".notes.tmp");
+        for path in [&old_own, &fresh_own, &old_notes, &old_hidden] {
+            fs::write(path, b"x").unwrap();
+        }
+        for path in [&old_own, &old_notes, &old_hidden] {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(two_hours_ago)
+                .unwrap();
+        }
+
+        Manager::new(dir.path()).unwrap();
+
+        assert!(!old_own.exists(), "stale temp kept");
+        assert!(fresh_own.exists(), "a temp still being written was removed");
+        assert!(old_notes.exists(), "a user's file was removed");
+        assert!(old_hidden.exists(), "a user's hidden file was removed");
+    }
+
+    #[test]
+    fn scan_dedupes_duplicate_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("A.json");
+        let second = dir.path().join("B.json");
+        // Written in reverse so creation order cannot be what decides.
+        fs::write(
+            &second,
+            serde_json::to_string(&preset_with_pitch("Lead", 2)).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            &first,
+            serde_json::to_string(&preset_with_pitch("Lead", 1)).unwrap(),
+        )
+        .unwrap();
+        let second_bytes = fs::read(&second).unwrap();
+
+        let mut manager = Manager::new(dir.path()).unwrap();
+        assert_eq!(manager.get_presets().len(), 1);
+        assert_eq!(
+            manager
+                .get_preset_by_name("Lead")
+                .unwrap()
+                .pitch_shift_semitones,
+            1
+        );
+
+        // Overwriting by name touches only the winner.
+        manager
+            .save_preset(&preset_with_pitch("Lead", 5), SaveMode::ConfirmedOverwrite)
+            .unwrap();
+        assert_eq!(stored(&first).pitch_shift_semitones, 5);
+        assert_eq!(fs::read(&second).unwrap(), second_bytes);
+
+        manager.delete_preset("Lead").unwrap();
+        assert!(!first.exists());
+        assert_eq!(
+            fs::read(&second).unwrap(),
+            second_bytes,
+            "the duplicate was touched"
+        );
+    }
+
+    #[test]
+    fn delete_of_missing_file_is_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = Manager::new(dir.path()).unwrap();
+        manager
+            .save_preset(&preset_named("Lead"), SaveMode::New)
+            .unwrap();
+        fs::remove_file(dir.path().join("Lead.json")).unwrap();
+
+        manager.delete_preset("Lead").unwrap();
+        assert!(!manager.preset_exists("Lead"));
+    }
+
+    #[test]
+    fn read_only_manager_refuses_saves() {
+        let mut manager = Manager::new_from_presets(vec![preset_named("Lead")]);
+        let err = manager
+            .save_preset(&preset_named("Lead"), SaveMode::Update)
+            .unwrap_err();
+        assert!(matches!(err, SaveError::ReadOnly), "{err}");
     }
 
     #[test]
