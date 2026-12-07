@@ -14,9 +14,14 @@ struct BypassableStage {
 /// ~1.5 KB reserved.
 pub const DEFAULT_CHAIN_CAPACITY: usize = 64;
 
+/// Samples per pass of a keyed chain (as `NAM_CHUNK`); the key scratch holds one chunk.
+const KEY_CHUNK: usize = 512;
+
 // AmplifierChain holds a sequence of processing stages.
 pub struct AmplifierChain {
     stages: Vec<BypassableStage>,
+    /// The chain's input for the current chunk, for stages that `wants_key`.
+    key: [f32; KEY_CHUNK],
 }
 
 impl Default for AmplifierChain {
@@ -36,6 +41,7 @@ impl AmplifierChain {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             stages: Vec::with_capacity(capacity),
+            key: [0.0; KEY_CHUNK],
         }
     }
 
@@ -50,7 +56,15 @@ impl AmplifierChain {
         let mut signal = input;
 
         for stage in &mut self.stages {
-            if !stage.bypassed {
+            if stage.bypassed {
+                continue;
+            }
+            if stage.inner.wants_key() {
+                stage.inner.process_block_keyed(
+                    std::slice::from_mut(&mut signal),
+                    std::slice::from_ref(&input),
+                );
+            } else {
                 signal = stage.inner.process(signal);
             }
         }
@@ -58,11 +72,33 @@ impl AmplifierChain {
         signal
     }
 
-    // process_block processes a block of samples through the entire chain.
+    /// Process a block through every active stage. When one of them wants the key, the block
+    /// goes through in `KEY_CHUNK` pieces, each copied as the key before the first stage runs.
     pub fn process_block(&mut self, input: &mut [f32]) {
-        for stage in &mut self.stages {
-            if !stage.bypassed {
-                stage.inner.process_block(input);
+        if !self
+            .stages
+            .iter()
+            .any(|s| !s.bypassed && s.inner.wants_key())
+        {
+            for stage in &mut self.stages {
+                if !stage.bypassed {
+                    stage.inner.process_block(input);
+                }
+            }
+            return;
+        }
+
+        // No stage has latency today; one placed before a keyed stage would make the key lead.
+        let Self { stages, key } = self;
+        for chunk in input.chunks_mut(KEY_CHUNK) {
+            let key = &mut key[..chunk.len()];
+            key.copy_from_slice(chunk);
+            for stage in stages.iter_mut().filter(|s| !s.bypassed) {
+                if stage.inner.wants_key() {
+                    stage.inner.process_block_keyed(chunk, key);
+                } else {
+                    stage.inner.process_block(chunk);
+                }
             }
         }
     }
@@ -391,6 +427,71 @@ mod tests {
                 "bypassed stage kept its state through reset at {i}: {out}"
             );
         }
+    }
+
+    // --- NG-6: Key from input ---
+
+    /// `[Level(0.01), gate]`: a 0.1 (−20 dB) input reaches the gate at −60 dB, under its −30 dB.
+    fn keyed_chain(keyed: bool) -> AmplifierChain {
+        use crate::amp::stages::noise_gate::{MUTE_DB, NoiseGateStage};
+        let mut gate = NoiseGateStage::new(-30.0, MUTE_DB, 0.5, 10.0, 100.0, 48_000.0);
+        gate.set_parameter("key_from_input", if keyed { 1.0 } else { 0.0 })
+            .unwrap();
+        let mut chain = AmplifierChain::new();
+        chain.add_stage(make_level(0.01));
+        chain.add_stage(Box::new(gate));
+        chain
+    }
+
+    /// Note test 6: 2000 samples cross the 512-sample key chunk.
+    #[test]
+    fn chain_keys_the_gate_from_its_input() {
+        let mut buf = vec![0.1_f32; 2000];
+        keyed_chain(true).process_block(&mut buf);
+        assert!((buf[1999] - 0.001).abs() < 1e-9, "{}", buf[1999]);
+
+        let mut buf = vec![0.1_f32; 2000];
+        keyed_chain(false).process_block(&mut buf);
+        assert!(buf.iter().all(|&x| x == 0.0));
+
+        // The per-sample path keys the same way.
+        let mut chain = keyed_chain(true);
+        let last = (0..2000).map(|_| chain.process(0.1)).last().unwrap();
+        assert!((last - 0.001).abs() < 1e-9, "{last}");
+    }
+
+    /// Note test 7.
+    #[test]
+    fn keyed_chunking_is_seamless() {
+        let burst: Vec<f32> = (0..1500)
+            .map(|i| {
+                let env = if (200..900).contains(&i) { 0.5 } else { 0.01 };
+                env * (i as f32 * 0.37).sin()
+            })
+            .collect();
+        let mut one = burst.clone();
+        keyed_chain(true).process_block(&mut one);
+        let mut three = burst;
+        let mut chain = keyed_chain(true);
+        for part in three.chunks_mut(500) {
+            chain.process_block(part);
+        }
+        assert!(
+            one.iter()
+                .zip(&three)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+        assert!(one.iter().any(|&x| x != 0.0));
+    }
+
+    /// Note test 8.
+    #[test]
+    fn bypassed_keyed_gate_takes_the_plain_path() {
+        let mut chain = keyed_chain(true);
+        chain.set_bypassed(1, true);
+        let mut buf = vec![0.1_f32; 2000];
+        chain.process_block(&mut buf);
+        assert!(buf.iter().all(|&x| (x - 0.001).abs() < 1e-9));
     }
 
     #[test]

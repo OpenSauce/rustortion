@@ -416,7 +416,14 @@ fn every_stage_parameter_ignores_nonfinite_values() {
         (StageType::Level, &["gain"]),
         (
             StageType::NoiseGate,
-            &["threshold", "range", "attack", "hold", "release"],
+            &[
+                "threshold",
+                "range",
+                "attack",
+                "hold",
+                "release",
+                "key_from_input",
+            ],
         ),
         (
             StageType::MultibandSaturator,

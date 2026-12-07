@@ -314,6 +314,53 @@ mod stages {
         assert!(output.iter().all(|&s| s == 0.0), "gate did not reach mute");
     }
 
+    /// `[Level(0.5), keyed gate]` at the given stage rate.
+    fn keyed_gate_chain(stage_rate: f32) -> AmplifierChain {
+        let mut gate = NoiseGateStage::new(-30.0, -40.0, 0.5, 10.0, 50.0, stage_rate);
+        gate.set_parameter("key_from_input", 1.0).unwrap();
+        let mut chain = AmplifierChain::new();
+        chain.add_stage(Box::new(LevelStage::new(0.5)));
+        chain.add_stage(Box::new(gate));
+        chain
+    }
+
+    #[test]
+    fn keyed_noise_gate_chain_does_not_allocate() {
+        // Covers: the chain's keyed chunk loop, directly (600 samples cross the 512 key chunk) and
+        // through the engine at 1x and 16x (1024-sample chain calls), with the key toggled live.
+        let mut chain = keyed_gate_chain(SAMPLE_RATE_F32);
+        let mut block: Vec<f32> = (0..600).map(|i| (i as f32 * 0.07).sin() * 0.5).collect();
+        let violations = check_no_alloc(|| {
+            for _ in 0..8 {
+                chain.process_block(&mut block);
+            }
+            let _ = chain.set_parameter(1, "key_from_input", 0.0);
+            chain.process_block(&mut block);
+            let _ = chain.set_parameter(1, "key_from_input", 1.0);
+            chain.process_block(&mut block);
+        });
+        assert_eq!(violations, 0, "keyed chain allocated {violations} time(s)");
+
+        for factor in [1.0, 16.0] {
+            let (mut engine, handle, _rx) = plugin_engine(factor);
+            handle.set_amp_chain(keyed_gate_chain(SAMPLE_RATE_F32 * factor as f32));
+            let (input, mut output) = buffers();
+            engine.process(&input, &mut output).unwrap();
+            let violations = check_no_alloc(|| {
+                for i in 0..32 {
+                    if i % 8 == 0 {
+                        handle.set_parameter(1, "key_from_input", ((i / 8) % 2) as f32);
+                    }
+                    engine.process(&input, &mut output).unwrap();
+                }
+            });
+            assert_eq!(
+                violations, 0,
+                "keyed gate at {factor}x allocated {violations} time(s) on the RT path"
+            );
+        }
+    }
+
     #[test]
     fn tonestack_stage_does_not_allocate() {
         // Covers: ToneStackStage 3-band first-order filters + presence shelf.
@@ -520,6 +567,9 @@ mod reset {
             chain.add_stage(stage);
         }
         chain.set_bypassed(0, true);
+        // A keyed gate sends `process_block` down the key chunk loop.
+        let keyed = chain.set_parameter(5, "key_from_input", 1.0);
+        assert_eq!(keyed, Some(Ok(())), "stage 5 should be the noise gate");
 
         let mut block = vec![0.4_f32; BUFFER_SIZE];
         chain.process_block(&mut block);

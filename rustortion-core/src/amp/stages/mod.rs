@@ -19,11 +19,26 @@ pub trait Stage: Send + Sync + 'static {
     // Process a single sample through this stage
     fn process(&mut self, input: f32) -> f32;
 
-    // Process a block of samples through this stage
+    /// Process a block of samples through this stage.
+    ///
+    /// The output must not depend on how a stream is split into blocks: the chain may cut a
+    /// block into chunks (see `AmplifierChain::process_block`).
     fn process_block(&mut self, input: &mut [f32]) {
         for sample in input.iter_mut() {
             *sample = self.process(*sample);
         }
+    }
+
+    /// Whether the chain should pass this stage its own input block (see `process_block_keyed`).
+    /// Asked on every block, since it can change through `set_parameter`.
+    fn wants_key(&self) -> bool {
+        false
+    }
+
+    /// `key` is the chain's input for the same samples, as long as `input`. Default: ignore it.
+    fn process_block_keyed(&mut self, input: &mut [f32], key: &[f32]) {
+        let _ = key;
+        self.process_block(input);
     }
 
     /// Discard every sample of accumulated state, returning the stage to the
