@@ -5266,7 +5266,7 @@ mod tests {
         failure_shown: &AtomicBool,
     ) -> (SharedApp<backend::PluginBackend>, WorkerGuard) {
         let mut app = editor_on(plugin, host);
-        let mut guard = WorkerGuard::new(plugin.shared.clone());
+        let mut guard = WorkerGuard::default();
         let answer = ready(spawn_bootstrap(&plugin.shared, real_seed));
         presets_ready(&mut app, &mut guard, answer, failure_shown);
         (app, guard)
@@ -5333,7 +5333,7 @@ mod tests {
         let restored = current_id(&plugin.params);
         assert_eq!(restored, Some((PresetRef::factory("Clean"), 1)));
 
-        let mut guard = WorkerGuard::new(plugin.shared.clone());
+        let mut guard = WorkerGuard::default();
         let answer = ready(spawn_bootstrap(&plugin.shared, real_seed));
         presets_ready(&mut app, &mut guard, answer, &AtomicBool::new(false));
         assert!(app.backend.capabilities().has_preset_management);
@@ -5599,7 +5599,7 @@ mod tests {
         assert_eq!(app.preset_handler.selected_preset_name(), Some("My Lead"));
         assert_eq!(app.preset_handler.get_available_presets().len(), 13);
 
-        let mut guard = WorkerGuard::new(plugin.shared.clone());
+        let mut guard = WorkerGuard::default();
         let answer = ready(spawn_bootstrap(&plugin.shared, real_seed));
         presets_ready(&mut app, &mut guard, answer, &AtomicBool::new(false));
         assert_eq!(
@@ -5719,7 +5719,7 @@ mod tests {
         let (mut plugin, _host) = running_plugin();
         let gui = Arc::new(TestHost::default());
         let mut app = editor_on(&plugin, &gui);
-        let mut guard = WorkerGuard::new(plugin.shared.clone());
+        let mut guard = WorkerGuard::default();
         let answer = ready(spawn_bootstrap(&plugin.shared, |_| {
             panic!("seeded with no folder")
         }));
@@ -5808,7 +5808,7 @@ mod tests {
         assert_eq!(current_id(&plugin.params), Some(crunch_at_4()));
         assert!(app.history.names().undo.is_some());
 
-        let mut guard = WorkerGuard::new(plugin.shared.clone());
+        let mut guard = WorkerGuard::default();
         let answer = ready(spawn_bootstrap(&plugin.shared, real_seed));
         presets_ready(&mut app, &mut guard, answer, &AtomicBool::new(false));
         assert!(app.history.names().undo.is_none());
@@ -5949,22 +5949,34 @@ mod tests {
         assert!(shared.preset_threads().join(Duration::from_secs(20)));
     }
 
-    /// C3: an editor closed with a save in flight; the last drop waits for the write.
+    /// C3: the editor's drop joins both threads. Its worker is shut down with a save in flight,
+    /// which is written first; the bootstrap thread is joined as before.
     #[test]
-    fn closing_the_editor_mid_save_waits_for_the_write() {
+    fn the_editor_drop_joins_both_threads() {
         let dir = seeded_folder("drop-mid-save");
         let plugin = folder_instance(&dir, base_param());
         let gui = Arc::new(TestHost::default());
-        let (mut app, guard) = folder_editor(&plugin, &gui);
+        let mut app = editor_on(&plugin, &gui);
+        let mut guard = WorkerGuard::default();
+        let answer = ready(spawn_bootstrap(&plugin.shared, real_seed));
+        let probe = answer.as_ref().map(|r| r.io.clone()).ok().unwrap();
+        presets_ready(&mut app, &mut guard, answer, &AtomicBool::new(false));
         // The request is queued at once; its reply is never read.
         let _ = editor::apply_ui(
             &mut app,
             Message::Preset(PresetMessage::Save("Late".to_owned())),
         );
+
         drop((app, guard));
-        // What the last drop runs, with a bound a loaded machine's fsync cannot outlast.
+        assert!(dir.path().join("Late.json").exists(), "the save was lost");
+        assert!(
+            matches!(
+                wait_for(probe.poll()),
+                Err(rustortion_ui::handlers::preset_io::IoError::WorkerGone)
+            ),
+            "the worker outlived the editor"
+        );
         assert!(plugin.shared.preset_threads().join(Duration::from_secs(20)));
-        assert!(dir.path().join("Late.json").exists());
     }
 
     #[test]

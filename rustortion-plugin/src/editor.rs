@@ -1,7 +1,5 @@
 use std::collections::HashMap;
-use std::future::Future;
 use std::path::Path;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -189,8 +187,8 @@ struct PluginApp {
 
 // -- The preset folder: bootstrap, worker lifetime (PS-5b2) --------------------------
 
-/// How long the last drop of a plugin's shared state waits for its preset threads (C3):
-/// the seed's lock wait plus its I/O, or a save in flight.
+/// How long the last drop of a plugin's shared state waits for a bootstrap still seeding
+/// (C3): the seed's lock wait plus its I/O.
 pub const PRESET_THREAD_LIMIT: Duration = Duration::from_secs(5);
 
 /// Why the folder list never arrived, for `status_seed_failed`.
@@ -228,20 +226,16 @@ impl ReadyMessage {
     }
 }
 
-/// Preset threads an editor started, joined by the last drop of the plugin's shared state.
+/// Bootstrap threads an editor started, joined by the last drop of the plugin's shared state.
+/// A bootstrap whose editor is gone shuts its worker down itself, so this joins both.
 #[derive(Default)]
 pub struct PresetThreads {
     bootstraps: Vec<JoinHandle<()>>,
-    /// The last reply of each closed editor's worker: in once its earlier writes are done.
-    drains: Vec<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
 impl PresetThreads {
-    /// Drop what has finished: a joined bootstrap, a drain whose reply is in.
+    /// Join the bootstraps that have finished.
     fn prune(&mut self) {
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        self.drains
-            .retain_mut(|drain| drain.as_mut().poll(&mut context).is_pending());
         let (done, running): (Vec<_>, Vec<_>) = std::mem::take(&mut self.bootstraps)
             .into_iter()
             .partition(JoinHandle::is_finished);
@@ -258,7 +252,7 @@ impl PresetThreads {
         let deadline = Instant::now() + limit;
         loop {
             self.prune();
-            if self.bootstraps.is_empty() && self.drains.is_empty() {
+            if self.bootstraps.is_empty() {
                 return true;
             }
             if Instant::now() >= deadline {
@@ -278,29 +272,17 @@ impl SharedState {
     }
 }
 
-/// The open editor's handle on its worker. Dropped with the editor, it queues one last
-/// request and hands its reply to the shared state to wait on (C3).
+/// The open editor's handle on its worker. Dropped with the editor, it shuts the worker
+/// down: a write in flight finishes, then the thread is joined (C3).
+#[derive(Default)]
 pub struct WorkerGuard {
-    shared: Arc<SharedState>,
     io: Option<PresetIo>,
-}
-
-impl WorkerGuard {
-    pub const fn new(shared: Arc<SharedState>) -> Self {
-        Self { shared, io: None }
-    }
 }
 
 impl Drop for WorkerGuard {
     fn drop(&mut self) {
         if let Some(io) = self.io.take() {
-            let reply = io.poll();
-            self.shared
-                .preset_threads()
-                .drains
-                .push(Box::pin(async move {
-                    let _ = reply.await;
-                }));
+            io.shutdown();
         }
     }
 }
@@ -319,8 +301,10 @@ pub fn spawn_bootstrap(
     let spawned = std::thread::Builder::new()
         .name("preset-bootstrap".into())
         .spawn(move || {
-            // The editor may be gone: the worker then ends with its dropped handle.
-            let _ = tx.send(bootstrap(&dir, seed));
+            // The editor is gone: this thread ends its worker, so joining it joins both.
+            if let Err(Ok(ready)) = tx.send(bootstrap(&dir, seed)) {
+                ready.io.shutdown();
+            }
         });
     match spawned {
         Ok(handle) => {
@@ -532,7 +516,7 @@ fn boot(
             params,
             ctx,
             restore,
-            presets: WorkerGuard::new(shared_state),
+            presets: WorkerGuard::default(),
         },
         Task::perform(ready, |answer| {
             EditorMessage::PresetsReady(ReadyMessage::new(ready_result(answer)))
