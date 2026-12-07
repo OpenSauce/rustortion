@@ -7,6 +7,7 @@
 
 use std::sync::LazyLock;
 
+use iced::time::Duration;
 use iced::widget::{self, button, container, rule, text};
 use iced::{Background, Border, Color, Theme, theme};
 
@@ -82,6 +83,10 @@ pub const GLYPH_OVERHANG: f32 = SPACE_S;
 pub const SLIDER_RAIL: f32 = 2.0;
 pub const SLIDER_HANDLE_WIDTH: u16 = 4;
 pub const SLIDER_HEIGHT: f32 = 14.0;
+
+/// Tooltips wrap inside this width, and open after a hover this long.
+pub const TOOLTIP_MAX_WIDTH: f32 = 280.0;
+pub const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
 
 pub const SCROLLBAR_WIDTH: f32 = 4.0;
 /// Window edge to the outer edge of a list's scrollbar; the scrollbar sits in the gutter.

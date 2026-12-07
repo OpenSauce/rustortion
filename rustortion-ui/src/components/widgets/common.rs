@@ -3,8 +3,8 @@ use crate::messages::Message;
 use crate::theme::{
     self, BODY_INSET, ColorTheme, GLYPH_OVERHANG, GLYPH_SIZE, GUTTER, HEADER_HEIGHT, ICON_CELL,
     ICON_FONT_SIZE, LABEL_COLUMN, RAIL_GAP, RAIL_WIDTH, ROW_GAP, ROW_HEIGHT, SLIDER_HEIGHT,
-    SPACE_M, SPACE_S, SPACE_XS, TITLE_EDGE, TYPE_BODY, TYPE_HEAD, TYPE_META, TYPE_TITLE,
-    VALUE_COLUMN,
+    SPACE_M, SPACE_S, SPACE_XS, TITLE_EDGE, TOOLTIP_DELAY, TOOLTIP_MAX_WIDTH, TYPE_BODY, TYPE_HEAD,
+    TYPE_META, TYPE_TITLE, VALUE_COLUMN,
 };
 use crate::tr;
 use iced::widget::text::Wrapping;
@@ -299,19 +299,35 @@ fn bypass_button<'a>(idx: usize, bypassed: bool) -> Element<'a, Message> {
 }
 
 /// ⏻ in a 22 px cell: the accent while on, the meta colour when bypassed.
-fn power_button(bypassed: bool, message: Message, tip: &str) -> Element<'_, Message> {
+fn power_button(bypassed: bool, message: Message, label: &str) -> Element<'_, Message> {
     let style = if bypassed {
         theme::bypass_off_button
     } else {
         theme::bypass_on_button
     };
-    tooltip(
+    tip(
         icon_cell(icon(Icon::Power).size(ICON_FONT_SIZE), Some(message), style),
-        container(text(tip).size(TYPE_META))
-            .padding([SPACE_XS, SPACE_S])
-            .style(theme::panel),
+        label,
         tooltip::Position::Bottom,
     )
+}
+
+/// `content` with `label` in a panel beside it after [`TOOLTIP_DELAY`]; layout is unchanged.
+pub fn tip<'a>(
+    content: impl Into<Element<'a, Message>>,
+    label: &'a str,
+    position: tooltip::Position,
+) -> Element<'a, Message> {
+    tooltip(
+        content,
+        container(text(label).size(TYPE_META).wrapping(Wrapping::Word))
+            .max_width(TOOLTIP_MAX_WIDTH)
+            .padding([SPACE_XS, SPACE_S])
+            .style(theme::panel),
+        position,
+    )
+    .gap(SPACE_XS)
+    .delay(TOOLTIP_DELAY)
     .into()
 }
 
@@ -477,10 +493,10 @@ pub fn rail_unit<'a>(
     power: (Message, &'a str),
     body: Element<'a, Message>,
 ) -> Element<'a, Message> {
-    let (on_power, tip) = power;
+    let (on_power, label) = power;
     let header = row![
         Space::new().width(ICON_CELL),
-        power_button(bypassed, on_power, tip),
+        power_button(bypassed, on_power, label),
         Space::new().width(SPACE_S),
         stage_title(title, bypassed, theme),
     ]

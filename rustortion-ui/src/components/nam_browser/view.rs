@@ -12,7 +12,7 @@ use super::NamBrowser;
 use super::pane::stage_pane;
 use super::selection::{PaneState, pane_state};
 use super::tree::{ListRow, model_tree, visible_rows};
-use crate::components::widgets::common::{TEXT_BUTTON_PADDING, icon_button};
+use crate::components::widgets::common::{TEXT_BUTTON_PADDING, icon_button, tip};
 use crate::font::EMBEDDED_FONT;
 use crate::messages::{Message, NamTabMessage};
 use crate::stages::StageConfig;
@@ -195,14 +195,22 @@ fn list_footer<'a>(dir: Option<&str>, count: usize) -> Element<'a, Message> {
         .padding(from(text_edge)),
         row![
             // With no directory there is nothing to open, so the button renders disabled.
-            word(
-                tr!(nam_open_folder),
-                dir.is_some()
-                    .then_some(Message::Nam(NamTabMessage::OpenFolder)),
+            tip(
+                word(
+                    tr!(nam_open_folder),
+                    dir.is_some()
+                        .then_some(Message::Nam(NamTabMessage::OpenFolder)),
+                ),
+                tr!(nam_open_folder_tip),
+                tooltip::Position::Top,
             ),
-            word(
-                tr!(nam_rescan_models),
-                Some(Message::Nam(NamTabMessage::Rescan))
+            tip(
+                word(
+                    tr!(nam_rescan_models),
+                    Some(Message::Nam(NamTabMessage::Rescan))
+                ),
+                tr!(nam_rescan_tip),
+                tooltip::Position::Top,
             ),
         ]
         .padding(from(text_edge - TEXT_BUTTON_PADDING[1])),
@@ -291,13 +299,11 @@ fn model_row<'a>(
     // The rate sits on the name's line, below the folder line a filtered row adds.
     let mut name_line = row![label].spacing(RATE_GAP);
     if let Some(rate_hz) = mismatch_rate {
-        name_line = name_line.push(tooltip(
+        name_line = name_line.push(tip(
             text(format_khz(rate_hz))
                 .style(theme::text_warning)
                 .wrapping(Wrapping::None),
-            container(text(tr!(nam_rate_mismatch_tooltip)).size(TYPE_META))
-                .padding(SPACE_XS)
-                .style(theme::panel),
+            tr!(nam_rate_mismatch_tooltip),
             tooltip::Position::Left,
         ));
     }
