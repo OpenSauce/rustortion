@@ -310,6 +310,12 @@ impl Engine {
             return Ok(());
         }
 
+        // First, on the clean DI at the host rate: the filters, amp and cab all
+        // see the shifted signal, like a guitar really tuned down or up.
+        if let Some(ref mut shifter) = self.pitch_shifter {
+            shifter.process_block(output);
+        }
+
         self.apply_input_filters(output);
 
         if self.samplers.get_oversample_factor() == 1.0 {
@@ -317,13 +323,8 @@ impl Engine {
         } else {
             self.process_with_upsampling(output)?;
         }
-        // Checked here too: the pitch shifter drops NaN bins, so a NaN wedged in
-        // the chain would otherwise never reach the master-bus check.
+        // Catches a NaN made in the chain before the cab spreads it over a whole IR length.
         self.guard_nonfinite(output);
-
-        if let Some(ref mut shifter) = self.pitch_shifter {
-            shifter.process_block(output);
-        }
 
         if let Some(ref mut cab) = self.ir_cabinet {
             cab.process_block(output);
@@ -354,9 +355,9 @@ impl Engine {
     /// IR tail full of the audio from wherever the playhead used to be, and you
     /// hear bar 32 over bar 1.
     ///
-    /// Covers, in signal order: the input filters, the oversampling resamplers
-    /// and their FIFO, every stage in the amp chain (bypassed ones included),
-    /// the pitch shifter, and the IR cabinet.
+    /// Covers, in signal order: the pitch shifter, the input filters, the
+    /// oversampling resamplers and their FIFO, every stage in the amp chain
+    /// (bypassed ones included), and the IR cabinet.
     ///
     /// # Real-time contract
     ///
@@ -386,6 +387,9 @@ impl Engine {
     /// [`Engine::reset`] minus the meters: NaN recovery must not blank a reading
     /// the input meter took earlier in the same block.
     fn reset_signal_path(&mut self) {
+        if let Some(ref mut shifter) = self.pitch_shifter {
+            shifter.reset();
+        }
         if let Some(ref mut hp) = self.input_highpass {
             hp.reset();
         }
@@ -396,9 +400,6 @@ impl Engine {
         self.samplers.reset();
         self.chain.reset();
 
-        if let Some(ref mut shifter) = self.pitch_shifter {
-            shifter.reset();
-        }
         if let Some(ref mut cab) = self.ir_cabinet {
             cab.reset();
         }
@@ -1112,6 +1113,151 @@ mod tests {
     fn rejected_messages_warning_quotes_the_delta() {
         let text = rejected_messages_warning(7);
         assert!(text.contains("refused 7 message(s)"), "{text}");
+    }
+
+    /// Amplitude of the `freq` component of `x`: Hann-windowed single-bin DFT,
+    /// scaled so a full-scale sine of amplitude `a` reads `a`.
+    fn tone_amplitude(x: &[f32], freq: f64) -> f64 {
+        let n = x.len() as f64;
+        let (mut re, mut im, mut wsum) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for (i, &s) in x.iter().enumerate() {
+            let w = 0.5 * (1.0 - (std::f64::consts::TAU * i as f64 / n).cos());
+            let ph = std::f64::consts::TAU * freq * i as f64 / SR as f64;
+            re += w * f64::from(s) * ph.cos();
+            im += w * f64::from(s) * ph.sin();
+            wsum += w;
+        }
+        2.0 * re.hypot(im) / wsum
+    }
+
+    /// Runs a steady 0.5-amplitude sine at `freq` through a 1x plugin engine
+    /// shifted `semitones`, optionally behind an input HP at `hp_cutoff`.
+    fn shifted_sine(freq: f64, semitones: i32, hp_cutoff: Option<f32>) -> Vec<f32> {
+        use crate::amp::stages::filter::{FilterStage, FilterType};
+        const LEN: usize = 48_000;
+        let (mut engine, handle, _rx) = Engine::new_for_plugin(SR, BLOCK, None, 1.0).unwrap();
+        handle.set_pitch_shift(semitones);
+        if let Some(fc) = hp_cutoff {
+            handle.set_input_filters(
+                Some(Box::new(FilterStage::new(
+                    FilterType::Highpass,
+                    fc,
+                    SR as f32,
+                ))),
+                None,
+            );
+        }
+        let input: Vec<f32> = (0..LEN)
+            .map(|i| (0.5 * (std::f64::consts::TAU * freq * i as f64 / SR as f64).sin()) as f32)
+            .collect();
+        let mut output = vec![0.0_f32; LEN];
+        for (inp, out) in input.chunks(BLOCK).zip(output.chunks_mut(BLOCK)) {
+            engine.process(inp, out).unwrap();
+        }
+        output
+    }
+
+    /// The shifter feeds the input filters: a 2·fc tone shifted −12 st lands on
+    /// fc and the HP then takes it down by its own magnitude at fc.
+    #[test]
+    fn pitch_shift_runs_before_the_input_filters() {
+        const FC: f32 = 440.0;
+        // Past the shifter's 2048-frame latency plus 0.5 s settling, as in tests/pitch_shifter_quality.rs.
+        const START: usize = 24_000;
+        const REGION: usize = 16_384;
+        // FilterStage is a TPT one-pole, i.e. the bilinear transform of s/(s+ωc) prewarped at fc
+        // (filter.rs:24): |H(f)| = t(f)/√(t(f)² + t(fc)²), t(f) = tan(π·f/fs).
+        let hp_db = |f: f64| {
+            let t = |f: f64| (std::f64::consts::PI * f / SR as f64).tan();
+            20.0 * (t(f) / t(f).hypot(t(f64::from(FC)))).log10()
+        };
+        let expected = hp_db(f64::from(FC)); // −3.01 dB: shifted first, filtered at fc
+        let old_order = hp_db(2.0 * f64::from(FC)); // −0.97 dB: filtered at 2·fc, then shifted
+        // The shifter's own level error at −12 st (PS-2) cancels in the ratio against an unfiltered run.
+        const TOLERANCE_DB: f64 = 0.5;
+
+        let measure = |hp| {
+            let out = shifted_sine(2.0 * f64::from(FC), -12, hp);
+            tone_amplitude(&out[START..START + REGION], f64::from(FC))
+        };
+        let unfiltered = measure(None);
+        let filtered = measure(Some(FC));
+        let level = 20.0 * (filtered / unfiltered).log10();
+        println!(
+            "pitch-before-filters: shifter level at {FC} Hz {:+.2} dB re input, \
+             HP effect {level:+.2} dB (expected {expected:+.2}, old order {old_order:+.2})",
+            20.0 * (unfiltered / 0.5).log10()
+        );
+        assert!(
+            (level - expected).abs() < TOLERANCE_DB,
+            "HP effect on the shifted tone {level:+.2} dB, expected {expected:+.2} ± {TOLERANCE_DB} \
+             (old order gives {old_order:+.2})"
+        );
+    }
+
+    /// The tuner taps the input ahead of the shifter, so it reads the real strings.
+    #[test]
+    fn tuner_reads_the_unshifted_strings() {
+        let (tuner, tuner_handle) = Tuner::new(SR);
+        let (peak_meter, _) = PeakMeter::new(SR);
+        let (mut engine, handle) = Engine::new(
+            tuner,
+            Samplers::new(BLOCK, 1.0, SR).unwrap(),
+            None,
+            peak_meter,
+            Metronome::new(120.0, SR),
+            RtDropHandle::new().0,
+        )
+        .unwrap();
+        handle.set_pitch_shift(-12);
+        handle.set_tuner_enabled(true);
+
+        let mut output = vec![0.0_f32; BLOCK];
+        let mut info = None;
+        // 4096-sample analysis window = 32 blocks; bounded well past it.
+        for b in 0..256 {
+            let input: Vec<f32> = (b * BLOCK..(b + 1) * BLOCK)
+                .map(|n| 0.5 * (std::f32::consts::TAU * 110.0 * n as f32 / SR as f32).sin())
+                .collect();
+            engine.process(&input, &mut output).unwrap();
+            let read = tuner_handle.get_tuner_info();
+            if read.frequency.is_some() {
+                info = Some(read);
+                break;
+            }
+        }
+        let info = info.expect("tuner gave no reading");
+        assert_eq!(info.note.as_deref(), Some("A2"), "{info:?}");
+        let cents = 1200.0 * (info.frequency.unwrap() / 110.0).log2();
+        assert!(cents.abs() < 5.0, "{cents:.1} cents off 110 Hz: {info:?}");
+    }
+
+    /// Resampler fast-path delay at 2x with a 128-frame block, measured at 5f38c28.
+    const LATENCY_2X_BASE: usize = 64;
+
+    /// Moving the shifter must not change the reported latency. Values measured
+    /// at 5f38c28 (shifter after the chain): 2048 for the shifter, plus the
+    /// resamplers' fast-path delay at 2x.
+    #[test]
+    fn latency_is_unchanged_by_the_shifter_position() {
+        for (factor, semitones, expected) in [
+            (1.0, 0, 0),
+            (1.0, -12, PITCH_SHIFTER_LATENCY_FRAMES),
+            (2.0, 0, LATENCY_2X_BASE),
+            (2.0, -12, LATENCY_2X_BASE + PITCH_SHIFTER_LATENCY_FRAMES),
+        ] {
+            let (mut engine, handle, _rx) =
+                Engine::new_for_plugin(SR, BLOCK, None, factor).unwrap();
+            handle.set_pitch_shift(semitones);
+            let input = vec![0.0_f32; BLOCK];
+            let mut output = vec![0.0_f32; BLOCK];
+            engine.process(&input, &mut output).unwrap();
+            assert_eq!(
+                engine.latency_frames(),
+                expected,
+                "{factor}x, {semitones} st"
+            );
+        }
     }
 
     #[test]
