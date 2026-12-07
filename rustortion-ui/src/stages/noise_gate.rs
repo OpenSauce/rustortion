@@ -2,7 +2,7 @@ use iced::widget::column;
 use iced::Element;
 
 use rustortion_core::amp::stages::noise_gate::NoiseGateConfig;
-use crate::components::widgets::common::{labeled_slider, stage_card, StageViewState, SPACING_TIGHT};
+use crate::components::widgets::common::{labeled_slider, stage_card, SliderSpec, StageViewState, SPACING_TIGHT};
 use crate::messages::Message;
 use crate::tr;
 
@@ -33,6 +33,15 @@ pub const fn apply(cfg: &mut NoiseGateConfig, msg: NoiseGateMessage) -> Option<P
 
 // --- View ---
 
+const D: NoiseGateConfig = NoiseGateConfig::DEFAULT;
+const THRESHOLD: SliderSpec = SliderSpec::new("/threshold_db", -80.0, 0.0, D.threshold_db, 1.0);
+const RATIO: SliderSpec = SliderSpec::new("/ratio", 1.0, 100.0, D.ratio, 1.0);
+const ATTACK: SliderSpec = SliderSpec::new("/attack_ms", 0.1, 100.0, D.attack_ms, 0.1);
+const HOLD: SliderSpec = SliderSpec::new("/hold_ms", 0.0, 500.0, D.hold_ms, 1.0);
+const RELEASE: SliderSpec = SliderSpec::new("/release_ms", 1.0, 1000.0, D.release_ms, 1.0);
+/// Every slider the card draws.
+pub const SLIDERS: [SliderSpec; 5] = [THRESHOLD, RATIO, ATTACK, HOLD, RELEASE];
+
 pub fn view(
     idx: usize,
     cfg: &NoiseGateConfig,
@@ -46,58 +55,63 @@ pub fn view(
             column![
                 labeled_slider(
                     tr!(threshold),
-                    -80.0..=0.0,
+                    THRESHOLD.range(),
                     cfg.threshold_db,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::NoiseGate(NoiseGateMessage::ThresholdChanged(v))
                     ),
                     |v| format!("{v:.1} {}", tr!(db)),
-                    1.0
+                    THRESHOLD.step,
+                    THRESHOLD.default,
                 ),
                 labeled_slider(
                     tr!(ratio),
-                    1.0..=100.0,
+                    RATIO.range(),
                     cfg.ratio,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::NoiseGate(NoiseGateMessage::RatioChanged(v))
                     ),
                     |v| format!("{v:.0}:1"),
-                    1.0
+                    RATIO.step,
+                    RATIO.default,
                 ),
                 labeled_slider(
                     tr!(attack),
-                    0.1..=100.0,
+                    ATTACK.range(),
                     cfg.attack_ms,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::NoiseGate(NoiseGateMessage::AttackChanged(v))
                     ),
                     |v| format!("{v:.1} {}", tr!(ms)),
-                    0.1
+                    ATTACK.step,
+                    ATTACK.default,
                 ),
                 labeled_slider(
                     tr!(hold),
-                    0.0..=500.0,
+                    HOLD.range(),
                     cfg.hold_ms,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::NoiseGate(NoiseGateMessage::HoldChanged(v))
                     ),
                     |v| format!("{v:.0} {}", tr!(ms)),
-                    1.0
+                    HOLD.step,
+                    HOLD.default,
                 ),
                 labeled_slider(
                     tr!(release),
-                    1.0..=1000.0,
+                    RELEASE.range(),
                     cfg.release_ms,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::NoiseGate(NoiseGateMessage::ReleaseChanged(v))
                     ),
                     |v| format!("{v:.0} {}", tr!(ms)),
-                    1.0
+                    RELEASE.step,
+                    RELEASE.default,
                 ),
             ]
             .spacing(SPACING_TIGHT)

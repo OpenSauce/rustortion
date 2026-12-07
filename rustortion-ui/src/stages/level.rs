@@ -2,7 +2,7 @@ use iced::widget::column;
 use iced::Element;
 
 use rustortion_core::amp::stages::level::LevelConfig;
-use crate::components::widgets::common::{labeled_slider, stage_card, StageViewState, SPACING_TIGHT};
+use crate::components::widgets::common::{labeled_slider, stage_card, SliderSpec, StageViewState, SPACING_TIGHT};
 use crate::messages::Message;
 use crate::tr;
 
@@ -25,6 +25,11 @@ pub const fn apply(cfg: &mut LevelConfig, msg: LevelMessage) -> Option<ParamUpda
 
 // --- View ---
 
+const D: LevelConfig = LevelConfig::DEFAULT;
+const GAIN: SliderSpec = SliderSpec::new("/gain", 0.0, 2.0, D.gain, 0.05);
+/// Every slider the card draws.
+pub const SLIDERS: [SliderSpec; 1] = [GAIN];
+
 pub fn view(
     idx: usize,
     cfg: &LevelConfig,
@@ -33,11 +38,12 @@ pub fn view(
     stage_card(tr!(stage_level), idx, state, || {
         column![labeled_slider(
             tr!(gain),
-            0.0..=2.0,
+            GAIN.range(),
             cfg.gain,
             move |v| Message::Stage(idx, StageMessage::Level(LevelMessage::GainChanged(v))),
             |v| format!("{v:.2}"),
-            0.05
+            GAIN.step,
+            GAIN.default,
         ),]
         .spacing(SPACING_TIGHT)
         .into()

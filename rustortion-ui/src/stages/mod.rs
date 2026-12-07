@@ -67,3 +67,86 @@ gui_stage_registry! {
     Eq                 => eq,                   EqMessage,                 stage_eq;
     Tremolo            => tremolo,              TremoloMessage,            stage_tremolo;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::components::widgets::common::SliderSpec;
+    use serde_json::Value;
+    use std::collections::BTreeSet;
+
+    /// The sliders each stage draws; exhaustive, so a new stage has to list its own.
+    const fn sliders(kind: StageType) -> &'static [SliderSpec] {
+        match kind {
+            StageType::Preamp => &preamp::SLIDERS,
+            StageType::Compressor => &compressor::SLIDERS,
+            StageType::ToneStack => &tonestack::SLIDERS,
+            StageType::PowerAmp => &poweramp::SLIDERS,
+            StageType::Level => &level::SLIDERS,
+            StageType::NoiseGate => &noise_gate::SLIDERS,
+            StageType::MultibandSaturator => &multiband_saturator::SLIDERS,
+            StageType::Nam => &nam::SLIDERS,
+            StageType::Delay => &delay::SLIDERS,
+            StageType::Reverb => &reverb::SLIDERS,
+            StageType::Eq => &eq::SLIDERS,
+            StageType::Tremolo => &tremolo::SLIDERS,
+        }
+    }
+
+    /// The default config of `kind` as JSON, read by field name below.
+    fn default_config(kind: StageType) -> Value {
+        let tagged = serde_json::to_value(StageConfig::from(kind)).unwrap();
+        tagged[format!("{kind:?}")].clone()
+    }
+
+    /// JSON pointers of every number in `value`, e.g. `/gain`, `/gains/3`.
+    fn numeric_fields(value: &Value, at: &str, out: &mut BTreeSet<String>) {
+        match value {
+            Value::Number(_) => {
+                out.insert(at.to_owned());
+            }
+            Value::Array(items) => {
+                for (i, v) in items.iter().enumerate() {
+                    numeric_fields(v, &format!("{at}/{i}"), out);
+                }
+            }
+            Value::Object(map) => {
+                for (k, v) in map {
+                    numeric_fields(v, &format!("{at}/{k}"), out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn every_slider_resets_to_its_config_default() {
+        for &kind in StageType::ALL {
+            let config = default_config(kind);
+            for s in sliders(kind) {
+                let Some(expected) = config.pointer(s.field).and_then(Value::as_f64) else {
+                    panic!("{kind:?}: the config has no number at {}", s.field);
+                };
+                assert_eq!(s.default, expected as f32, "{kind:?} {}", s.field);
+                assert!(s.range().contains(&s.default), "{kind:?} {}", s.field);
+                assert!(s.step > 0.0, "{kind:?} {}", s.field);
+            }
+        }
+    }
+
+    #[test]
+    fn every_numeric_config_field_has_exactly_one_slider() {
+        for &kind in StageType::ALL {
+            let mut fields = BTreeSet::new();
+            numeric_fields(&default_config(kind), "", &mut fields);
+            let specs = sliders(kind);
+            let listed: BTreeSet<String> = specs.iter().map(|s| s.field.to_owned()).collect();
+            assert_eq!(
+                listed.len(),
+                specs.len(),
+                "{kind:?}: a field has two sliders"
+            );
+            assert_eq!(listed, fields, "{kind:?}");
+        }
+    }
+}

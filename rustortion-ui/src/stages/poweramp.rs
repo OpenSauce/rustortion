@@ -3,7 +3,7 @@ use iced::Element;
 
 use rustortion_core::amp::stages::poweramp::{PowerAmpConfig, PowerAmpType};
 use crate::components::widgets::common::{
-    labeled_picker, labeled_slider, stage_card, StageViewState, SPACING_TIGHT,
+    labeled_picker, labeled_slider, stage_card, SliderSpec, StageViewState, SPACING_TIGHT,
 };
 use crate::messages::Message;
 use crate::tr;
@@ -39,6 +39,13 @@ const POWER_AMP_TYPES: [PowerAmpType; 3] = [
     PowerAmpType::ClassB,
 ];
 
+const D: PowerAmpConfig = PowerAmpConfig::DEFAULT;
+const DRIVE: SliderSpec = SliderSpec::new("/drive", 0.0, 1.0, D.drive, 0.05);
+const SAG: SliderSpec = SliderSpec::new("/sag", 0.0, 1.0, D.sag, 0.05);
+const SAG_RELEASE: SliderSpec = SliderSpec::new("/sag_release", 40.0, 200.0, D.sag_release, 5.0);
+/// Every slider the card draws.
+pub const SLIDERS: [SliderSpec; 3] = [DRIVE, SAG, SAG_RELEASE];
+
 pub fn view(
     idx: usize,
     cfg: &PowerAmpConfig,
@@ -55,36 +62,39 @@ pub fn view(
                 }),
                 labeled_slider(
                     tr!(drive),
-                    0.0..=1.0,
+                    DRIVE.range(),
                     cfg.drive,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::PowerAmp(PowerAmpMessage::DriveChanged(v))
                     ),
                     |v| format!("{v:.2}"),
-                    0.05
+                    DRIVE.step,
+                    DRIVE.default,
                 ),
                 labeled_slider(
                     tr!(sag),
-                    0.0..=1.0,
+                    SAG.range(),
                     cfg.sag,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::PowerAmp(PowerAmpMessage::SagChanged(v))
                     ),
                     |v| format!("{v:.2}"),
-                    0.05
+                    SAG.step,
+                    SAG.default,
                 ),
                 labeled_slider(
                     tr!(sag_release),
-                    40.0..=200.0,
+                    SAG_RELEASE.range(),
                     cfg.sag_release,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::PowerAmp(PowerAmpMessage::SagReleaseChanged(v))
                     ),
                     |v| format!("{v:.0} {}", tr!(ms)),
-                    5.0
+                    SAG_RELEASE.step,
+                    SAG_RELEASE.default,
                 ),
             ]
             .spacing(SPACING_TIGHT)

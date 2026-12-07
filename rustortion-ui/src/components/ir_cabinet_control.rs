@@ -7,6 +7,11 @@ use crate::messages::Message;
 use crate::theme::{self, ColorTheme, ROW_GAP, ROW_HEIGHT};
 use crate::tr;
 
+/// Where Ctrl/Cmd-click puts the Level slider: the shipped IR gain, in dB.
+fn default_gain_db() -> f32 {
+    20.0 * DEFAULT_IR_GAIN.log10()
+}
+
 pub struct IrCabinetControl {
     available_irs: Vec<String>,
     selected_ir: Option<String>,
@@ -87,6 +92,7 @@ impl IrCabinetControl {
             |db| Message::IrGainChanged(10.0_f32.powf(db / 20.0)),
             |db| format!("{db:+.1} dB"),
             0.5,
+            default_gain_db(),
         );
 
         let mut body = column![ir_selector, gain_control].spacing(ROW_GAP);
@@ -139,5 +145,12 @@ mod tests {
         assert!(matches!(sent, Message::IrBypassed(false)));
         apply(&mut control, &sent);
         assert!(!control.is_bypassed());
+    }
+
+    #[test]
+    fn level_resets_to_unity() {
+        // Unity gain is 0 dB on the Level slider.
+        assert!(default_gain_db().abs() < 1e-6);
+        assert!((IR_GAIN_MIN_DB..=IR_GAIN_MAX_DB).contains(&default_gain_db()));
     }
 }

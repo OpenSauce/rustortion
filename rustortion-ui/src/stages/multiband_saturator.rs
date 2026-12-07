@@ -2,7 +2,7 @@ use iced::widget::column;
 use iced::Element;
 
 use rustortion_core::amp::stages::multiband_saturator::MultibandSaturatorConfig;
-use crate::components::widgets::common::{labeled_slider, stage_card, sub_head, StageViewState};
+use crate::components::widgets::common::{labeled_slider, stage_card, sub_head, SliderSpec, StageViewState};
 use crate::messages::Message;
 use crate::theme::{ROW_GAP, SPACE_S};
 use crate::tr;
@@ -53,16 +53,48 @@ fn group<'a>(head: &'a str, rows: [Element<'a, Message>; 2]) -> Element<'a, Mess
     column![sub_head(head), a, b].spacing(ROW_GAP).into()
 }
 
-/// Drive (0–100 %) and Level (0–2) of one band.
+const D: MultibandSaturatorConfig = MultibandSaturatorConfig::DEFAULT;
+const LOW_FREQ: SliderSpec = SliderSpec::new("/low_freq", 50.0, 500.0, D.low_freq, 1.0);
+const HIGH_FREQ: SliderSpec = SliderSpec::new("/high_freq", 1000.0, 6000.0, D.high_freq, 10.0);
+const fn band_drive(field: &'static str, default: f32) -> SliderSpec {
+    SliderSpec::new(field, 0.0, 1.0, default, 0.01)
+}
+const fn band_level(field: &'static str, default: f32) -> SliderSpec {
+    SliderSpec::new(field, 0.0, 2.0, default, 0.01)
+}
+const LOW: [SliderSpec; 2] = [band_drive("/low_drive", D.low_drive), band_level("/low_level", D.low_level)];
+const MID: [SliderSpec; 2] = [band_drive("/mid_drive", D.mid_drive), band_level("/mid_level", D.mid_level)];
+const HIGH: [SliderSpec; 2] = [band_drive("/high_drive", D.high_drive), band_level("/high_level", D.high_level)];
+/// Every slider the card draws.
+pub const SLIDERS: [SliderSpec; 8] = [LOW_FREQ, HIGH_FREQ, LOW[0], LOW[1], MID[0], MID[1], HIGH[0], HIGH[1]];
+
+/// Drive (0–100 %) and Level (0–2) of one band, on the band's `[drive, level]` specs.
 fn band_rows<'a>(
     drive: f32,
     level: f32,
+    [drive_spec, level_spec]: [SliderSpec; 2],
     on_drive: impl Fn(f32) -> Message + 'a,
     on_level: impl Fn(f32) -> Message + 'a,
 ) -> [Element<'a, Message>; 2] {
     [
-        labeled_slider(tr!(drive), 0.0..=1.0, drive, on_drive, |v| format!("{:.0}%", v * 100.0), 0.01),
-        labeled_slider(tr!(level), 0.0..=2.0, level, on_level, |v| format!("{v:.2}"), 0.01),
+        labeled_slider(
+            tr!(drive),
+            drive_spec.range(),
+            drive,
+            on_drive,
+            |v| format!("{:.0}%", v * 100.0),
+            drive_spec.step,
+            drive_spec.default,
+        ),
+        labeled_slider(
+            tr!(level),
+            level_spec.range(),
+            level,
+            on_level,
+            |v| format!("{v:.2}"),
+            level_spec.step,
+            level_spec.default,
+        ),
     ]
 }
 
@@ -83,19 +115,21 @@ pub fn view(
                 [
                     labeled_slider(
                         tr!(low_freq),
-                        50.0..=500.0,
+                        LOW_FREQ.range(),
                         cfg.low_freq,
                         move |v| msg(idx, M::LowFreqChanged(v)),
                         |v| format!("{v:.0} {}", tr!(hz)),
-                        1.0,
+                        LOW_FREQ.step,
+                        LOW_FREQ.default,
                     ),
                     labeled_slider(
                         tr!(high_freq),
-                        1000.0..=6000.0,
+                        HIGH_FREQ.range(),
                         cfg.high_freq,
                         move |v| msg(idx, M::HighFreqChanged(v)),
                         |v| format!("{v:.0} {}", tr!(hz)),
-                        10.0,
+                        HIGH_FREQ.step,
+                        HIGH_FREQ.default,
                     ),
                 ],
             );
@@ -104,6 +138,7 @@ pub fn view(
                 band_rows(
                     cfg.low_drive,
                     cfg.low_level,
+                    LOW,
                     move |v| msg(idx, M::LowDriveChanged(v)),
                     move |v| msg(idx, M::LowLevelChanged(v)),
                 ),
@@ -113,6 +148,7 @@ pub fn view(
                 band_rows(
                     cfg.mid_drive,
                     cfg.mid_level,
+                    MID,
                     move |v| msg(idx, M::MidDriveChanged(v)),
                     move |v| msg(idx, M::MidLevelChanged(v)),
                 ),
@@ -122,6 +158,7 @@ pub fn view(
                 band_rows(
                     cfg.high_drive,
                     cfg.high_level,
+                    HIGH,
                     move |v| msg(idx, M::HighDriveChanged(v)),
                     move |v| msg(idx, M::HighLevelChanged(v)),
                 ),
