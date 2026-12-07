@@ -506,12 +506,12 @@ impl<B: ParamBackend> SharedApp<B> {
         }
     }
 
-    /// The chain from the left edge; the readouts on the first line's right end (W-6, T-8).
-    fn view_footer(&self) -> Element<'_, Message> {
+    /// The footer chain's blocks, from facts the GUI already holds (T-7).
+    fn chain_blocks(&self) -> Vec<minimap::Block> {
         let model_rate = |key: &str| {
             rustortion_core::nam::registry::get(key).map(|m| m.expected_sample_rate() as u32)
         };
-        let chain = minimap::view(&minimap::ChainFacts {
+        minimap::blocks(&minimap::ChainFacts {
             stages: &self.stages,
             input_filters: &self.input_filter_config,
             active_tab: self.active_tab,
@@ -519,7 +519,12 @@ impl<B: ParamBackend> SharedApp<B> {
             model_rate: &model_rate,
             ir_loaded: self.ir_cabinet_control.get_selected_ir().is_some(),
             ir_bypassed: self.ir_cabinet_control.is_bypassed(),
-        });
+        })
+    }
+
+    /// The chain from the left edge; the readouts on the first line's right end (W-6, T-8).
+    fn view_footer(&self) -> Element<'_, Message> {
+        let chain = minimap::view(self.chain_blocks());
         let mut footer = row![chain].spacing(SPACE_L).align_y(Alignment::Start);
         if self.backend.capabilities().has_peak_meter {
             footer = footer.push(
@@ -1234,6 +1239,30 @@ mod tests {
         app.update(Message::AddStage);
         assert_eq!(model_at(&app, 1), None);
         assert_eq!(calls(&app), [Call::AddStage(1)]);
+    }
+
+    fn chain_state(app: &SharedApp<MockBackend>, label: &str) -> minimap::BlockState {
+        app.chain_blocks()
+            .into_iter()
+            .find(|b| b.label == label)
+            .unwrap_or_else(|| panic!("no {label} block"))
+            .state
+    }
+
+    #[test]
+    fn the_chain_warns_for_an_unloaded_model_and_follows_the_ir_state() {
+        use minimap::BlockState::{Bypassed, Open, Other, Warning};
+        let mut app = app(vec![nam(Some("RL-2a/No Such Model"))]);
+        assert_eq!(chain_state(&app, "NAM"), Warning);
+        // The cabinet control starts with no IR (the shell hands it the list).
+        assert_eq!(chain_state(&app, "CAB"), Warning);
+
+        let _ = app.update(Message::IrSelected("Some IR".into()));
+        assert_eq!(chain_state(&app, "CAB"), Other);
+        let _ = app.update(Message::TabSelected(Tab::Cabinet));
+        assert_eq!(chain_state(&app, "CAB"), Open);
+        let _ = app.update(Message::IrBypassed(true));
+        assert_eq!(chain_state(&app, "CAB"), Bypassed);
     }
 
     #[test]

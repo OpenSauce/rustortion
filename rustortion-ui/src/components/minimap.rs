@@ -173,10 +173,9 @@ fn word(label: &'static str) -> iced::widget::Text<'static> {
 }
 
 /// The chain as plain words that wrap (T-8); it fills the width it is given.
-pub fn view(facts: &ChainFacts<'_>) -> Element<'static, Message> {
-    let all = blocks(facts);
-    let last = all.len() - 1;
-    let units = all.into_iter().enumerate().map(|(i, block)| {
+pub fn view(blocks: Vec<Block>) -> Element<'static, Message> {
+    let last = blocks.len().saturating_sub(1);
+    let units = blocks.into_iter().enumerate().map(|(i, block)| {
         let state = block.state;
         let label: Element<'static, Message> = match block.on_press {
             Some(on_press) => button(word(block.label))
