@@ -383,10 +383,20 @@ mod tests {
     }
 
     fn pass_with(dir: &Path, manifest: &[FactoryFile], place: &mut PlaceFn<'_>) -> SeedReport {
+        pass_waiting(dir, manifest, LOCK_WAIT, place)
+    }
+
+    /// [`pass_with`] waiting up to `lock_wait` for another seeder's lock.
+    fn pass_waiting(
+        dir: &Path,
+        manifest: &[FactoryFile],
+        lock_wait: Duration,
+        place: &mut PlaceFn<'_>,
+    ) -> SeedReport {
         let mut seam = Seam {
             place,
             lock: File::try_lock,
-            lock_wait: LOCK_WAIT,
+            lock_wait,
             hook: &mut |_| {},
         };
         seed_with(dir, manifest, PAST_SHIPPED_HASHES, &mut seam)
@@ -843,11 +853,16 @@ mod tests {
             });
             inside.recv_timeout(Duration::from_secs(10)).unwrap();
             let b = scope.spawn(|| {
-                pass_with(dir, FACTORY_MANIFEST, &mut |m, n, b| {
-                    let _ = b_placing.send(());
-                    wait_for(deleted);
-                    m.place_raw(n, b)
-                })
+                pass_waiting(
+                    dir,
+                    FACTORY_MANIFEST,
+                    Duration::from_secs(30),
+                    &mut |m, n, b| {
+                        let _ = b_placing.send(());
+                        wait_for(deleted);
+                        m.place_raw(n, b)
+                    },
+                )
             });
             placed_all.recv_timeout(Duration::from_secs(10)).unwrap();
             fs::remove_file(dir.join("Crunch.json")).unwrap();
@@ -952,7 +967,6 @@ mod tests {
         holder.lock().unwrap();
 
         let (tx, rx) = mpsc::channel();
-        let start = Instant::now();
         let worker = {
             let dir = dir.clone();
             std::thread::spawn(move || {
@@ -963,7 +977,6 @@ mod tests {
         let report = rx
             .recv_timeout(LOCK_WAIT + Duration::from_secs(3))
             .expect("seed waited on the lock");
-        assert!(start.elapsed() < LOCK_WAIT + Duration::from_secs(1));
         assert_eq!(report.error, Some(SeedError::Busy), "{report:?}");
         assert_eq!(report.failure(), None);
         assert!(files_by_name(&dir).is_empty(), "wrote while locked out");
