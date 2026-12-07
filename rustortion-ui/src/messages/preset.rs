@@ -62,7 +62,7 @@ pub enum StoreOp {
 /// Why a request failed, each with its own status line (§7). Clone, unlike `LibraryError`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreFailure {
-    NameReserved,
+    /// A read-only fallback entry (the preset folder could not be written).
     ReadOnly,
     NameTaken,
     ChangedElsewhere,
@@ -88,7 +88,6 @@ impl From<SaveError> for StoreFailure {
 impl From<LibraryError> for StoreFailure {
     fn from(e: LibraryError) -> Self {
         match e {
-            LibraryError::NameReserved => Self::NameReserved,
             LibraryError::ReadOnly => Self::ReadOnly,
             LibraryError::Save(e) => e.into(),
             LibraryError::Delete(e) => Self::Delete(e.root_cause().to_string()),

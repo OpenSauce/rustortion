@@ -464,7 +464,7 @@ mod tests {
         let dir = TempDir::new();
         let io = spawn(&dir);
 
-        // Another host adds a user copy of a factory name: overwriting it is now allowed.
+        // Another host adds a file carrying a shipped name: the overwrite replaces it.
         write_user_file(dir.path(), "Crunch", &preset("Crunch", -3));
         let reply = wait(io.save(preset("Crunch", 5), SaveMode::ConfirmedOverwrite, None)).unwrap();
         reply.result.unwrap();
@@ -473,15 +473,15 @@ mod tests {
             5
         );
 
-        // ...and once it is gone again, the name is reserved again.
+        // ...and once it is gone again, the name is free: no name is reserved (PS-SEED).
         fs::remove_file(dir.path().join("Crunch.json")).unwrap();
         let reply = wait(io.save(preset("Crunch", 6), SaveMode::ConfirmedOverwrite, None)).unwrap();
-        assert!(
-            matches!(reply.result, Err(LibraryError::NameReserved)),
-            "{:?}",
-            reply.result
+        reply.result.unwrap();
+        assert_eq!(
+            stored(&dir.path().join("Crunch.json")).pitch_shift_semitones,
+            6
         );
-        assert!(!dir.path().join("Crunch.json").exists());
+        fs::remove_file(dir.path().join("Crunch.json")).unwrap();
 
         // Delete finds a file that appeared after the last scan.
         write_user_file(dir.path(), "Ext", &preset("Ext", 0));

@@ -402,6 +402,7 @@ pub struct Translations {
     pub status_saving: &'static str,
     pub status_deleted_elsewhere: &'static str,
     pub preset_copy_name: &'static str,
+    pub status_read_only: &'static str,
     pub status_removed: &'static str,
     pub status_reverted: &'static str,
     pub status_recorded: &'static str,
@@ -734,6 +735,7 @@ pub static EN: Translations = Translations {
     status_saving: "Saving...",
     status_deleted_elsewhere: "'{}' was deleted in another window. It is still loaded.",
     preset_copy_name: "{} copy",
+    status_read_only: "'{}' is read-only: the preset folder could not be written.",
     status_removed: "Removed {}",
     status_reverted: "Reverted to '{}'",
     status_recorded: "Recorded {} to {}",
@@ -1057,6 +1059,7 @@ pub static ZH_CN: Translations = Translations {
     status_saving: "正在保存...",
     status_deleted_elsewhere: "'{}' 已在另一个窗口中被删除，但仍处于载入状态。",
     preset_copy_name: "{} 副本",
+    status_read_only: "'{}' 为只读：无法写入预设文件夹。",
     status_removed: "已移除 {}",
     status_reverted: "已还原为 '{}'",
     status_recorded: "已录制 {}，保存到 {}",
@@ -1273,10 +1276,10 @@ mod tests {
         assert_eq!((EN.record_button, ZH_CN.record_button), ("Record", "录音"));
     }
 
-    /// PS-4 Q3: the three failure lines §L has no text for.
+    /// PS-4 Q3: the failure lines §L has no text for (PS-SEED M1: the read-only fallback).
     #[test]
     fn preset_store_failure_keys() {
-        let keys: [(Getter, &str, &str); 3] = [
+        let keys: [(Getter, &str, &str); 4] = [
             (
                 |t| t.status_name_taken,
                 "'{}' was just saved in another window.",
@@ -1291,6 +1294,11 @@ mod tests {
                 |t| t.status_preset_io_stopped,
                 "Presets can no longer be saved or deleted. Restart Rustortion.",
                 "预设已无法保存或删除，请重启 Rustortion。",
+            ),
+            (
+                |t| t.status_read_only,
+                "'{}' is read-only: the preset folder could not be written.",
+                "'{}' 为只读：无法写入预设文件夹。",
             ),
         ];
         for (get, en, zh) in keys {

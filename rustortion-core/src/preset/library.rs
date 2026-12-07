@@ -1,11 +1,13 @@
-//! The preset library both hosts share: compiled-in factory presets plus a user folder.
-//! Plain sync std I/O; never touched on the audio thread.
+//! The preset library both hosts share: the user folder, where the shipped presets are
+//! seeded as ordinary files ([`super::seed`]). Plain sync std I/O; never on the audio thread.
 
 use super::factory::load_factory_presets;
 use super::manager::Baseline;
+use super::seed::{Recorded, read_record};
 use super::{Manager, Preset, SaveError, SaveMode};
 use log::warn;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
@@ -24,7 +26,8 @@ pub enum Source {
     User,
 }
 
-/// A preset's identity: a factory and a user preset may share a name.
+/// A preset's identity. `Factory` refs name the embedded copies: old plugin states carry
+/// them, and the library lists them only as the read-only fallback.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PresetRef {
     pub source: Source,
@@ -55,7 +58,10 @@ pub struct PresetEntry {
     pub baseline: Option<Baseline>,
 }
 
-/// Snapshot in host order: factory presets in manifest order, then user presets by name.
+/// Snapshot sorted by name; positions are list positions, not host preset numbers.
+///
+/// The user folder's presets, plus a read-only `Factory` entry for each shipped preset never
+/// seeded there (the fallback, C1). A `Factory` and a `User` entry never share a name.
 #[derive(Debug, Clone, Default)]
 pub struct PresetList {
     entries: Vec<PresetEntry>,
@@ -74,22 +80,35 @@ impl PresetList {
         self.entries.is_empty()
     }
 
+    /// The list position of `preset_ref` (not a host number: PS-5b computes those).
     pub fn host_index(&self, preset_ref: &PresetRef) -> Option<usize> {
         self.entries
             .iter()
             .position(|e| &e.preset_ref == preset_ref)
     }
 
+    /// The ref at list position `index`.
     pub fn preset_at(&self, index: usize) -> Option<&PresetRef> {
         self.entries.get(index).map(|e| &e.preset_ref)
+    }
+
+    /// The listed ref `preset_ref` stands for: itself, or for an unlisted `Factory` ref (an old
+    /// state, a fallback since seeded) the user preset of that name (C5). `None`: gone.
+    pub fn resolve(&self, preset_ref: &PresetRef) -> Option<&PresetRef> {
+        let listed = |r: &PresetRef| self.entries.iter().find(|e| &e.preset_ref == r);
+        listed(preset_ref)
+            .or_else(|| {
+                (preset_ref.source == Source::Factory)
+                    .then(|| listed(&PresetRef::user(&preset_ref.name)))
+                    .flatten()
+            })
+            .map(|e| &e.preset_ref)
     }
 }
 
 #[derive(Debug)]
 pub enum LibraryError {
-    /// A new user preset may not take a factory preset's name.
-    NameReserved,
-    /// Factory presets cannot be changed or deleted.
+    /// A fallback (`Factory`) entry: there is no file to change or delete.
     ReadOnly,
     Save(SaveError),
     Delete(anyhow::Error),
@@ -99,8 +118,7 @@ pub enum LibraryError {
 impl fmt::Display for LibraryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NameReserved => f.write_str("a factory preset already has this name"),
-            Self::ReadOnly => f.write_str("factory presets are read-only"),
+            Self::ReadOnly => f.write_str("this preset is not in the preset folder"),
             Self::Save(e) => e.fmt(f),
             Self::Delete(e) => write!(f, "failed to delete preset: {e:#}"),
             Self::Scan(e) => write!(f, "failed to read the preset folder: {e:#}"),
@@ -113,39 +131,50 @@ impl std::error::Error for LibraryError {
         match self {
             Self::Save(e) => Some(e),
             Self::Delete(e) | Self::Scan(e) => Some(e.as_ref()),
-            Self::NameReserved | Self::ReadOnly => None,
+            Self::ReadOnly => None,
         }
     }
 }
 
 pub struct PresetLibrary {
+    /// The embedded shipped presets, in manifest order.
     factory: Arc<[Preset]>,
     user_dir: PathBuf,
     user: Manager,
     snapshot: Arc<PresetList>,
     /// The folder fingerprint taken just before the last scan attempt.
     scanned: u64,
-    /// The last scan failed, so the list may be stale even where the fingerprint agrees.
+    /// The last scan failed, so the list (and which file holds which name, what a delete
+    /// removes) may be stale even where the fingerprint agrees.
     scan_failed: bool,
 }
 
 impl PresetLibrary {
     /// Open with the user folder `user_dir` (created if missing). Reads no env or `dirs`.
+    /// A folder that cannot be created or read still opens, listing the fallback (C1);
+    /// only a factory preset that fails to parse (a broken build) is an error.
     pub fn open(user_dir: impl AsRef<Path>) -> anyhow::Result<Self> {
         let factory: Arc<[Preset]> = load_factory_presets()?.into();
         let user_dir = user_dir.as_ref().to_path_buf();
-        // A missing folder fingerprints like an empty one, so creating it is no change.
-        let scanned = folder_fingerprint(&user_dir);
-        let user = Manager::new(&user_dir)?;
+        if let Err(e) = fs::create_dir_all(&user_dir) {
+            warn!(
+                "Cannot create the preset folder {}: {e}",
+                user_dir.display()
+            );
+        }
+        let user = Manager::unscanned(&user_dir);
         let mut library = Self {
             factory,
             user_dir,
             user,
             snapshot: Arc::default(),
-            scanned,
+            scanned: 0,
             scan_failed: false,
         };
-        library.refresh_snapshot();
+        if let Err(e) = library.rescan() {
+            warn!("{e}");
+            library.refresh_snapshot();
+        }
         Ok(library)
     }
 
@@ -163,6 +192,7 @@ impl PresetLibrary {
         self.rescan().map(|()| true)
     }
 
+    /// The embedded shipped presets in manifest order, whatever the folder holds.
     pub fn factory(&self) -> &[Preset] {
         &self.factory
     }
@@ -177,14 +207,17 @@ impl PresetLibrary {
         Some(&self.snapshot.entries[index].preset)
     }
 
-    /// Resolve a bare name (hotkey, MIDI, settings): a user preset wins over a factory one.
+    /// Resolve a bare name (hotkey, MIDI, settings) against the list only: a deleted seeded
+    /// preset is never reached through its embedded copy (C1).
     pub fn resolve_name(&self, name: &str) -> Option<PresetRef> {
-        let user = PresetRef::user(name);
-        if self.snapshot.host_index(&user).is_some() {
-            Some(user)
-        } else {
-            self.factory_preset(name).map(|_| PresetRef::factory(name))
-        }
+        [PresetRef::user(name), PresetRef::factory(name)]
+            .into_iter()
+            .find(|r| self.snapshot.host_index(r).is_some())
+    }
+
+    /// [`PresetList::resolve`] over the current list.
+    pub fn resolve(&self, preset_ref: &PresetRef) -> Option<PresetRef> {
+        self.snapshot.resolve(preset_ref).cloned()
     }
 
     pub fn host_index(&self, preset_ref: &PresetRef) -> Option<usize> {
@@ -195,23 +228,16 @@ impl PresetLibrary {
         self.snapshot.preset_at(index).cloned()
     }
 
-    /// Save into the user folder. A save that would create a user preset under a
-    /// factory name is refused; a user preset already holding one may be re-saved.
-    /// `Update` checks the file against `baseline`, the bytes the caller loaded
-    /// (`None`: no file). Returns the baseline of the bytes written.
+    /// Save into the user folder, under any name. `Update` checks the file against
+    /// `baseline`, the bytes the caller loaded (`None`: no file). Returns the baseline of
+    /// the bytes written.
     pub fn save(
         &mut self,
         preset: &Preset,
         mode: SaveMode,
         baseline: Option<Baseline>,
     ) -> Result<Baseline, LibraryError> {
-        // The reserved-name decision reads the list, so it must be current (PS-1b review m1).
         self.rescan_before_write()?;
-        let reserved = self.factory_preset(&preset.name).is_some();
-        let user_copy = self.snapshot.host_index(&PresetRef::user(&preset.name));
-        if reserved && (mode == SaveMode::New || user_copy.is_none()) {
-            return Err(LibraryError::NameReserved);
-        }
         let result = self
             .user
             .save_preset_against(preset, mode, baseline)
@@ -246,7 +272,8 @@ impl PresetLibrary {
         Ok(())
     }
 
-    /// After a failed scan, always rescan (PS-3 re-review n2); polls keep `rescan_if_changed`.
+    /// After a failed scan, always rescan (PS-3 re-review n2): a delete removes the file the
+    /// last scan attributed to the name, so that scan must be current. Polls keep `rescan_if_changed`.
     fn rescan_before_write(&mut self) -> Result<(), LibraryError> {
         if self.scan_failed {
             self.rescan()
@@ -262,25 +289,35 @@ impl PresetLibrary {
         }
     }
 
-    fn factory_preset(&self, name: &str) -> Option<&Preset> {
-        self.factory.iter().find(|p| p.name == name)
-    }
-
+    /// The user presets, plus the fallback: shipped names neither recorded as seeded nor
+    /// on disk (C1). An unreadable record lists no fallback, as what was seeded is unknown.
     fn refresh_snapshot(&mut self) {
-        let factory = self.factory.iter().map(|preset| PresetEntry {
-            preset_ref: PresetRef::factory(preset.name.clone()),
-            preset: preset.clone(),
-            baseline: None,
-        });
-        // Manager keeps its list sorted by name.
         let user = self.user.get_presets().iter().map(|preset| PresetEntry {
             preset_ref: PresetRef::user(preset.name.clone()),
             preset: preset.clone(),
             baseline: self.user.baseline(&preset.name),
         });
-        self.snapshot = Arc::new(PresetList {
-            entries: factory.chain(user).collect(),
-        });
+        let mut entries: Vec<PresetEntry> = user.collect();
+        let on_disk: HashSet<&str> = entries.iter().map(|e| e.preset_ref.name.as_str()).collect();
+        let recorded = read_record(&self.user_dir);
+        let unseeded = |name: &str| match &recorded {
+            Recorded::Absent => true,
+            Recorded::Names(names) => !names.contains(name),
+            Recorded::Unknown(_) => false,
+        };
+        let fallback: Vec<PresetEntry> = self
+            .factory
+            .iter()
+            .filter(|p| unseeded(&p.name) && !on_disk.contains(p.name.as_str()))
+            .map(|preset| PresetEntry {
+                preset_ref: PresetRef::factory(preset.name.clone()),
+                preset: preset.clone(),
+                baseline: None,
+            })
+            .collect();
+        entries.extend(fallback);
+        entries.sort_by(|a, b| a.preset_ref.name.cmp(&b.preset_ref.name));
+        self.snapshot = Arc::new(PresetList { entries });
     }
 }
 
@@ -415,21 +452,53 @@ mod tests {
         fs::read_dir(dir).unwrap().count()
     }
 
+    /// An unseeded folder: its files plus every shipped name not on disk, A-Z together.
     #[test]
-    fn merged_list_is_factory_then_user() {
+    fn list_is_user_files_plus_the_fallback_a_to_z() {
         let dir = tempfile::tempdir().unwrap();
         let mut library = PresetLibrary::open(dir.path()).unwrap();
         library
             .save(&preset("Zed", 0), SaveMode::New, None)
             .unwrap();
         library
+            .save(&preset("Crunch", 0), SaveMode::New, None)
+            .unwrap();
+        library
             .save(&preset("Alpha", 0), SaveMode::New, None)
             .unwrap();
 
-        let mut expected: Vec<PresetRef> = FACTORY_NAMES.map(PresetRef::factory).to_vec();
-        expected.push(PresetRef::user("Alpha"));
-        expected.push(PresetRef::user("Zed"));
+        let mut expected: Vec<PresetRef> = FACTORY_NAMES
+            .iter()
+            .filter(|n| **n != "Crunch")
+            .map(|n| PresetRef::factory(*n))
+            .collect();
+        expected.extend(["Alpha", "Crunch", "Zed"].map(PresetRef::user));
+        expected.sort_by(|a, b| a.name.cmp(&b.name));
         assert_eq!(refs(&library.list()), expected);
+    }
+
+    /// C1: once recorded as seeded, a shipped name has no fallback entry, file or not.
+    #[test]
+    fn recorded_names_have_no_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(crate::preset::seed::SEED_RECORD),
+            r#"{"version": 1, "names": ["Bitey", "Crunch"]}"#,
+        )
+        .unwrap();
+        write_user_file(dir.path(), "Crunch", &preset("Crunch", 1));
+        let library = PresetLibrary::open(dir.path()).unwrap();
+
+        let list = library.list();
+        assert_eq!(
+            list.len(),
+            11,
+            "10 unseeded shipped names and the user Crunch"
+        );
+        assert!(library.get(&PresetRef::factory("Bitey")).is_none());
+        assert!(library.get(&PresetRef::factory("Crunch")).is_none());
+        assert!(library.get(&PresetRef::user("Crunch")).is_some());
+        assert!(library.get(&PresetRef::factory("Clean")).is_some());
     }
 
     #[test]
@@ -462,37 +531,79 @@ mod tests {
         assert_eq!(library.resolve_name("Mine"), Some(PresetRef::user("Mine")));
         assert_eq!(library.resolve_name("Nobody"), None);
 
-        // Both stay listed and fetchable by ref.
+        // The user file takes the name: no factory entry shares it.
         let user = library.get(&PresetRef::user("Crunch")).unwrap();
         assert_eq!(user.pitch_shift_semitones, -3);
-        assert!(library.get(&PresetRef::factory("Crunch")).is_some());
+        assert!(library.get(&PresetRef::factory("Crunch")).is_none());
         assert!(library.get(&PresetRef::factory("Mine")).is_none());
     }
 
+    /// C1: a bare name reaches only listed presets, never an embedded copy the folder
+    /// recorded as seeded and the player deleted.
     #[test]
-    fn factory_names_are_reserved_for_new_saves() {
+    fn resolve_name_never_returns_an_unlisted_embedded_preset() {
         let dir = tempfile::tempdir().unwrap();
-        let mut library = PresetLibrary::open(dir.path()).unwrap();
-        for name in FACTORY_NAMES {
-            let err = library
-                .save(&preset(name, 0), SaveMode::New, None)
-                .unwrap_err();
-            assert!(matches!(err, LibraryError::NameReserved), "{name}: {err}");
-        }
-        assert_eq!(file_count(dir.path()), 0);
-        assert_eq!(library.list().len(), 12);
+        fs::write(
+            dir.path().join(crate::preset::seed::SEED_RECORD),
+            r#"{"version": 1, "names": ["Bitey"]}"#,
+        )
+        .unwrap();
+        let library = PresetLibrary::open(dir.path()).unwrap();
+        assert_eq!(library.resolve_name("Bitey"), None);
+        assert_eq!(
+            library.resolve_name("Clean"),
+            Some(PresetRef::factory("Clean"))
+        );
     }
 
-    /// Overwrite and Update would create the same shadowing file when no user copy exists.
+    /// C5: an unlisted `Factory` ref (an old plugin state, a fallback since seeded) stands
+    /// for the user preset of that name; only a name with neither entry is gone.
     #[test]
-    fn factory_name_without_user_copy_is_refused_in_every_mode() {
+    fn a_factory_ref_resolves_to_the_same_name_user_preset() {
         let dir = tempfile::tempdir().unwrap();
-        let mut library = PresetLibrary::open(dir.path()).unwrap();
-        for mode in [SaveMode::ConfirmedOverwrite, SaveMode::Update] {
-            let err = library.save(&preset("Crunch", 0), mode, None).unwrap_err();
-            assert!(matches!(err, LibraryError::NameReserved), "{mode:?}: {err}");
+        write_user_file(dir.path(), "Crunch", &preset("Crunch", -3));
+        fs::write(
+            dir.path().join(crate::preset::seed::SEED_RECORD),
+            r#"{"version": 1, "names": ["Bitey", "Crunch"]}"#,
+        )
+        .unwrap();
+        let library = PresetLibrary::open(dir.path()).unwrap();
+
+        assert_eq!(
+            library.resolve(&PresetRef::factory("Crunch")),
+            Some(PresetRef::user("Crunch"))
+        );
+        assert_eq!(
+            library.resolve(&PresetRef::factory("Clean")),
+            Some(PresetRef::factory("Clean"))
+        );
+        assert_eq!(library.resolve(&PresetRef::factory("Bitey")), None);
+        // A user ref never falls back to a factory entry.
+        assert_eq!(library.resolve(&PresetRef::user("Clean")), None);
+        assert_eq!(
+            library.resolve(&PresetRef::user("Crunch")),
+            Some(PresetRef::user("Crunch"))
+        );
+    }
+
+    /// No name is reserved: a shipped name saves as an ordinary user preset in every mode.
+    #[test]
+    fn shipped_names_save_as_user_presets() {
+        for mode in [
+            SaveMode::New,
+            SaveMode::ConfirmedOverwrite,
+            SaveMode::Update,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut library = PresetLibrary::open(dir.path()).unwrap();
+            library
+                .save(&preset("Crunch", 4), mode, None)
+                .unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+            assert_eq!(file_count(dir.path()), 1);
+            let user = library.get(&PresetRef::user("Crunch")).unwrap();
+            assert_eq!(user.pitch_shift_semitones, 4);
+            assert!(library.get(&PresetRef::factory("Crunch")).is_none());
         }
-        assert_eq!(file_count(dir.path()), 0);
     }
 
     /// A user preset that already holds a factory name (migration) can still be re-saved.
@@ -519,7 +630,11 @@ mod tests {
             .save(&preset("Mine", 0), SaveMode::New, None)
             .unwrap();
         assert_eq!(baseline_of(&library.list(), "Mine"), Some(written));
-        assert_eq!(library.list().entries()[0].baseline, None);
+        let bitey = library
+            .list()
+            .host_index(&PresetRef::factory("Bitey"))
+            .unwrap();
+        assert_eq!(library.list().entries()[bitey].baseline, None);
     }
 
     #[test]
@@ -616,15 +731,18 @@ mod tests {
         assert!(has_mine(&library));
     }
 
-    /// PS-3 re-review n2: a scan that failed after its fingerprint was taken leaves a stale
-    /// list the fingerprint calls current; the next write must rescan anyway.
+    /// PS-3 re-review n2, re-aimed by PS-4 review M2: a scan that failed after its
+    /// fingerprint was taken leaves stale attributions the fingerprint calls current. A
+    /// delete removes the file the last scan named, so it must rescan anyway.
     #[cfg(unix)]
     #[test]
     fn failed_scan_forces_rescan_before_next_write() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
+        write_user_file(dir.path(), "A", &preset("A", 1));
         let mut library = PresetLibrary::open(dir.path()).unwrap();
-        write_user_file(dir.path(), "Crunch", &preset("Crunch", -3));
+        // Elsewhere, `A` goes and `B` lands in its file.
+        write_user_file(dir.path(), "A", &preset("B", 2));
 
         let unlock = Unlock(dir.path());
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o000)).unwrap();
@@ -636,19 +754,13 @@ mod tests {
         drop(unlock);
         // The race: the folder now fingerprints as scanned, but the scan never read it.
         library.scanned = library.fingerprint();
-        assert!(library.get(&PresetRef::user("Crunch")).is_none());
+        assert!(library.get(&PresetRef::user("A")).is_some(), "stale list");
 
-        library
-            .save(&preset("Crunch", 5), SaveMode::ConfirmedOverwrite, None)
-            .expect("the stale list refused the user copy as a reserved name");
-        assert_eq!(
-            library
-                .get(&PresetRef::user("Crunch"))
-                .unwrap()
-                .pitch_shift_semitones,
-            5
-        );
-        assert_eq!(file_count(dir.path()), 1);
+        assert!(library.delete(&PresetRef::user("A")).is_err());
+        let survivor: Preset =
+            serde_json::from_slice(&fs::read(dir.path().join("A.json")).unwrap()).unwrap();
+        assert_eq!(survivor.name, "B", "the stale attribution deleted B");
+        assert!(library.get(&PresetRef::user("B")).is_some());
 
         // Polls keep their once-per-failure rule: no change, no scan.
         assert!(!library.rescan_if_changed().unwrap());
@@ -686,45 +798,15 @@ mod tests {
         let err = library.delete(&PresetRef::factory("Crunch")).unwrap_err();
         assert!(matches!(err, LibraryError::ReadOnly), "{err}");
         assert!(dir.path().join("Crunch.json").exists());
-        assert_eq!(library.list().len(), 13);
+        assert_eq!(library.list().len(), 12);
 
+        // Unseeded, so the shipped Crunch is listed again once the file is gone.
         library.delete(&PresetRef::user("Crunch")).unwrap();
         assert!(!dir.path().join("Crunch.json").exists());
         assert_eq!(
             library.resolve_name("Crunch"),
             Some(PresetRef::factory("Crunch"))
         );
-    }
-
-    #[test]
-    fn host_index_is_stable_when_user_presets_change() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut library = PresetLibrary::open(dir.path()).unwrap();
-        let check_factory = |library: &PresetLibrary| {
-            for (index, name) in FACTORY_NAMES.iter().enumerate() {
-                assert_eq!(library.host_index(&PresetRef::factory(*name)), Some(index));
-            }
-        };
-        check_factory(&library);
-
-        // "Aardvark" sorts before every factory name; user rows still follow.
-        library
-            .save(&preset("Aardvark", 0), SaveMode::New, None)
-            .unwrap();
-        library
-            .save(&preset("Zulu", 0), SaveMode::New, None)
-            .unwrap();
-        check_factory(&library);
-        assert_eq!(library.host_index(&PresetRef::user("Aardvark")), Some(12));
-        assert_eq!(library.host_index(&PresetRef::user("Zulu")), Some(13));
-
-        library.delete(&PresetRef::user("Aardvark")).unwrap();
-        check_factory(&library);
-        assert_eq!(library.host_index(&PresetRef::user("Zulu")), Some(12));
-
-        write_user_file(dir.path(), "Added", &preset("Added", 0));
-        library.rescan().unwrap();
-        check_factory(&library);
     }
 
     #[test]
@@ -737,7 +819,7 @@ mod tests {
             .unwrap();
 
         let len = library.list().len();
-        assert_eq!(len, 14);
+        assert_eq!(len, 13);
         for index in 0..len {
             let preset_ref = library.preset_at(index).unwrap();
             assert_eq!(
