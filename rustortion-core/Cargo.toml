@@ -16,6 +16,7 @@ anyhow = "1.0"
 rustfft = "6.4"
 realfft = "3.5"
 nam-rs = "0.5.1"
+dirs = "7"
 
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }
