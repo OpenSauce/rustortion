@@ -720,6 +720,29 @@ mod tests {
         }
     }
 
+    /// C2: a newer binary's record landing mid-pass is not downgraded by the commit.
+    #[test]
+    fn commit_never_overwrites_an_unknown_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let newer = r#"{"version": 2, "seeded": {}}"#;
+        let mut wrote = false;
+        let report = pass_with(tmp.path(), FACTORY_MANIFEST, &mut |m, n, b| {
+            if !wrote {
+                wrote = true;
+                fs::write(tmp.path().join(SEED_RECORD), newer).unwrap();
+            }
+            m.place_raw(n, b)
+        });
+        assert!(
+            matches!(report.error, Some(SeedError::Record(_))),
+            "{report:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path().join(SEED_RECORD)).unwrap(),
+            newer
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn unreadable_record_seeds_nothing() {
@@ -764,28 +787,34 @@ mod tests {
         let deleted = AtomicBool::new(false);
         let (a_inside, inside) = mpsc::channel();
         let (a_placed_all, placed_all) = mpsc::channel();
+        let (b_placing, b_scanned) = mpsc::channel();
         let total = FACTORY_MANIFEST.len();
+        let (dir, deleted) = (&dir, &deleted);
 
         std::thread::scope(|scope| {
-            let a = scope.spawn(|| {
+            let a = scope.spawn(move || {
                 let mut count = 0;
-                pass_with(&dir, FACTORY_MANIFEST, &mut |m, n, b| {
+                pass_with(dir, FACTORY_MANIFEST, &mut |m, n, b| {
                     let placed = m.place_raw(n, b);
                     count += 1;
                     if count == 1 {
                         a_inside.send(()).unwrap();
+                        // Unlocked, B scans now (seeing one file) and reaches its first
+                        // placement; locked, B waits for A's whole pass and this times out.
+                        let _ = b_scanned.recv_timeout(Duration::from_millis(500));
                     }
                     if count == total {
                         a_placed_all.send(()).unwrap();
-                        wait_for(&deleted);
+                        wait_for(deleted);
                     }
                     placed
                 })
             });
             inside.recv_timeout(Duration::from_secs(10)).unwrap();
             let b = scope.spawn(|| {
-                pass_with(&dir, FACTORY_MANIFEST, &mut |m, n, b| {
-                    wait_for(&deleted);
+                pass_with(dir, FACTORY_MANIFEST, &mut |m, n, b| {
+                    let _ = b_placing.send(());
+                    wait_for(deleted);
                     m.place_raw(n, b)
                 })
             });
@@ -797,10 +826,10 @@ mod tests {
         });
 
         assert!(
-            !files_by_name(&dir).contains_key("Crunch"),
+            !files_by_name(dir).contains_key("Crunch"),
             "re-created after a delete"
         );
-        assert_eq!(recorded(&dir), manifest_names());
+        assert_eq!(recorded(dir), manifest_names());
     }
 
     fn unsupported(_: &File) -> io::Result<()> {
