@@ -260,7 +260,6 @@ impl AmplifierApp {
             Message::Hotkey(HotkeyMessage::ConfirmMapping | HotkeyMessage::RemoveMapping(_))
         );
 
-        let is_preset_delete = matches!(message, Message::Preset(PresetMessage::Delete(_)));
         let is_meter_tick = matches!(message, Message::PeakMeterUpdate);
 
         // Clone preset name for persistence if needed
@@ -354,11 +353,9 @@ impl AmplifierApp {
             self.save_settings();
         }
 
-        if is_preset_delete && let Some(deleted_name) = deleted_preset_name {
-            self.settings.collapsed_stages.remove(&deleted_name);
-            if self.settings.selected_preset == Some(deleted_name) {
-                self.settings.selected_preset = None;
-            }
+        if let Some(deleted) = deleted_preset_name
+            && settle_delete(&mut self.settings, &self.shared.preset_handler, &deleted)
+        {
             self.save_settings();
         }
 
@@ -771,6 +768,18 @@ impl<H: SettingsHost> SettingsHost for Rescans<H> {
     fn open_folder(&mut self, path: &str) {
         self.host.open_folder(path);
     }
+}
+
+/// After a Delete: a preset still listed was not deleted, so settings stay as they are (SS-8);
+/// one that is gone loses its collapse state and the selection follows the bar (TB-15).
+/// Returns whether `settings` changed.
+fn settle_delete(settings: &mut Settings, presets: &PresetHandler, deleted: &str) -> bool {
+    if presets.get_preset_by_name(deleted).is_some() {
+        return false;
+    }
+    settings.collapsed_stages.remove(deleted);
+    settings.selected_preset = presets.selected_preset_name().map(str::to_owned);
+    true
 }
 
 /// Whether `message` closes Settings with something still unsaved (SE-9): Close (also Esc and
@@ -1479,5 +1488,77 @@ mod tests {
         let _ = handler.handle(SettingsMessage::Close, &mut settings, &mut host);
         report_rescan(&mut idle.status, host.result);
         assert_eq!(slot_line(&idle), None, "no rescan, no line");
+    }
+
+    /// Presets "A", "B", "C" saved in `dir`, "B" selected, and settings to match.
+    fn deleting_setup(dir: &std::path::Path) -> (SharedApp<NullBackend>, Settings) {
+        use rustortion_core::preset::{Manager, Preset, SaveMode};
+        let mut manager = Manager::new(dir).unwrap();
+        for name in ["A", "B", "C"] {
+            let preset = Preset {
+                name: name.to_owned(),
+                ..Preset::default()
+            };
+            manager.save_preset(&preset, SaveMode::New).unwrap();
+        }
+        let mut app = shared_with_k_mapped();
+        app.preset_handler = PresetHandler::new(dir).unwrap();
+        let _ = app.update(Message::Preset(PresetMessage::Select("B".to_owned())));
+        let mut settings = Settings {
+            selected_preset: Some("B".to_owned()),
+            ..Settings::default()
+        };
+        settings.collapsed_stages.insert("B".to_owned(), vec![true]);
+        settings
+            .collapsed_stages
+            .insert("C".to_owned(), vec![false, true]);
+        (app, settings)
+    }
+
+    /// TB-15: a delete that worked stores the preset the bar moved to, so a restart opens it
+    /// with its own collapse state; the deleted preset's state goes.
+    #[test]
+    fn a_delete_stores_the_preset_the_bar_moved_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut settings) = deleting_setup(dir.path());
+        let _ = app.update(Message::Preset(PresetMessage::Delete("B".to_owned())));
+        assert_eq!(app.preset_handler.selected_preset_name(), Some("C"));
+
+        assert!(settle_delete(&mut settings, &app.preset_handler, "B"));
+        assert_eq!(settings.selected_preset.as_deref(), Some("C"));
+        assert!(!settings.collapsed_stages.contains_key("B"));
+        assert_eq!(settings.collapsed_stages["C"], [false, true]);
+    }
+
+    /// SS-8: a failed delete keeps the selection on screen, so settings keep it too.
+    /// (A file already gone counts as deleted, so the failure is a folder in its place.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_delete_leaves_the_settings_alone() {
+        use rustortion_core::preset::Preset;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut settings) = deleting_setup(dir.path());
+        let file = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                serde_json::from_slice::<Preset>(&std::fs::read(path).unwrap())
+                    .is_ok_and(|preset| preset.name == "B")
+            })
+            .unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let before = (
+            settings.selected_preset.clone(),
+            settings.collapsed_stages.clone(),
+        );
+        let _ = app.update(Message::Preset(PresetMessage::Delete("B".to_owned())));
+        assert_eq!(app.preset_handler.selected_preset_name(), Some("B"));
+
+        assert!(!settle_delete(&mut settings, &app.preset_handler, "B"));
+        assert_eq!(
+            (settings.selected_preset, settings.collapsed_stages),
+            before
+        );
     }
 }
