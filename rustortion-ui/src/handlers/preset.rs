@@ -7,7 +7,7 @@ use std::path::Path;
 use crate::components::preset_bar::PresetBar;
 use crate::messages::Message;
 use crate::stages::StageConfig;
-use rustortion_core::preset::{InputFilterConfig, Manager, Preset};
+use rustortion_core::preset::{InputFilterConfig, Manager, Preset, SaveError, SaveMode};
 
 pub struct PresetHandler {
     available_presets: Vec<String>,
@@ -87,22 +87,24 @@ impl PresetHandler {
                     // Saves are destructive and not undoable, so ask before
                     // clobbering someone else's preset. `Update` is exempt:
                     // overwriting the selected preset is the whole point.
+                    // The pre-check spares a disk write; the manager rescans anyway and
+                    // reports a name another instance saved meanwhile as `NameTaken`.
                     if self.preset_manager.preset_exists(&name) {
                         self.preset_bar.show_overwrite_confirmation(name);
                     } else {
-                        self.save_preset(&snapshot(&name));
+                        self.save_preset(&snapshot(&name), SaveMode::New);
                     }
                 }
             }
             PresetMessage::SaveConfirmed(name) => {
                 debug!("Overwriting preset... {name}");
                 if !name.trim().is_empty() {
-                    self.save_preset(&snapshot(&name));
+                    self.save_preset(&snapshot(&name), SaveMode::ConfirmedOverwrite);
                 }
             }
             PresetMessage::Update => {
                 if let Some(name) = self.selected_preset.clone() {
-                    self.save_preset(&snapshot(&name));
+                    self.save_preset(&snapshot(&name), SaveMode::Update);
                 }
             }
             PresetMessage::Delete(preset_name) => {
@@ -191,15 +193,22 @@ impl PresetHandler {
         }
     }
 
-    fn save_preset(&mut self, preset: &Preset) {
+    fn save_preset(&mut self, preset: &Preset, mode: SaveMode) {
         let name = &preset.name;
-        match self.preset_manager.save_preset(preset) {
+        match self.preset_manager.save_preset(preset, mode) {
             Ok(()) => {
                 debug!("Saved preset: {name}");
                 self.selected_preset = Some(name.clone());
                 self.preset_bar.show_save_input(false);
 
                 self.available_presets = preset_names(&self.preset_manager);
+            }
+            // Another instance saved this name, or changed the file, since we loaded:
+            // ask, and Yes sends `SaveConfirmed`. The folder changed, so refresh the list.
+            Err(SaveError::NameTaken | SaveError::ChangedElsewhere) => {
+                debug!("Preset {name} changed on disk; asking before overwriting");
+                self.available_presets = preset_names(&self.preset_manager);
+                self.preset_bar.show_overwrite_confirmation(name.clone());
             }
             Err(e) => error!("Failed to save preset: {e}"),
         }
@@ -412,5 +421,89 @@ mod tests {
             Some(true),
             "nothing written before Yes"
         );
+    }
+
+    fn rig_with_ir(enabled: bool) -> Preset {
+        Preset {
+            name: "Rig".to_owned(),
+            ir_enabled: Some(enabled),
+            ..Preset::default()
+        }
+    }
+
+    /// How many preset files in `dir` carry `name`.
+    fn files_named(dir: &ScratchDir, name: &str) -> usize {
+        std::fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().and_then(|s| s.to_str()) == Some("json"))
+            .filter(|path| {
+                serde_json::from_slice::<Preset>(&std::fs::read(path).unwrap())
+                    .is_ok_and(|preset| preset.name == name)
+            })
+            .count()
+    }
+
+    /// A name another instance saved after this handler loaded raises the
+    /// overwrite prompt instead of a second file or an error.
+    #[test]
+    fn save_of_a_name_saved_elsewhere_raises_the_prompt() {
+        let dir = ScratchDir::new("saved-elsewhere");
+        let mut handler = PresetHandler::new(&dir.0).unwrap();
+
+        let mut other = Manager::new(&dir.0).unwrap();
+        other
+            .save_preset(&rig_with_ir(false), SaveMode::New)
+            .unwrap();
+
+        type_name(&mut handler, "Rig");
+        save(&mut handler, PresetMessage::Save("Rig".to_owned()), false);
+
+        assert!(handler.is_overwrite_confirmation_visible());
+        assert_eq!(files_named(&dir, "Rig"), 1, "a second file was written");
+        assert_eq!(
+            stored_ir_enabled(&dir, "Rig"),
+            Some(false),
+            "overwritten without asking"
+        );
+        assert_eq!(handler.selected_preset_name(), None);
+        assert!(handler.get_available_presets().contains(&"Rig".to_owned()));
+
+        save(
+            &mut handler,
+            PresetMessage::SaveConfirmed("Rig".to_owned()),
+            false,
+        );
+        assert_eq!(stored_ir_enabled(&dir, "Rig"), Some(true));
+        assert_eq!(files_named(&dir, "Rig"), 1);
+    }
+
+    /// `Update` after another instance changed the file asks before overwriting it.
+    #[test]
+    fn update_after_an_outside_change_raises_the_prompt() {
+        let dir = ScratchDir::new("changed-elsewhere");
+        let mut handler = PresetHandler::new(&dir.0).unwrap();
+        save(&mut handler, PresetMessage::Save("Rig".to_owned()), false);
+        assert_eq!(handler.selected_preset_name(), Some("Rig"));
+
+        let mut other = Manager::new(&dir.0).unwrap();
+        other
+            .save_preset(&rig_with_ir(false), SaveMode::Update)
+            .unwrap();
+
+        save(&mut handler, PresetMessage::Update, false);
+        assert!(handler.is_overwrite_confirmation_visible());
+        assert_eq!(
+            stored_ir_enabled(&dir, "Rig"),
+            Some(false),
+            "outside change lost"
+        );
+
+        save(
+            &mut handler,
+            PresetMessage::SaveConfirmed("Rig".to_owned()),
+            false,
+        );
+        assert_eq!(stored_ir_enabled(&dir, "Rig"), Some(true));
     }
 }

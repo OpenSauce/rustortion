@@ -1,12 +1,13 @@
 use serde::{Deserialize, Serialize};
 
+mod atomic;
 pub mod manager;
 pub mod stage_config;
 
 use crate::amp::stages::common::finite_or;
 use crate::ir::cabinet::DEFAULT_IR_GAIN;
 
-pub use manager::Manager;
+pub use manager::{Manager, SaveError, SaveMode};
 pub use stage_config::{StageCategory, StageConfig, StageType};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -206,7 +207,7 @@ mod tests {
 
         let mut manager = Manager::new(dir.path()).unwrap();
         let preset = manager.get_preset_by_name("Legacy").unwrap().clone();
-        manager.save_preset(&preset).unwrap();
+        manager.save_preset(&preset, SaveMode::Update).unwrap();
 
         assert_eq!(std::fs::read_to_string(&path).unwrap(), LEGACY_FILE);
     }
