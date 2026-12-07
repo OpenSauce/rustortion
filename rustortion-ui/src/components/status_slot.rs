@@ -23,7 +23,7 @@ const WITH_ACTION_FOR: Duration = Duration::from_secs(8);
 /// The slot's height: the × cell, centred on the tab words' line (SS-1).
 const SLOT_HEIGHT: f32 = TARGET_CELL;
 const LINE_HEIGHT: f32 = 16.0;
-/// Space between the text and its action word's ink (SS-6); the button's padding is part of it.
+/// Space between the text and its action word's box (SS-6); the ghost hover shows the box.
 const ACTION_GAP: f32 = 8.0;
 
 /// What a reported line is (SS-2). Hints do not go through [`StatusSlot::report`].
@@ -322,7 +322,7 @@ pub fn view(slot: &StatusSlot, bar: BarState) -> Element<'_, Message> {
     line = line.push(tip(words, full, tooltip::Position::Bottom));
 
     if let Some(action) = action {
-        line = line.push(Space::new().width(ACTION_GAP - SPACE_S)).push(
+        line = line.push(Space::new().width(ACTION_GAP)).push(
             button(meta_text(action.label.as_ref()).wrapping(Wrapping::None))
                 .padding([SPACE_XXS, SPACE_S])
                 .style(theme::confirm_button)
