@@ -3,11 +3,24 @@ use iced::{Color, Element, Length, Theme};
 
 use crate::components::widgets::common::{SPACING_NORMAL, TEXT_SIZE_INFO};
 use crate::messages::Message;
-use crate::theme::{self, METER_HEIGHT, Palette, TYPE_META};
+use crate::theme::{self, HEADER_LABEL_COLUMN, METER_HEIGHT, Palette, TYPE_META};
 use crate::tr;
 use rustortion_core::audio::peak_meter::PeakMeterInfo;
 
 const METER_WIDTH: f32 = 200.0;
+
+/// A label drawn in a label column loses its trailing colon (§L).
+pub fn without_colon(label: &str) -> &str {
+    label.trim_end_matches([':', '\u{ff1a}'])
+}
+
+/// "Output" / "Preset" in the top bar's label column (T-1).
+pub fn header_label(label: &str) -> iced::widget::Text<'_> {
+    text(without_colon(label))
+        .width(HEADER_LABEL_COLUMN)
+        .wrapping(iced::widget::text::Wrapping::None)
+        .style(theme::text_label)
+}
 
 /// Which semantic colour a reading takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,10 +102,7 @@ impl PeakMeterDisplay {
         .height(Length::Fixed(METER_HEIGHT))
         .style(theme::track);
 
-        row![
-            text(tr!(output))
-                .width(Length::Fixed(50.0))
-                .style(theme::text_label),
+        let readout = row![
             meter,
             text(db_text)
                 .size(TYPE_META)
@@ -107,8 +117,12 @@ impl PeakMeterDisplay {
             status_text,
         ]
         .spacing(SPACING_NORMAL)
-        .align_y(iced::Alignment::Center)
-        .into()
+        .align_y(iced::Alignment::Center);
+
+        // T-1: the label column ends where the meter starts (74).
+        row![header_label(tr!(output)), readout]
+            .align_y(iced::Alignment::Center)
+            .into()
     }
 
     pub fn view_status(&self) -> Element<'_, Message> {
@@ -144,5 +158,18 @@ impl PeakMeterDisplay {
         .spacing(SPACING_NORMAL)
         .align_y(iced::Alignment::Center)
         .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_labels_lose_their_trailing_colon() {
+        assert_eq!(without_colon("Output:"), "Output");
+        assert_eq!(without_colon("预设:"), "预设");
+        assert_eq!(without_colon("输出\u{ff1a}"), "输出");
+        assert_eq!(without_colon("Preset"), "Preset");
     }
 }

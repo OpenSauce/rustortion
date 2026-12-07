@@ -15,8 +15,8 @@ use crate::components::peak_meter::PeakMeterDisplay;
 use crate::components::pitch_shift_control::{ENGINE_PICK_WIDTH, PitchShiftControl};
 use crate::components::settings_sheet;
 use crate::components::widgets::common::{
-    HEADER_LEAD, SPACING_NORMAL, SPACING_TIGHT, StageViewState, TAB_BUTTON_PADDING, TEXT_SIZE_TAB,
-    labeled_row, section, styled_pick_list, text_button,
+    HEADER_LEAD, SPACING_NORMAL, StageViewState, TAB_BUTTON_PADDING, TEXT_BUTTON_PADDING,
+    TEXT_SIZE_TAB, labeled_row, section, styled_pick_list, text_button,
 };
 use crate::font::HEAD_FONT;
 use crate::handlers::hotkey::HotkeyHandler;
@@ -29,8 +29,8 @@ use crate::stages::{
 };
 use crate::tabs::Tab;
 use crate::theme::{
-    self, ColorTheme, GLYPH_SIZE, GUTTER, ICON_CELL, ROW_GAP, SCROLLBAR_INSET, SCROLLBAR_WIDTH,
-    SPACE_S, SPACE_XS, STAGE_GAP,
+    self, COLUMN_MAX, ColorTheme, GLYPH_SIZE, GUTTER, ICON_CELL, ROW_GAP, SCROLLBAR_INSET,
+    SCROLLBAR_WIDTH, SPACE_L, SPACE_S, SPACE_XS, STAGE_GAP, TAB_GAP, TOP_ROW_HEIGHT,
 };
 pub use crate::theme::{tab_active as tab_button_active, tab_inactive as tab_button_inactive};
 use crate::tr;
@@ -86,6 +86,37 @@ fn on_list_edge<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Mes
             ..Padding::ZERO
         })
         .into()
+}
+
+/// `content` whose last word button ends on the list edge, its padding past it (T-2).
+fn on_word_edge<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(content)
+        .width(Length::Fill)
+        .padding(Padding {
+            right: RIGHT_OF_LIST - TEXT_BUTTON_PADDING[1],
+            ..Padding::ZERO
+        })
+        .into()
+}
+
+/// The one content column: the window less its gutters, at most [`COLUMN_MAX`], centred
+/// (W-1, F-4). The right padding is the scrollbar's inset, so the cap adds the rest.
+fn content_column<'a>(main: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(
+        container(main)
+            .width(Length::Fill)
+            .max_width(COLUMN_MAX + RIGHT_OF_LIST)
+            .height(Length::Fill),
+    )
+    .center_x(Length::Fill)
+    .height(Length::Fill)
+    .padding(Padding {
+        top: GUTTER,
+        right: SCROLLBAR_INSET,
+        bottom: GUTTER,
+        left: GUTTER,
+    })
+    .into()
 }
 
 /// A tab's scrolling list: 4 px thumb in the gutter, no track. The scrollbar floats over the
@@ -432,7 +463,6 @@ impl<B: ParamBackend> SharedApp<B> {
     /// Main content view (header, preset bar, tab bar, tab content, footer).
     /// Does NOT include dialog overlays — those are added by the outer shell.
     pub fn view(&self) -> Element<'_, Message> {
-        let header = self.view_header();
         let tab_bar = self.view_tab_bar();
         let tab_content = match self.active_tab {
             Tab::Amp => self.view_amp_tab(),
@@ -441,44 +471,64 @@ impl<B: ParamBackend> SharedApp<B> {
             Tab::Io => self.view_io_tab(),
             Tab::Nam => self.view_nam_tab(),
         };
-        let signal_minimap =
-            minimap::view(&self.stages, &self.input_filter_config, self.active_tab);
-        let mut footer = row![].align_y(Alignment::Center);
-        if self.backend.capabilities().has_peak_meter {
-            footer = footer.push(self.peak_meter_display.view_status());
-        }
-        footer = footer.push(signal_minimap);
+        let footer = self.view_footer();
 
-        let mut preset_row = row![
-            self.preset_handler
-                .view(!self.backend.capabilities().has_preset_management)
-        ]
-        .align_y(Alignment::Center);
+        let caps = self.backend.capabilities();
+        let mut preset_row = row![self.preset_handler.view(!caps.has_preset_management)]
+            .height(TOP_ROW_HEIGHT)
+            .align_y(Alignment::Center);
         if let Some(glyph) = self.settings_glyph() {
             preset_row = preset_row.push(glyph);
         }
 
-        // The right padding is the scrollbar's inset; rows outside lists add the rest.
-        let main = column![
-            on_list_edge(header),
-            on_list_edge(preset_row),
-            on_list_edge(tab_bar),
-            tab_content,
-            on_list_edge(footer),
-        ]
-        .spacing(SPACING_NORMAL)
-        .padding(Padding {
-            top: GUTTER,
-            right: SCROLLBAR_INSET,
-            bottom: GUTTER,
-            left: GUTTER,
-        });
-
-        if self.show_settings {
-            settings_sheet::over(main, self.theme)
-        } else {
-            main.into()
+        // The plugin has no meter row (T-4), so its preset row starts on the top gutter.
+        let has_header = caps.has_peak_meter
+            || caps.has_midi_config
+            || caps.has_tuner
+            || caps.has_settings_dialog
+            || caps.has_recorder;
+        let mut main = column![].spacing(SPACING_NORMAL);
+        if has_header {
+            main = main.push(on_word_edge(self.view_header()));
         }
+        let main = main
+            // The last word, or the ⚙ glyph, ends on the edge; its cell padding runs past it.
+            .push(on_word_edge(preset_row))
+            .push(on_list_edge(tab_bar))
+            .push(tab_content)
+            .push(on_list_edge(footer));
+
+        let root = content_column(main);
+        if self.show_settings {
+            settings_sheet::over(root, self.theme)
+        } else {
+            root
+        }
+    }
+
+    /// The chain from the left edge; the readouts on the first line's right end (W-6, T-8).
+    fn view_footer(&self) -> Element<'_, Message> {
+        let model_rate = |key: &str| {
+            rustortion_core::nam::registry::get(key).map(|m| m.expected_sample_rate() as u32)
+        };
+        let chain = minimap::view(&minimap::ChainFacts {
+            stages: &self.stages,
+            input_filters: &self.input_filter_config,
+            active_tab: self.active_tab,
+            engine_rate: self.backend.sample_rate() * self.backend.oversampling_factor(),
+            model_rate: &model_rate,
+            ir_loaded: self.ir_cabinet_control.get_selected_ir().is_some(),
+            ir_bypassed: self.ir_cabinet_control.is_bypassed(),
+        });
+        let mut footer = row![chain].spacing(SPACE_L).align_y(Alignment::Start);
+        if self.backend.capabilities().has_peak_meter {
+            footer = footer.push(
+                container(self.peak_meter_display.view_status())
+                    .height(minimap::CHAIN_LINE)
+                    .align_y(Alignment::Center),
+            );
+        }
+        footer.into()
     }
 
     /// The ⚙ at the end of the preset row, for a shell with no Settings button (P-3).
@@ -489,7 +539,10 @@ impl<B: ParamBackend> SharedApp<B> {
     fn view_header(&self) -> Element<'_, Message> {
         let caps = self.backend.capabilities();
 
-        let mut header_row = row![].spacing(SPACE_XS).align_y(Alignment::Center);
+        let mut header_row = row![]
+            .spacing(SPACE_XS)
+            .height(TOP_ROW_HEIGHT)
+            .align_y(Alignment::Center);
 
         if caps.has_peak_meter {
             header_row = header_row.push(self.peak_meter_display.view());
@@ -537,14 +590,20 @@ impl<B: ParamBackend> SharedApp<B> {
                 .align_y(Alignment::Center);
             header_row = header_row.push(text_button(content, Some(message)));
             if self.is_recording {
-                header_row = header_row.push(text(tr!(recording)).style(theme::text_danger));
+                // Plain words, so pad back the overhang a last word button would carry.
+                header_row = header_row.push(
+                    container(text(tr!(recording)).style(theme::text_danger)).padding(Padding {
+                        right: TEXT_BUTTON_PADDING[1],
+                        ..Padding::ZERO
+                    }),
+                );
             }
         }
 
         header_row.into()
     }
 
-    /// Tabs as 12 px SemiBold capitals over a 2 px underline, on a hairline (H-3, H-11).
+    /// Tabs as 12 px SemiBold capitals over a 2 px underline, on a hairline (H-3, H-11, T-5).
     fn view_tab_bar(&self) -> Element<'_, Message> {
         // Word line, gap, underline: 4 + 16 + 4 + 2 = the 26 px row (RL-2 T-5).
         const TAB_LINE_HEIGHT: f32 = 16.0;
@@ -558,7 +617,7 @@ impl<B: ParamBackend> SharedApp<B> {
             (Tab::Cabinet, tr!(tab_cabinet)),
         ];
 
-        let mut tab_row = row![].spacing(SPACING_TIGHT);
+        let mut tab_row = row![];
 
         for (tab, label) in tabs {
             let is_active = self.active_tab == tab;
@@ -581,9 +640,12 @@ impl<B: ParamBackend> SharedApp<B> {
             .width(Length::Shrink);
             let btn = button(word)
                 .on_press(Message::TabSelected(tab))
+                // T-5: the gap to the next word is this word's padding, so it is in its hit area.
                 .padding(Padding {
+                    top: TAB_BUTTON_PADDING[0],
+                    right: TAB_GAP,
                     bottom: 0.0,
-                    ..Padding::from(TAB_BUTTON_PADDING)
+                    left: 0.0,
                 })
                 .style(if is_active {
                     tab_button_active
@@ -598,14 +660,8 @@ impl<B: ParamBackend> SharedApp<B> {
             space().height(TAB_ROW_HEIGHT - theme::HAIRLINE),
             rule::horizontal(theme::HAIRLINE).style(theme::hairline),
         ];
-        stack![
-            hairline,
-            container(tab_row)
-                .width(Length::Fill)
-                .center_x(Length::Fill)
-        ]
-        .width(Length::Fill)
-        .into()
+        // W-6: left-aligned on the column edge, like the labels and the chain.
+        stack![hairline, tab_row].width(Length::Fill).into()
     }
 
     fn view_amp_tab(&self) -> Element<'_, Message> {

@@ -38,6 +38,14 @@ pub const TITLE_EDGE: f32 = 74.0;
 pub const LABEL_COLUMN: f32 = 144.0;
 /// The narrower label column of a pane beside a list (the NAM stage pane, N-7).
 pub const PANE_LABEL_COLUMN: f32 = 96.0;
+/// The widest the content column grows; wider windows centre it (W-1).
+pub const COLUMN_MAX: f32 = 1040.0;
+/// "Output" / "Preset": the meter and the preset pick list both start at 74 (T-1).
+pub const HEADER_LABEL_COLUMN: f32 = 54.0;
+/// Between two tab words; the gap is part of the left word's hit area (T-5).
+pub const TAB_GAP: f32 = 22.0;
+/// A top-bar row, in both shells: a word button's height (G-5: rows 20–45 and 55–80).
+pub const TOP_ROW_HEIGHT: f32 = 25.0;
 /// End of a slider to the right edge of its value: 697 → 773.
 pub const VALUE_COLUMN: f32 = 76.0;
 
@@ -1164,6 +1172,13 @@ mod tests {
     }
 
     #[test]
+    fn the_meter_and_preset_list_start_on_the_title_edge() {
+        // T-1: both start at 74 at any width (and, 200 wide, end at 274).
+        assert!((GUTTER + HEADER_LABEL_COLUMN - 74.0).abs() < f32::EPSILON);
+        assert!((GUTTER + HEADER_LABEL_COLUMN - TITLE_EDGE).abs() < f32::EPSILON);
+    }
+
+    #[test]
     fn hierarchy_tokens_are_the_h13_values() {
         for (token, expected) in [
             (TYPE_HEAD, 14.0),
@@ -1172,6 +1187,9 @@ mod tests {
             (STAGE_GAP, 16.0),
             (METER_HEIGHT, 6.0),
             (BODY_INSET, 7.0),
+            (COLUMN_MAX, 1040.0),
+            (HEADER_LABEL_COLUMN, 54.0),
+            (TAB_GAP, 22.0),
         ] {
             assert!(
                 (token - expected).abs() < f32::EPSILON,

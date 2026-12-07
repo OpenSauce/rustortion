@@ -1,13 +1,18 @@
-use iced::widget::{Button, button, container, row, space, text, text_input};
+use iced::widget::{Button, button, row, space, text, text_input};
 use iced::{Alignment, Element, Length, Task};
 
+use crate::components::peak_meter::header_label;
 use crate::components::widgets::common::{
-    BORDER_RADIUS_CARD, PADDING_NORMAL, SPACING_NORMAL, SPACING_TIGHT, TEXT_BUTTON_PADDING,
-    styled_pick_list,
+    SPACING_NORMAL, SPACING_TIGHT, TEXT_BUTTON_PADDING, styled_pick_list,
 };
 use crate::messages::{Message, PresetGuiMessage, PresetMessage};
 use crate::theme;
 use crate::tr;
+
+/// As wide as the meter above it (T-1).
+const PRESET_LIST_WIDTH: f32 = 200.0;
+/// The save prompt's name field (D-9).
+const NAME_FIELD_WIDTH: f32 = 150.0;
 
 /// A word button with no background at rest.
 fn word(label: &'static str) -> Button<'static, Message> {
@@ -92,89 +97,59 @@ impl PresetBar {
         self.overwrite_target.clear();
     }
 
+    /// The preset row; the save and overwrite prompts are states of it (D-9).
     pub fn view(
         &self,
         selected_preset: Option<String>,
         available_presets: Vec<String>,
         read_only: bool,
     ) -> Element<'static, Message> {
+        // T-1: the pick list starts on 74, like the meter above it.
         let preset_selector = row![
-            text(tr!(preset))
-                .width(Length::Fixed(80.0))
-                .style(theme::text_label),
+            header_label(tr!(preset)),
             styled_pick_list(available_presets, selected_preset.clone(), |p| {
                 PresetMessage::Select(p).into()
             })
             .font(crate::font::HEAD_FONT)
-            .width(Length::Fixed(200.0)),
+            .width(Length::Fixed(PRESET_LIST_WIDTH)),
         ]
-        .spacing(SPACING_NORMAL)
         .align_y(Alignment::Center);
 
+        // T-4: the plugin's row is the pick list alone (the shell adds its ⚙).
         if read_only {
-            return container(
-                row![preset_selector,]
-                    .spacing(SPACING_NORMAL)
-                    .align_y(Alignment::Center)
-                    .width(Length::Fill),
-            )
-            .padding(PADDING_NORMAL)
-            .style(|theme: &iced::Theme| {
-                container::Style::default()
-                    .background(theme.palette().background)
-                    .border(iced::Border::default().rounded(BORDER_RADIUS_CARD))
-            })
-            .into();
+            return row![preset_selector, space::horizontal()]
+                .align_y(Alignment::Center)
+                .into();
         }
 
-        if self.show_overwrite_confirmation {
-            let confirmation_controls = row![
+        let controls = if self.show_overwrite_confirmation {
+            row![
                 text(format!(
                     "{} '{}'?",
                     tr!(overwrite_preset),
                     self.overwrite_target
                 )),
                 word(tr!(yes))
-                    .on_press(PresetMessage::Gui(PresetGuiMessage::ConfirmOverwrite).into()),
+                    .on_press(PresetMessage::Gui(PresetGuiMessage::ConfirmOverwrite).into())
+                    .style(theme::danger_button),
                 word(tr!(no))
                     .on_press(PresetMessage::Gui(PresetGuiMessage::CancelOverwrite).into()),
             ]
-            .spacing(SPACING_TIGHT)
-            .align_y(Alignment::Center);
-
-            return container(
-                row![preset_selector, space::horizontal(), confirmation_controls,]
-                    .spacing(SPACING_NORMAL)
-                    .align_y(Alignment::Center)
-                    .width(Length::Fill),
-            )
-            .padding(PADDING_NORMAL)
-            .style(|theme: &iced::Theme| {
-                container::Style::default()
-                    .background(theme.palette().background)
-                    .border(iced::Border::default().rounded(BORDER_RADIUS_CARD))
-            })
-            .into();
-        }
-
-        let save_controls = if self.show_save_input {
+        } else if self.show_save_input {
             row![
                 text_input(tr!(preset_name_placeholder), &self.preset_name_input)
                     .on_input(|p| PresetMessage::Gui(PresetGuiMessage::NameChanged(p)).into())
                     .style(theme::text_input)
-                    .width(Length::Fixed(150.0)),
+                    .width(Length::Fixed(NAME_FIELD_WIDTH)),
                 word(tr!(save))
                     .on_press(PresetMessage::Save(self.preset_name_input.clone()).into())
                     .style(theme::confirm_button),
                 word(tr!(cancel)).on_press(PresetMessage::Gui(PresetGuiMessage::CancelSave).into()),
             ]
-            .spacing(SPACING_TIGHT)
-            .align_y(Alignment::Center)
         } else {
             let mut controls = row![
                 word(tr!(save_as)).on_press(PresetMessage::Gui(PresetGuiMessage::ShowSave).into()),
             ];
-
             if let Some(ref preset_name) = selected_preset {
                 controls = controls
                     .push(word(tr!(update)).on_press(PresetMessage::Update.into()))
@@ -184,21 +159,17 @@ impl PresetBar {
                             .style(theme::danger_button),
                     );
             }
-
-            controls.spacing(SPACING_TIGHT).align_y(Alignment::Center)
+            controls
         };
 
-        container(
-            row![preset_selector, space::horizontal(), save_controls,]
-                .spacing(SPACING_NORMAL)
-                .align_y(Alignment::Center)
-                .width(Length::Fill),
-        )
-        .style(|theme: &iced::Theme| {
-            container::Style::default()
-                .background(theme.palette().background)
-                .border(iced::Border::default().rounded(BORDER_RADIUS_CARD))
-        })
+        row![
+            preset_selector,
+            space::horizontal(),
+            controls.spacing(SPACING_TIGHT).align_y(Alignment::Center),
+        ]
+        .spacing(SPACING_NORMAL)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
         .into()
     }
 }

@@ -199,6 +199,29 @@ pub fn all() -> Vec<Scene> {
                 ]
             },
         ),
+        // W-1: wider than 1080, so the column stops at 1040 and centres (330–1370).
+        Scene::new(
+            "standalone-amp-1700x800",
+            Standalone,
+            (1700.0, 800.0),
+            || tab(Tab::Amp),
+        ),
+        // T-6 … T-8: 24 chain blocks wrap to a second line at 800; bypassed, warning, dim CAB.
+        Scene::new(
+            "standalone-chain-wrap-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || {
+                vec![
+                    Message::SetStages(long_chain()),
+                    Message::TabSelected(Tab::Amp),
+                    Message::ToggleStageBypass(1),
+                    Message::ToggleStageBypass(11),
+                    Message::ToggleStageBypass(15),
+                    Message::IrBypassed(true),
+                ]
+            },
+        ),
         // The same state in the Rail palette, to prove the switch (and to compare with DS-1).
         Scene::new(
             "standalone-amp-rail-800x600",
@@ -395,6 +418,40 @@ pub fn scene_chain() -> Vec<StageConfig> {
     ]
 }
 
+/// A model name that is not in the scene registry: its NAM block shows the warning colour.
+pub const SCENE_MISSING_NAM_MODEL: &str = "Scene Amps/Not On This Machine";
+
+/// Twenty stages (24 chain blocks with IN, HP/LP, CAB and OUT), amp stages first.
+fn long_chain() -> Vec<StageConfig> {
+    use StageType::{
+        Compressor, Delay, Eq, Level, MultibandSaturator, NoiseGate, PowerAmp, Preamp, Reverb,
+        ToneStack, Tremolo,
+    };
+    let nam = |model: &str| {
+        StageConfig::Nam(NamConfig {
+            model_name: Some(model.to_owned()),
+            ..NamConfig::default()
+        })
+    };
+    let typed = |types: &[StageType]| types.iter().map(|&t| StageConfig::from(t)).collect();
+    let mut chain: Vec<StageConfig> = typed(&[NoiseGate, Preamp]);
+    chain.push(nam(SCENE_NAM_MODEL));
+    chain.extend(typed(&[
+        ToneStack,
+        PowerAmp,
+        Compressor,
+        Preamp,
+        Preamp,
+        MultibandSaturator,
+        Level,
+    ]));
+    chain.push(nam(SCENE_MISSING_NAM_MODEL));
+    chain.extend(typed(&[
+        Level, Eq, Tremolo, Delay, Delay, Reverb, Eq, Tremolo, Reverb,
+    ]));
+    chain
+}
+
 fn scene_presets() -> Vec<Preset> {
     ["Scene Clean", SCENE_PRESET, "Scene Lead", "Scene Bass"]
         .into_iter()
@@ -477,6 +534,8 @@ mod tests {
             ("plugin-nam-1400x900", Shell::Plugin),
             ("standalone-amp-800x600", Shell::Standalone),
             ("standalone-nam-800x600", Shell::Standalone),
+            ("standalone-amp-1700x800", Shell::Standalone),
+            ("standalone-chain-wrap-800x600", Shell::Standalone),
         ] {
             let scene = by_id(id).unwrap_or_else(|| panic!("missing scene {id}"));
             assert_eq!(scene.shell, shell, "{id}");
@@ -579,6 +638,24 @@ mod tests {
         assert_eq!(
             pane_state(&app.stages, focus, registered),
             PaneState::NoStage
+        );
+    }
+
+    #[test]
+    fn the_wrap_scene_has_24_blocks_with_a_missing_model() {
+        let chain = long_chain();
+        assert_eq!(chain.len() + 4, 24);
+        let _ = install_nam_models();
+        assert!(registry::get(SCENE_MISSING_NAM_MODEL).is_none());
+        // Amp stages first, so the chain is in a state the app itself would build.
+        let first_effect = chain
+            .iter()
+            .position(|s| s.category() == crate::stages::StageCategory::Effect)
+            .expect("an effect");
+        assert!(
+            chain[first_effect..]
+                .iter()
+                .all(|s| s.category() == crate::stages::StageCategory::Effect)
         );
     }
 
