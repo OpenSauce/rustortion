@@ -2,8 +2,8 @@
 //! column and word buttons (RL-2 §D-1 … §D-4).
 
 use iced::widget::{
-    Space, button, center, column, container, opaque, pick_list, row, scrollable, space, stack,
-    text,
+    Id, Space, button, center, column, container, mouse_area, opaque, pick_list, row, scrollable,
+    space, stack, text,
 };
 use iced::{Alignment, Element, Length, Padding};
 
@@ -11,7 +11,8 @@ use crate::components::widgets::common::{TEXT_BUTTON_PADDING, column_label};
 use crate::font::{EMBEDDED_FONT, HEAD_FONT};
 use crate::theme::{
     self, DIALOG_LABEL_COLUMN, FIELD_HEIGHT, GLYPH_SIZE, GUTTER, HEADER_HEIGHT, ICON_CELL,
-    ROW_PITCH, SPACE_L, SPACE_M, SPACE_S, SPACE_XS, SPACE_XXS, TYPE_BODY, TYPE_HEAD, TYPE_META,
+    ROW_HEIGHT, ROW_PITCH, SCROLLBAR_WIDTH, SPACE_L, SPACE_M, SPACE_S, SPACE_XS, SPACE_XXS,
+    TYPE_BODY, TYPE_HEAD, TYPE_META,
 };
 use crate::tr;
 
@@ -22,7 +23,7 @@ pub const ROW_INSET: f32 = SPACE_M;
 /// Between two sections of a sheet (D-3).
 pub const SECTION_GAP: f32 = SPACE_L;
 /// A word's text ends on an edge; its button padding runs past it.
-const WORD_PAD: f32 = TEXT_BUTTON_PADDING[1];
+pub const WORD_PAD: f32 = TEXT_BUTTON_PADDING[1];
 /// The title row: a word button's height at the body size.
 const TITLE_ROW_HEIGHT: f32 = 25.0;
 /// A one-line message such as the capture prompt.
@@ -33,6 +34,8 @@ pub const LOG_LINE_HEIGHT: f32 = 16.0;
 const CAPTURE_GAP: f32 = 8.0;
 /// Vertical padding that makes a 13 px pick list [`FIELD_HEIGHT`] tall.
 pub const FIELD_PAD_Y: f32 = (FIELD_HEIGHT - TYPE_BODY * 1.3) / 2.0;
+/// A scrolling body's thumb and the 2 px before it, taken from the sheet's right padding (SE-12).
+const BAR_LANE: f32 = SCROLLBAR_WIDTH + SPACE_XXS;
 
 /// Standard dialog title row: title text + spacer + close button.
 pub fn dialog_title_row<'a, M: Clone + 'a>(title: &'a str, close_msg: M) -> Element<'a, M> {
@@ -51,15 +54,16 @@ pub fn dialog_title_row<'a, M: Clone + 'a>(title: &'a str, close_msg: M) -> Elem
 }
 
 /// `main` under a black 60 % scrim that takes every click, `sheet` centred on it (D-1, D-2).
-pub fn over<'a, M: 'a>(
+/// A click on the scrim sends `close`, which is what Esc does in that sheet (SE-9a).
+pub fn over<'a, M: Clone + 'a>(
     main: impl Into<Element<'a, M>>,
     sheet: impl Into<Element<'a, M>>,
+    close: M,
 ) -> Element<'a, M> {
-    stack![
-        main.into(),
-        opaque(center(sheet).padding(GUTTER).style(theme::scrim))
-    ]
-    .into()
+    // The inner `opaque` keeps clicks inside the sheet from reaching the scrim (F-15a).
+    let scrim =
+        mouse_area(center(opaque(sheet)).padding(GUTTER).style(theme::scrim)).on_press(close);
+    stack![main.into(), opaque(scrim)].into()
 }
 
 /// A word button: Apply, Close, Disconnect. Disabled (and in the disabled colour) without a message.
@@ -123,6 +127,14 @@ pub struct Sheet<'a, M> {
     natural: f32,
     has_list: bool,
     has_flowing: bool,
+    body: Option<Body<'a, M>>,
+}
+
+/// Where the scrolling body starts, and what it reports (F-9).
+struct Body<'a, M> {
+    start: usize,
+    id: Id,
+    on_scroll: Box<dyn Fn(scrollable::Viewport) -> M + 'a>,
 }
 
 impl<'a, M: Clone + 'a> Sheet<'a, M> {
@@ -133,6 +145,7 @@ impl<'a, M: Clone + 'a> Sheet<'a, M> {
             natural: 0.0,
             has_list: false,
             has_flowing: false,
+            body: None,
         };
         // The title row alone reaches the sheet's padding edge, so Close ends on it.
         sheet
@@ -158,7 +171,10 @@ impl<'a, M: Clone + 'a> Sheet<'a, M> {
     /// A part at its own height (wrapping text, the tuner). Only for sheets without a list,
     /// which are as tall as their content anyway.
     pub fn flowing(mut self, part: impl Into<Element<'a, M>>) -> Self {
-        debug_assert!(!self.has_list, "a list would take the slack");
+        debug_assert!(
+            !self.has_list && self.body.is_none(),
+            "a list would take the slack"
+        );
         self.has_flowing = true;
         self.parts.push(
             container(part)
@@ -213,6 +229,12 @@ impl<'a, M: Clone + 'a> Sheet<'a, M> {
         self.part(row, FIELD_HEIGHT)
     }
 
+    /// `label` | a value without a field, on a 20 px body row (the JACK status rows).
+    pub fn text_row(self, label: &'a str, value: impl Into<Element<'a, M>>) -> Self {
+        let row = label_row(label, value).padding([0.0, ROW_INSET]);
+        self.part(row, ROW_HEIGHT)
+    }
+
     /// `label` | `field` | `action`, the action's word ending on the right inset.
     pub fn row_with_action(
         self,
@@ -248,11 +270,30 @@ impl<'a, M: Clone + 'a> Sheet<'a, M> {
         self.part(words, FIELD_HEIGHT)
     }
 
+    /// Every part after this scrolls under the parts before it; the sheet is capped at its
+    /// natural height, so nothing scrolls while the window fits it (SE-2, F-9).
+    pub fn scroll_body(
+        mut self,
+        id: impl Into<Id>,
+        on_scroll: impl Fn(scrollable::Viewport) -> M + 'a,
+    ) -> Self {
+        debug_assert!(
+            !self.has_list && !self.has_flowing && self.body.is_none(),
+            "a scrolling body needs every part at a known height"
+        );
+        self.body = Some(Body {
+            start: self.parts.len(),
+            id: id.into(),
+            on_scroll: Box::new(on_scroll),
+        });
+        self
+    }
+
     /// A list that scrolls, shown whole when it fits and giving up height first when not.
     pub fn list(mut self, list: impl Into<Element<'a, M>>, natural: f32) -> Self {
         // A flowing part has no known height, so the sheet's cap would squeeze the list.
         debug_assert!(
-            !self.has_flowing,
+            !self.has_flowing && self.body.is_none(),
             "a flowing part makes the content height unknown"
         );
         let list = scrollable(list)
@@ -348,7 +389,10 @@ impl<'a, M: Clone + 'a> Sheet<'a, M> {
     }
 
     /// The sheet: window colour, radius 2, shadow, `width` wide, content height (D-1).
-    pub fn into_element(self) -> Element<'a, M> {
+    pub fn into_element(mut self) -> Element<'a, M> {
+        if let Some(body) = self.body.take() {
+            return self.with_scroll_body(body);
+        }
         let body = column(self.parts).width(Length::Fill);
         let padding = Padding {
             right: GUTTER - WORD_PAD,
@@ -373,6 +417,39 @@ impl<'a, M: Clone + 'a> Sheet<'a, M> {
                 .style(theme::sheet)
                 .into()
         }
+    }
+}
+
+impl<'a, M: Clone + 'a> Sheet<'a, M> {
+    /// The pinned parts over a body that scrolls; the thumb floats in the sheet's right
+    /// padding, so bands keep their width whether or not it shows (SE-12).
+    fn with_scroll_body(mut self, body: Body<'a, M>) -> Element<'a, M> {
+        let scrolled: Vec<_> = self.parts.drain(body.start..).collect();
+        let pinned = container(column(self.parts)).padding(Padding {
+            right: BAR_LANE,
+            ..Padding::ZERO
+        });
+        let bar = scrollable::Scrollbar::new()
+            .width(SCROLLBAR_WIDTH)
+            .scroller_width(SCROLLBAR_WIDTH);
+        let scrolled = scrollable(container(column(scrolled)).padding(Padding {
+            right: BAR_LANE,
+            ..Padding::ZERO
+        }))
+        .id(body.id)
+        .on_scroll(body.on_scroll)
+        .direction(scrollable::Direction::Vertical(bar))
+        .style(theme::scrollable)
+        .height(Length::Fill);
+        container(column![pinned, scrolled].width(Length::Fill))
+            .padding(Padding {
+                right: GUTTER - WORD_PAD - BAR_LANE,
+                ..Padding::new(GUTTER)
+            })
+            .width(self.width)
+            .max_height(2.0f32.mul_add(GUTTER, self.natural))
+            .style(theme::sheet)
+            .into()
     }
 }
 

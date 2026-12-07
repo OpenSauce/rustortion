@@ -17,7 +17,9 @@ they are compared with. The other `*-nam-*` scenes are the NAM tab's states: mod
 mismatch, two NAM stages, and no NAM stage with filter text (`plugin-nam-none-900x700`).
 `plugin-settings-900x700` is the plugin's NAM tab with the ⚙ settings sheet (the theme picker) open.
 `standalone-{settings,midi,hotkeys,tuner}-*-rail-800x600` are the standalone's dialogs as sheets over
-the AMP tab (RL-2 §D): Settings matching and mismatching JACK, MIDI idle / learning / captured, Hotkeys
+the AMP tab (RL-2 §D, RL-3 §SE): Settings matching and mismatching JACK, scrolled to the end of its body
+(`Scene::scrolled_to_end` snaps a scrollable before drawing), with an Audio row not applied and 2x
+oversampling against the chain's 48 kHz model, and at 1280×800 where nothing scrolls; MIDI idle / learning / captured, Hotkeys
 with a capture and a preset chosen or not, the Tuner 3 cents sharp. Settings, MIDI and the Tuner keep
 their state in the standalone, so `src/scenes/dialogs.rs` hands their views
 (`components::dialogs::{settings, midi, tuner}`) fixed data. CJK

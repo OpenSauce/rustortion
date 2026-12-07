@@ -31,7 +31,9 @@ use iced::advanced::clipboard;
 use iced::advanced::graphics::text::cosmic_text::fontdb;
 use iced::advanced::graphics::text::font_system;
 use iced::advanced::renderer::{Headless, Style};
+use iced::advanced::widget::{self, operation::scrollable};
 use iced::theme::Base;
+use iced::widget::scrollable::RelativeOffset;
 use iced::{Element, Event, Font, Pixels, Renderer, Size, Theme, mouse, window};
 use iced_test::runtime::UserInterface;
 use iced_test::runtime::user_interface::Cache;
@@ -137,6 +139,7 @@ pub fn render_with(scene: &Scene, fonts: FontSet) -> Result<Rendered, Error> {
         scene.scale,
         scene.default_font(),
         &app.iced_theme(),
+        scene.scrolled_to_end,
     )
 }
 
@@ -190,7 +193,7 @@ pub fn render_element(
     theme: &Theme,
 ) -> Result<Rendered, Error> {
     install_fonts(FontSet::Embedded)?;
-    rasterise(root, size, 1.0, crate::font::EMBEDDED_FONT, theme)
+    rasterise(root, size, 1.0, crate::font::EMBEDDED_FONT, theme, None)
 }
 
 /// The messages `root`, laid out at `size`, publishes for a left press at `at`.
@@ -199,7 +202,7 @@ pub fn press_at(
     size: Size,
     at: iced::Point,
 ) -> Result<Vec<Message>, Error> {
-    pointer_at(root, size, at, false)
+    pointer_at(root, size, at, false, &[])
 }
 
 /// The messages `root` publishes for a left click (press and release) at `at`: what a
@@ -209,7 +212,18 @@ pub fn click_at(
     size: Size,
     at: iced::Point,
 ) -> Result<Vec<Message>, Error> {
-    pointer_at(root, size, at, true)
+    pointer_at(root, size, at, true, &[])
+}
+
+/// The messages `root` publishes for a click at `at` followed by `then` (key presses into
+/// the widget the click focused), all in one pass.
+pub fn click_then(
+    root: Element<'_, Message>,
+    size: Size,
+    at: iced::Point,
+    then: &[Event],
+) -> Result<Vec<Message>, Error> {
+    pointer_at(root, size, at, true, then)
 }
 
 fn pointer_at(
@@ -217,6 +231,7 @@ fn pointer_at(
     size: Size,
     at: iced::Point,
     release: bool,
+    then: &[Event],
 ) -> Result<Vec<Message>, Error> {
     install_fonts(FontSet::Embedded)?;
     let mut renderer = headless(crate::font::EMBEDDED_FONT)?;
@@ -231,6 +246,7 @@ fn pointer_at(
             mouse::Button::Left,
         )));
     }
+    events.extend_from_slice(then);
     let _ = ui.update(
         &events,
         mouse::Cursor::Available(at),
@@ -247,6 +263,7 @@ fn rasterise(
     scale: f32,
     default_font: Font,
     theme: &Theme,
+    scrolled_to_end: Option<&'static str>,
 ) -> Result<Rendered, Error> {
     let mut renderer = headless(default_font)?;
 
@@ -255,6 +272,12 @@ fn rasterise(
     let height = (size.height * scale).round() as u32;
 
     let mut ui = UserInterface::build(root, size, Cache::default(), &mut renderer);
+    if let Some(id) = scrolled_to_end {
+        ui.operate(
+            &renderer,
+            &mut scrollable::snap_to(widget::Id::new(id), RelativeOffset::END.into()),
+        );
+    }
     // One redraw pass before drawing, as `Simulator::snapshot` does, so widgets that lay out
     // on redraw are current. Messages it produces are dropped.
     let mut messages = Vec::new();
@@ -378,6 +401,7 @@ mod tests {
             1.0,
             crate::font::EMBEDDED_FONT,
             &theme,
+            None,
         )
         .expect("render");
         let bg = r.rgba[..4].to_vec();
