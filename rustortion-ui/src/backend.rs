@@ -1,3 +1,4 @@
+use rustortion_core::amp::stages::StageMeter;
 use rustortion_core::audio::peak_meter::PeakMeterInfo;
 use rustortion_core::preset::InputFilterConfig;
 use rustortion_core::preset::stage_config::StageConfig;
@@ -15,6 +16,8 @@ pub struct Capabilities {
     pub has_peak_meter: bool,
     /// Whether the tab row shows the engine's xrun and CPU readouts (TR-3).
     pub has_engine_status: bool,
+    /// Whether [`ParamBackend::take_stage_meters`] can return readings.
+    pub has_stage_meters: bool,
 }
 
 impl Capabilities {
@@ -27,6 +30,7 @@ impl Capabilities {
             has_preset_management: true,
             has_peak_meter: true,
             has_engine_status: true,
+            has_stage_meters: true,
         }
     }
 
@@ -39,6 +43,7 @@ impl Capabilities {
             has_preset_management: false,
             has_peak_meter: false,
             has_engine_status: false,
+            has_stage_meters: true,
         }
     }
 }
@@ -110,5 +115,24 @@ pub trait ParamBackend: Send + Sync + 'static {
     /// Input level after the input trim, if the backend meters it.
     fn get_input_peak_info(&self) -> Option<PeakMeterInfo> {
         None
+    }
+    /// Take every stage reading since the last call into `out`, indexed by chain position, and
+    /// return their generation; `None` (with `out` all `None`) if the chain changed mid-poll.
+    /// Destructive: poll once per tick and share the result with every consumer.
+    fn take_stage_meters(&self, out: &mut [Option<StageMeter>]) -> Option<u32> {
+        out.fill(None);
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Capabilities;
+
+    /// NG-2 note test 17: both hosts publish stage meters.
+    #[test]
+    fn both_hosts_have_stage_meters() {
+        assert!(Capabilities::standalone().has_stage_meters);
+        assert!(Capabilities::plugin().has_stage_meters);
     }
 }

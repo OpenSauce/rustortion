@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use nice_plug::context::gui::GuiContext;
 use nice_plug::prelude::Param;
 use rustortion_core::amp::chain::AmplifierChain;
+use rustortion_core::amp::stages::StageMeter;
 use rustortion_core::audio::engine::EngineHandle;
 use rustortion_core::ir::loader::IrLoader;
 use rustortion_core::preset::InputFilterConfig;
@@ -535,6 +536,11 @@ impl ParamBackend for PluginBackend {
         // Plugin mode does not poll peak meters from the GUI; the DAW
         // provides its own metering.
         None
+    }
+
+    // The slots outlive every engine, so this never takes the engine mutex.
+    fn take_stage_meters(&self, out: &mut [Option<StageMeter>]) -> Option<u32> {
+        self.shared_state.stage_meters.take_into(out)
     }
 
     fn nam_models_dir(&self) -> Option<std::path::PathBuf> {
