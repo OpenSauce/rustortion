@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Rustortion
+GenericName=Guitar Amp Simulator
+Comment=Real-time guitar and bass amp simulator
+Categories=AudioVideo;Audio;
+Icon=io.github.opensauce.rustortion
+StartupWMClass=io.github.opensauce.rustortion
+Terminal=false
+Exec=@EXEC@
+Path=@PATH@

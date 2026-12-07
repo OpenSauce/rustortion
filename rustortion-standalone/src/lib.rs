@@ -39,6 +39,8 @@
 
 pub mod audio;
 pub mod backend;
+#[cfg(target_os = "linux")]
+pub mod desktop_entry;
 pub mod gui;
 pub use rustortion_ui::hotkey;
 pub use rustortion_ui::i18n;
