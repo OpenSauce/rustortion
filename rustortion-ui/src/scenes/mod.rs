@@ -286,6 +286,35 @@ pub fn all() -> Vec<Scene> {
             },
         )
         .with_theme(ColorTheme::Rail),
+        // TH-2: the same state in the two Sauce palettes, for the user to judge.
+        Scene::new(
+            "standalone-amp-sauce-dark-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || {
+                vec![
+                    Message::TabSelected(Tab::Amp),
+                    Message::ToggleStageCollapse(0),
+                    Message::ToggleStageBypass(1),
+                    Message::ToggleStageBypass(2),
+                ]
+            },
+        )
+        .with_theme(ColorTheme::SauceDark),
+        Scene::new(
+            "standalone-amp-sauce-light-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || {
+                vec![
+                    Message::TabSelected(Tab::Amp),
+                    Message::ToggleStageCollapse(0),
+                    Message::ToggleStageBypass(1),
+                    Message::ToggleStageBypass(2),
+                ]
+            },
+        )
+        .with_theme(ColorTheme::SauceLight),
         // NAM states (RL-2 N-8). Bypassed in Rail, to compare with the Rail mockups.
         Scene::new(
             "standalone-nam-bypassed-800x600",
@@ -1280,13 +1309,17 @@ mod tests {
     }
 
     #[test]
-    fn scenes_draw_tokyo_night_except_the_rail_ones() {
+    fn scenes_draw_tokyo_night_unless_their_id_names_another_theme() {
         const RAIL_SCENES: [&str; 2] = [
             "standalone-amp-rail-800x600",
             "standalone-nam-bypassed-800x600",
         ];
         for s in all() {
-            let expected = if RAIL_SCENES.contains(&s.id) || s.id.contains("-rail-") {
+            let expected = if s.id.contains("-sauce-dark-") {
+                ColorTheme::SauceDark
+            } else if s.id.contains("-sauce-light-") {
+                ColorTheme::SauceLight
+            } else if RAIL_SCENES.contains(&s.id) || s.id.contains("-rail-") {
                 ColorTheme::Rail
             } else {
                 ColorTheme::TokyoNight

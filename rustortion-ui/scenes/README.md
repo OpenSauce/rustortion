@@ -13,7 +13,9 @@ step for state no message reaches (the cabinet with no IR). The NAM catalog come
 models in `src/scenes/nam/`. Every scene draws the default palette (Tokyo Night,
 `ColorTheme::DEFAULT`) except those with `-rail-` in their id and `standalone-nam-bypassed-800x600`,
 which draw the Rail charcoal/rust palette (`crate::theme::ColorTheme`), matching the RL-2 mockups
-they are compared with. The other `*-nam-*` scenes are the NAM tab's states: model missing, rate
+they are compared with, and those with `-sauce-dark-` or `-sauce-light-`, which draw Sauce Dark or
+Sauce Light. `standalone-amp-sauce-{dark,light}-800x600` are `standalone-amp-rail-800x600`'s state
+in the two Sauce palettes (TH-2). The other `*-nam-*` scenes are the NAM tab's states: model missing, rate
 mismatch, two NAM stages, and no NAM stage with filter text (`plugin-nam-none-900x700`).
 `plugin-settings-900x700` is the plugin's NAM tab with the ⚙ settings sheet (the theme picker) open.
 `standalone-{settings,midi,hotkeys,tuner}-*-rail-800x600` are the standalone's dialogs as sheets over
