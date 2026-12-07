@@ -864,3 +864,66 @@ fn the_gear_opens_each_host_s_settings() {
         "{sent:?}"
     );
 }
+
+#[test]
+fn the_width_estimate_never_falls_short_of_the_drawn_text() {
+    // `fit_question` trusts `estimated_width`; it must cover what Inter actually draws.
+    use crate::components::preset_bar::estimated_width;
+    let theme = ColorTheme::Rail;
+    let window = rgb(theme.palette().window);
+    for s in [
+        "Overwrite 'Dual Rectifier Lead Scooped Mids Drop C Rhythm Left'?",
+        "Delete 'Scene Crunch'?",
+        "WWWWMMMM@@%%",
+        "mmmmwwwwmmmm",
+        "iiiilllljjjj''''",
+        "0123456789 ?!",
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "abcdefghijklmnopqrstuvwxyz",
+        "Overwrite 'Dual Rectifier Lead Sc\u{2026}'?",
+    ] {
+        let root = iced::widget::text(s)
+            .wrapping(iced::widget::text::Wrapping::None)
+            .into();
+        let r = render_element(root, Size::new(900.0, 24.0), &theme.theme()).expect("render");
+        let drawn = (0..r.width)
+            .rev()
+            .find(|&x| (0..r.height).any(|y| pixel(&r, x, y) != window))
+            .map_or(0, |x| x + 1);
+        let estimate = estimated_width(s);
+        assert!(
+            drawn as f32 <= estimate,
+            "{s:?}: drawn {drawn}, estimated {estimate}"
+        );
+    }
+}
+
+#[test]
+fn a_long_name_shortens_inside_the_prompt_and_the_question_mark_shows() {
+    // TB-15: the question stays within 240 px from its start (16 px after `›`), so the
+    // container's clip never bites and the closing `'?` is drawn.
+    let r = render(&by_id("standalone-bar-overwrite-long-rail-800x600").expect("scene"))
+        .expect("render");
+    let window = rgb(ColorTheme::Rail.palette().window);
+    let start = first_ink(&r, 253, window);
+    // The question ends where the first gap wider than a space opens (before `Yes`).
+    let mut end = start;
+    let mut gap = 0;
+    for x in start..r.width {
+        if BAR_ROWS.clone().any(|y| pixel(&r, x, y) != window) {
+            end = x;
+            gap = 0;
+        } else {
+            gap += 1;
+            if gap > 8 {
+                break;
+            }
+        }
+    }
+    assert!(start.abs_diff(268) <= 2, "question starts at {start}");
+    assert!(
+        end + 1 - start < 240,
+        "question is {} px, cut at 240",
+        end + 1 - start
+    );
+}

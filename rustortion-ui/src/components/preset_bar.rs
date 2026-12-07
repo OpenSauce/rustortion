@@ -192,6 +192,42 @@ fn tag(label: &str, warning: bool) -> Element<'static, Message> {
     .into()
 }
 
+/// An upper bound on `s`'s width in 13 px Inter (the bar's words): per-character widths a
+/// little over Inter's, so a question fitted with it is never cut. CJK takes a full 13 px em.
+pub fn estimated_width(s: &str) -> f32 {
+    let sum: f32 = s
+        .chars()
+        .map(|c| match c {
+            'i' | 'j' | 'l' | 'I' | '.' | ',' | '\'' | '!' | ':' | ';' | '|' | ' ' => 3.5,
+            'f' | 't' | 'r' | '(' | ')' | '-' => 5.0,
+            'm' | 'w' => 11.5,
+            'M' | 'W' | '@' | '%' => 12.5,
+            'A'..='Z' => 9.0,
+            '0'..='9' => 8.0,
+            '\u{2026}' => 10.0,
+            c if c.is_ascii() => 7.5,
+            _ => 13.5,
+        })
+        .sum();
+    // A margin for kerning and side bearings the table does not model.
+    sum.mul_add(1.03, 2.0)
+}
+
+/// `make(name)`, with the name cut behind `…` until the whole question fits [`QUESTION_MAX`],
+/// so its closing `'?` always shows (TB-15).
+pub fn fit_question(make: impl Fn(&str) -> String, name: &str) -> String {
+    let whole = make(name);
+    if estimated_width(&whole) <= QUESTION_MAX {
+        return whole;
+    }
+    let ends: Vec<usize> = name.char_indices().map(|(i, _)| i).collect();
+    ends.iter()
+        .rev()
+        .map(|&end| make(&format!("{}\u{2026}", name[..end].trim_end())))
+        .find(|q| estimated_width(q) <= QUESTION_MAX)
+        .unwrap_or_else(|| make("\u{2026}"))
+}
+
 /// The pick list while a prompt is up: the same box, disabled colours, no hover, no menu
 /// (TB-17, F-5: `pick_list` has no disabled state).
 pub fn locked_list(value: Option<&str>) -> Element<'static, Message> {
@@ -463,9 +499,12 @@ impl PresetBar {
     /// `Overwrite '<name>'?` or `Delete '<name>'?`, cut at 240 px, then `Yes` `No` (TB-15).
     fn view_prompt(prompt: &Prompt) -> Element<'static, Message> {
         let question = match prompt {
-            Prompt::Overwrite(name) => format!("{} '{name}'?", tr!(overwrite_preset)),
-            Prompt::Delete(name) => fill(tr!(delete_prompt), &[name]),
+            Prompt::Overwrite(name) => {
+                fit_question(|n| format!("{} '{n}'?", tr!(overwrite_preset)), name)
+            }
+            Prompt::Delete(name) => fit_question(|n| fill(tr!(delete_prompt), &[n]), name),
         };
+        // The clip stays as a backstop; `fit_question` already keeps it inside.
         let question = container(text(question).wrapping(Wrapping::None))
             .max_width(QUESTION_MAX)
             .clip(true);
@@ -647,6 +686,30 @@ mod tests {
         let _ = bar.handle(PresetGuiMessage::AskDelete("Lead".into()));
         assert_eq!(bar.handle(PresetGuiMessage::ConfirmOverwrite).units(), 1);
         assert!(!bar.has_prompt());
+    }
+
+    /// TB-15: however long the name, the question keeps its quote and `?`; the name is the
+    /// part that gives way, behind `…`. Short names are left whole.
+    #[test]
+    fn a_long_name_is_shortened_inside_the_question() {
+        let overwrite = |n: &str| format!("Overwrite '{n}'?");
+        let delete = |n: &str| format!("Delete '{n}'?");
+        let zh_delete = |n: &str| format!("删除 '{n}'?");
+        let long = "Dual Rectifier Lead Scooped Mids Drop C Rhythm Left";
+        for make in [&overwrite as &dyn Fn(&str) -> String, &delete, &zh_delete] {
+            for name in [
+                long,
+                "清音过载清音过载清音过载清音过载清音过载清音过载",
+                &"W".repeat(80),
+            ] {
+                let q = fit_question(make, name);
+                assert!(q.ends_with("\u{2026}'?"), "{q}");
+                assert!(estimated_width(&q) <= QUESTION_MAX, "{q}");
+                let kept = q.split('\'').nth(1).unwrap().trim_end_matches('\u{2026}');
+                assert!(name.starts_with(kept) && !kept.is_empty(), "{q}");
+            }
+            assert_eq!(fit_question(make, "Clean"), make("Clean"));
+        }
     }
 
     #[test]
