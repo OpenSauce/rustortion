@@ -16,10 +16,11 @@ which draw the Rail charcoal/rust palette (`crate::theme::ColorTheme`), matching
 they are compared with. The other `*-nam-*` scenes are the NAM tab's states: model missing, rate
 mismatch, two NAM stages, and no NAM stage with filter text (`plugin-nam-none-900x700`).
 `plugin-settings-900x700` is the plugin's NAM tab with the ⚙ settings sheet (the theme picker) open.
-`standalone-{settings,midi,hotkeys}-*-rail-800x600` are the standalone's dialogs as sheets over the
-AMP tab (RL-2 §D): Settings matching and mismatching JACK, MIDI idle / learning / captured, Hotkeys
-with a capture and a preset chosen or not. Settings and MIDI keep their state in the standalone, so
-`src/scenes/dialogs.rs` hands their views (`components::dialogs::{settings, midi}`) fixed data. CJK
+`standalone-{settings,midi,hotkeys,tuner}-*-rail-800x600` are the standalone's dialogs as sheets over
+the AMP tab (RL-2 §D): Settings matching and mismatching JACK, MIDI idle / learning / captured, Hotkeys
+with a capture and a preset chosen or not, the Tuner 3 cents sharp. Settings, MIDI and the Tuner keep
+their state in the standalone, so `src/scenes/dialogs.rs` hands their views
+(`components::dialogs::{settings, midi, tuner}`) fixed data. CJK
 needs a system font, so there is no ZH_CN dialog scene.
 `standalone-amp-1700x800` shows the content column stopping at 1040 px and centring (330–1370).
 `standalone-chain-wrap-800x600` loads a 20-stage chain (24 footer blocks) so the chain wraps to a

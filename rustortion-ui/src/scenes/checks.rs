@@ -145,12 +145,13 @@ fn sheet_edges(r: &Rendered, y: u32, window: Color) -> (u32, u32) {
 
 #[test]
 fn dialog_sheets_are_centred_at_their_widths_with_bands_edge_to_edge() {
-    // D-1: 640 for Settings, MIDI and Hotkeys, centred on an 800 window.
+    // D-1: 640 for Settings, MIDI and Hotkeys, 480 for the Tuner, centred on an 800 window.
     // D-3: bands run from the sheet's padding edge to its other padding edge.
     for (id, width) in [
         ("standalone-settings-rail-800x600", 640),
         ("standalone-midi-rail-800x600", 640),
         ("standalone-hotkeys-rail-800x600", 640),
+        ("standalone-tuner-rail-800x600", 480),
     ] {
         let scene = by_id(id).expect("scene");
         let p = scene.theme.palette();
