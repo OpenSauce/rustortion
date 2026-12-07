@@ -3345,6 +3345,42 @@ mod tests {
         plugin.deactivate();
     }
 
+    /// RL-3d1: `host_sync` runs outside `update`, so it refreshes the edited mark itself. A host
+    /// preset pick shows the picked preset as loaded; host automation after it marks it edited.
+    #[test]
+    fn host_changes_refresh_the_edited_mark() {
+        let (mut plugin, mut host, mut app) = plugin_with_open_editor();
+        let host_ui = Arc::new(TestHost::default());
+        app.backend = gui_backend_on(&plugin, &host_ui);
+        let _ = app.update(Message::ToggleStageBypass(0));
+        assert!(app.preset_handler.shows_edited(), "the editor's own edit");
+
+        let (idx, preset) = pitched_preset();
+        host_sets(&plugin.params.preset_idx, i32::try_from(idx).unwrap());
+        host.block(&mut plugin);
+        execute(&mut plugin, host.take_tasks());
+        editor::host_sync(&mut app, Instant::now());
+        assert_eq!(
+            app.preset_handler.selected_preset_name(),
+            Some(preset.name.as_str())
+        );
+        assert!(
+            !app.preset_handler.shows_edited(),
+            "the host's pick, as loaded"
+        );
+
+        host_sets(&plugin.params.pitch_shift, preset.pitch_shift_semitones - 1);
+        host.block(&mut plugin);
+        execute(&mut plugin, host.take_tasks());
+        editor::host_sync(&mut app, Instant::now());
+        assert_eq!(
+            app.pitch_shift_control.get_semitones(),
+            preset.pitch_shift_semitones - 1
+        );
+        assert!(app.preset_handler.shows_edited(), "host pitch automation");
+        plugin.deactivate();
+    }
+
     #[test]
     fn a_lost_gui_ir_gain_write_stops_blocking_the_host_after_the_bound() {
         let (mut plugin, _host) = running_plugin();

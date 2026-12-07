@@ -273,8 +273,37 @@ pub fn render_element_hovered(
         crate::font::EMBEDDED_FONT,
         theme,
         None,
-        Some(at),
+        Some(Pointer::Rest(at)),
     )
+}
+
+/// [`render_element`] after a left press at `at`, the pointer still there: a pick list
+/// pressed this way is drawn open, its menu included.
+pub fn render_element_pressed(
+    root: Element<'_, Message>,
+    size: Size,
+    theme: &Theme,
+    at: iced::Point,
+) -> Result<Rendered, Error> {
+    install_fonts(FontSet::Embedded)?;
+    rasterise_with(
+        root,
+        size,
+        1.0,
+        crate::font::EMBEDDED_FONT,
+        theme,
+        None,
+        Some(Pointer::Pressed(at)),
+    )
+}
+
+/// Where the pointer is while a render is drawn.
+#[derive(Clone, Copy)]
+enum Pointer {
+    /// Resting past the tooltip delay.
+    Rest(iced::Point),
+    /// Pressed there, not released.
+    Pressed(iced::Point),
 }
 
 fn rasterise(
@@ -303,7 +332,7 @@ fn rasterise_with(
     default_font: Font,
     theme: &Theme,
     scrolled_to_end: Option<&'static str>,
-    hover: Option<iced::Point>,
+    pointer: Option<Pointer>,
 ) -> Result<Rendered, Error> {
     let mut renderer = headless(default_font)?;
 
@@ -321,16 +350,25 @@ fn rasterise_with(
     // One redraw pass before drawing, as `Simulator::snapshot` does, so widgets that lay out
     // on redraw are current. Messages it produces are dropped.
     let mut messages = Vec::new();
-    let cursor = hover.map_or(mouse::Cursor::Unavailable, mouse::Cursor::Available);
-    if let Some(position) = hover {
+    let position = pointer.map(|(Pointer::Rest(at) | Pointer::Pressed(at))| at);
+    let cursor = position.map_or(mouse::Cursor::Unavailable, mouse::Cursor::Available);
+    if let Some(position) = position {
+        let mut events = vec![Event::Mouse(mouse::Event::CursorMoved { position })];
+        if matches!(pointer, Some(Pointer::Pressed(_))) {
+            events.push(Event::Mouse(mouse::Event::ButtonPressed(
+                mouse::Button::Left,
+            )));
+        }
         let _ = ui.update(
-            &[Event::Mouse(mouse::Event::CursorMoved { position })],
+            &events,
             cursor,
             &mut renderer,
             &mut clipboard::Null,
             &mut messages,
         );
-        std::thread::sleep(crate::theme::TOOLTIP_DELAY + std::time::Duration::from_millis(100));
+        if matches!(pointer, Some(Pointer::Rest(_))) {
+            std::thread::sleep(crate::theme::TOOLTIP_DELAY + std::time::Duration::from_millis(100));
+        }
     }
     let _ = ui.update(
         &[Event::Window(

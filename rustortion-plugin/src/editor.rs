@@ -378,6 +378,8 @@ pub fn host_sync(app: &mut SharedApp<PluginBackend>, now: Instant) {
     {
         app.input_filter_config = filters;
     }
+    // Outside `update`, so the edited mark is brought up to date here (TB-8).
+    app.refresh_edited();
 }
 
 fn update(app: &mut PluginApp, message: EditorMessage) -> Task<EditorMessage> {

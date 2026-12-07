@@ -81,6 +81,13 @@ impl<B: ParamBackend> SharedApp<B> {
     }
 
     pub fn update(&mut self, message: Message) -> UpdateResult {
+        let result = self.apply(message);
+        // UN-7: the edited mark is recomputed after every change, never set by one.
+        self.refresh_edited();
+        result
+    }
+
+    fn apply(&mut self, message: Message) -> UpdateResult {
         match message {
             Message::TabSelected(tab) => {
                 self.active_tab = tab;

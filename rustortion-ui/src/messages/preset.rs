@@ -8,7 +8,10 @@ pub enum PresetMessage {
     /// Save under a name that has already passed the overwrite confirmation.
     /// Kept separate from `Save` so confirming cannot re-trigger the prompt.
     SaveConfirmed(String),
+    /// Write the rig over the selected preset; acts only while edited (TB-5).
     Update,
+    /// Put the selected preset back as this window loaded or last saved it (TB-9).
+    Revert,
     /// Delete a preset that has passed the delete prompt (TB-15); the `Delete` word asks first.
     Delete(String),
     Gui(PresetGuiMessage),
