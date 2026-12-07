@@ -1,9 +1,12 @@
-use iced::widget::column;
-use iced::Element;
+use iced::widget::text::Wrapping;
+use iced::widget::{checkbox, column, row};
+use iced::{Alignment, Element};
 
 use rustortion_core::amp::stages::noise_gate::{NoiseGateConfig, MUTE_DB};
-use crate::components::widgets::common::{labeled_slider, stage_card, SliderSpec, StageViewState, SPACING_TIGHT};
+use crate::components::status_slot::HintKey;
+use crate::components::widgets::common::{hint, labeled_slider, stage_card, SliderSpec, StageViewState, SPACING_TIGHT};
 use crate::messages::Message;
+use crate::theme::{self, ROW_HEIGHT};
 use crate::tr;
 
 use super::{ParamUpdate, StageMessage};
@@ -17,6 +20,7 @@ pub enum NoiseGateMessage {
     AttackChanged(f32),
     HoldChanged(f32),
     ReleaseChanged(f32),
+    KeyFromInputToggled(bool),
 }
 
 // --- Apply ---
@@ -28,6 +32,10 @@ pub const fn apply(cfg: &mut NoiseGateConfig, msg: NoiseGateMessage) -> Option<P
         NoiseGateMessage::AttackChanged(v) => { cfg.attack_ms = v; Some(ParamUpdate::Changed("attack", v)) }
         NoiseGateMessage::HoldChanged(v) => { cfg.hold_ms = v; Some(ParamUpdate::Changed("hold", v)) }
         NoiseGateMessage::ReleaseChanged(v) => { cfg.release_ms = v; Some(ParamUpdate::Changed("release", v)) }
+        NoiseGateMessage::KeyFromInputToggled(on) => {
+            cfg.key_from_input = on;
+            Some(ParamUpdate::Changed("key_from_input", if on { 1.0 } else { 0.0 }))
+        }
     }
 }
 
@@ -53,6 +61,27 @@ fn range_label(v: f32, mute: &str, db: &str) -> String {
     }
 }
 
+/// The Key row under Threshold (product.md: outside "More"), in the label column like the input
+/// filters. Its hint says what keying does to Threshold.
+fn key_row<'a>(idx: usize, keyed: bool) -> Element<'a, Message> {
+    let toggle = checkbox(keyed)
+        .label(tr!(gate_key_from_input))
+        .on_toggle(move |on| Message::Stage(
+            idx,
+            StageMessage::NoiseGate(NoiseGateMessage::KeyFromInputToggled(on)),
+        ))
+        .text_wrapping(Wrapping::None)
+        .style(theme::checkbox);
+    row![hint(
+        toggle,
+        HintKey::Indexed("gate_key_from_input", idx),
+        tr!(hint_gate_key_from_input),
+    )]
+    .height(ROW_HEIGHT)
+    .align_y(Alignment::Center)
+    .into()
+}
+
 pub fn view(
     idx: usize,
     cfg: &NoiseGateConfig,
@@ -74,6 +103,7 @@ pub fn view(
                     ),
                     |v| format!("{v:.1} {}", tr!(db)),
                 ),
+                key_row(idx, cfg.key_from_input),
                 labeled_slider(
                     tr!(range),
                     RANGE,
@@ -158,5 +188,25 @@ mod tests {
         let update = apply(&mut cfg, NoiseGateMessage::RangeChanged(-30.0));
         assert_eq!(cfg.range_db, -30.0);
         assert!(matches!(update, Some(ParamUpdate::Changed("range", v)) if v == -30.0));
+    }
+
+    /// NG-6 test 12: a live parameter, no rebuild.
+    #[test]
+    fn key_toggle_sends_the_key_parameter() {
+        let mut cfg = NoiseGateConfig::DEFAULT;
+        let update = apply(&mut cfg, NoiseGateMessage::KeyFromInputToggled(true));
+        assert!(cfg.key_from_input);
+        assert!(matches!(update, Some(ParamUpdate::Changed("key_from_input", v)) if v == 1.0));
+        let update = apply(&mut cfg, NoiseGateMessage::KeyFromInputToggled(false));
+        assert!(!cfg.key_from_input);
+        assert!(matches!(update, Some(ParamUpdate::Changed("key_from_input", v)) if v == 0.0));
+    }
+
+    #[test]
+    fn key_keys_are_translated() {
+        assert_eq!(EN.gate_key_from_input, "Key from input");
+        assert_eq!(ZH_CN.gate_key_from_input, "由输入触发");
+        assert_eq!(EN.hint_gate_key_from_input, "Threshold is measured on the dry input");
+        assert_eq!(ZH_CN.hint_gate_key_from_input, "阈值以干输入信号测量");
     }
 }
