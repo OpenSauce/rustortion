@@ -25,6 +25,7 @@ use rustortion_core::preset::{InputFilterConfig, Preset};
 use crate::app::SharedApp;
 use crate::backend::ParamBackend;
 use crate::components::dialogs::common::over;
+use crate::components::dialogs::settings;
 use crate::components::ir_cabinet_control::IrCabinetControl;
 use crate::components::nam_browser::NamBrowser;
 use crate::components::peak_meter::PeakMeterDisplay;
@@ -82,6 +83,8 @@ pub struct Scene {
     pub prepare: Option<fn(&mut SharedApp<SceneBackend>)>,
     /// A standalone dialog drawn as a sheet over the window.
     pub overlay: Option<dialogs::Overlay>,
+    /// The scrollable with this id is scrolled to its end before drawing.
+    pub scrolled_to_end: Option<&'static str>,
 }
 
 impl Scene {
@@ -100,11 +103,17 @@ impl Scene {
             theme: ColorTheme::DEFAULT,
             prepare: None,
             overlay: None,
+            scrolled_to_end: None,
         }
     }
 
     const fn with_overlay(mut self, overlay: dialogs::Overlay) -> Self {
         self.overlay = Some(overlay);
+        self
+    }
+
+    const fn scrolled_to_end(mut self, id: &'static str) -> Self {
+        self.scrolled_to_end = Some(id);
         self
     }
 
@@ -150,7 +159,7 @@ impl Scene {
                     .width(Length::Fill)
                     .height(Length::Fill);
                 match self.overlay.and_then(|overlay| overlay(app)) {
-                    Some(sheet) => over(main, sheet),
+                    Some(sheet) => over(main, sheet.view, sheet.scrim),
                     None => main.into(),
                 }
             }
@@ -392,6 +401,30 @@ pub fn all() -> Vec<Scene> {
             "standalone-settings-mismatch-rail-800x600",
             dialogs::settings_mismatch,
         ),
+        // RL-3 SE-11: the body scrolled to its end; an Audio row not applied, 2x with the
+        // chain's 48 kHz model; a window tall enough that nothing scrolls.
+        dialog("standalone-settings-end-rail-800x600", dialogs::settings)
+            .scrolled_to_end(settings::BODY_ID),
+        Scene::new(
+            "standalone-settings-unapplied-rail-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || {
+                let mut messages = dialogs::under_sheet();
+                messages.push(Message::OversamplingChanged(2));
+                messages
+            },
+        )
+        .with_theme(ColorTheme::Rail)
+        .with_overlay(dialogs::settings_unapplied),
+        Scene::new(
+            "standalone-settings-rail-1280x800",
+            Standalone,
+            (1280.0, 800.0),
+            dialogs::under_sheet,
+        )
+        .with_theme(ColorTheme::Rail)
+        .with_overlay(dialogs::settings),
         dialog("standalone-midi-rail-800x600", dialogs::midi),
         dialog(
             "standalone-midi-learning-rail-800x600",

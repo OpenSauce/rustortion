@@ -1,12 +1,66 @@
+use iced::widget::operation::scroll_to;
+use iced::widget::scrollable::AbsoluteOffset;
 use iced::{Element, Task};
 use log::{debug, error};
 
 use crate::audio::manager::Manager;
-use crate::gui::components::dialogs::settings::{JackStatus, SettingsDialog};
+use crate::gui::components::dialogs::settings::{
+    JackStatus, SettingsDialog, SheetContext, apply_audio_rows,
+};
 use crate::i18n;
 use crate::settings::{AudioSettings, Settings};
+use rustortion_ui::components::dialogs::settings::BODY_ID;
 use rustortion_ui::messages::{Message, SettingsMessage};
-use rustortion_ui::theme::ColorTheme;
+
+/// What the Settings sheet needs from outside the GUI: JACK in the app, a fake in tests.
+pub trait SettingsHost {
+    /// Input ports, then output ports.
+    fn ports(&self) -> (Vec<String>, Vec<String>);
+    fn jack_status(&self) -> JackStatus;
+    fn apply_audio(&mut self, audio: AudioSettings);
+    fn rescan_nam_models(&mut self, dir: &str) -> Result<usize, String>;
+    fn save(&mut self, settings: &Settings);
+    fn open_folder(&mut self, path: &str);
+}
+
+/// The running app: the audio manager, `settings.json` and the file manager.
+pub struct LiveHost<'a>(pub &'a mut Manager);
+
+impl SettingsHost for LiveHost<'_> {
+    fn ports(&self) -> (Vec<String>, Vec<String>) {
+        (
+            self.0.get_available_inputs(),
+            self.0.get_available_outputs(),
+        )
+    }
+
+    fn jack_status(&self) -> JackStatus {
+        JackStatus {
+            sample_rate: self.0.sample_rate(),
+            buffer_size: self.0.buffer_size(),
+        }
+    }
+
+    fn apply_audio(&mut self, audio: AudioSettings) {
+        if let Err(e) = self.0.apply_settings(audio) {
+            error!("Failed to apply audio settings: {e}");
+        }
+    }
+
+    fn rescan_nam_models(&mut self, dir: &str) -> Result<usize, String> {
+        self.0.rescan_nam_models(dir)
+    }
+
+    fn save(&mut self, settings: &Settings) {
+        if let Err(e) = settings.save() {
+            error!("Failed to save settings: {e}");
+        }
+    }
+
+    fn open_folder(&mut self, path: &str) {
+        rustortion_ui::platform::open_directory(std::path::Path::new(path));
+    }
+}
 
 pub struct SettingsHandler {
     dialog: SettingsDialog,
@@ -23,102 +77,279 @@ impl SettingsHandler {
         &mut self,
         message: SettingsMessage,
         settings: &mut Settings,
-        audio_manager: &mut Manager,
+        host: &mut impl SettingsHost,
     ) -> Task<Message> {
         match message {
-            SettingsMessage::Open | SettingsMessage::RefreshPorts => {
-                let inputs = audio_manager.get_available_inputs();
-                let outputs = audio_manager.get_available_outputs();
-                let jack_status = JackStatus {
-                    sample_rate: audio_manager.sample_rate(),
-                    buffer_size: audio_manager.buffer_size(),
-                };
+            SettingsMessage::Open => {
+                let (inputs, outputs) = host.ports();
                 self.dialog.show(
                     &settings.audio,
                     settings.nam_dir.clone(),
                     inputs,
                     outputs,
-                    jack_status,
+                    host.jack_status(),
                 );
+            }
+            SettingsMessage::RefreshPorts => {
+                let (inputs, outputs) = host.ports();
+                self.dialog.refresh(inputs, outputs, host.jack_status());
             }
             SettingsMessage::Close => {
                 self.dialog.hide();
             }
             SettingsMessage::Apply => {
-                let new_audio_settings = self.dialog.get_settings();
-                settings.audio = new_audio_settings.clone();
-                settings.nam_dir = self.dialog.get_nam_dir();
-
-                if let Err(e) = audio_manager.apply_settings(new_audio_settings) {
-                    error!("Failed to apply audio settings: {e}");
-                }
-
-                if let Err(e) = settings.save() {
-                    error!("Failed to save settings: {e}");
-                }
-
+                // The five Audio rows only: the factor applies live, the path on Enter / Rescan.
+                apply_audio_rows(&mut settings.audio, self.dialog.pending());
+                host.apply_audio(settings.audio.clone());
+                host.save(settings);
                 self.dialog.hide();
                 debug!("Audio settings applied successfully");
             }
-            SettingsMessage::InputPortChanged(p) => {
-                self.with_temp_settings(|s| s.input_port = p);
-            }
+            SettingsMessage::InputPortChanged(p) => self.dialog.pending_mut().input_port = p,
             SettingsMessage::OutputLeftPortChanged(p) => {
-                self.with_temp_settings(|s| s.output_left_port = p);
+                self.dialog.pending_mut().output_left_port = p;
             }
             SettingsMessage::OutputRightPortChanged(p) => {
-                self.with_temp_settings(|s| s.output_right_port = p);
+                self.dialog.pending_mut().output_right_port = p;
             }
-            SettingsMessage::BufferSizeChanged(x) => {
-                self.with_temp_settings(|s| s.buffer_size = x);
-            }
-            SettingsMessage::SampleRateChanged(x) => {
-                self.with_temp_settings(|s| s.sample_rate = x);
-            }
-            SettingsMessage::NamDirChanged(dir) => {
-                self.dialog.set_nam_dir(dir);
-            }
+            SettingsMessage::BufferSizeChanged(x) => self.dialog.pending_mut().buffer_size = x,
+            SettingsMessage::SampleRateChanged(x) => self.dialog.pending_mut().sample_rate = x,
+            SettingsMessage::NamDirChanged(dir) => self.dialog.set_nam_dir(dir),
             SettingsMessage::RescanNamModels => {
-                let nam_dir = self.dialog.get_nam_dir();
-                match audio_manager.rescan_nam_models(&nam_dir) {
+                let nam_dir = self.dialog.nam_dir().to_owned();
+                match host.rescan_nam_models(&nam_dir) {
                     Ok(count) => {
                         // Persist the directory so the new path survives a restart.
                         settings.nam_dir = nam_dir;
-                        if let Err(e) = settings.save() {
-                            error!("Failed to save settings after NAM rescan: {e}");
-                        }
+                        host.save(settings);
                         debug!("Rescanned NAM models: {count} found");
                     }
                     Err(e) => error!("{e}"),
                 }
             }
+            SettingsMessage::OpenRecordingsFolder => host.open_folder(&settings.recording_dir),
+            SettingsMessage::Scrolled(offset) => self.dialog.set_scroll(offset),
             SettingsMessage::LanguageChanged(lang) => {
                 i18n::set_language(lang);
                 settings.language = lang;
-                if let Err(e) = settings.save() {
-                    error!("Failed to save language settings: {e}");
-                }
+                host.save(settings);
             }
         }
 
         Task::none()
     }
 
-    fn with_temp_settings<F: FnOnce(&mut AudioSettings)>(&mut self, f: F) {
-        let mut tmp = self.dialog.get_settings();
-        f(&mut tmp);
-        self.dialog.update_temp_settings(tmp);
+    /// Hides the sheet behind a child sheet it opened, keeping its edits (SE-8).
+    pub const fn suspend(&mut self) {
+        self.dialog.hide();
     }
 
-    pub fn view(&self, color_theme: ColorTheme) -> Option<Element<'_, Message>> {
-        self.dialog.view(color_theme)
+    /// Shows the sheet again as it was, scrolled where it was.
+    pub fn resume(&mut self) -> Task<Message> {
+        self.dialog.resume();
+        let AbsoluteOffset { x, y } = self.dialog.scroll();
+        scroll_to(
+            BODY_ID,
+            AbsoluteOffset {
+                x: Some(x),
+                y: Some(y),
+            },
+        )
+    }
+
+    pub fn view(&self, ctx: &SheetContext<'_>) -> Option<Element<'_, Message>> {
+        self.dialog.view(ctx)
     }
 
     pub const fn is_visible(&self) -> bool {
         self.dialog.is_visible()
     }
 
-    pub fn get_settings(&self) -> AudioSettings {
-        self.dialog.get_settings()
+    #[cfg(test)]
+    pub const fn dialog(&self) -> &SettingsDialog {
+        &self.dialog
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    /// Records what the sheet asked of the outside world; never touches JACK or disk.
+    #[derive(Default)]
+    pub struct FakeHost {
+        pub applied: Vec<AudioSettings>,
+        pub saved: Vec<Settings>,
+        pub scanned: Vec<String>,
+        pub opened: Vec<String>,
+    }
+
+    impl SettingsHost for FakeHost {
+        fn ports(&self) -> (Vec<String>, Vec<String>) {
+            (vec!["in".into()], vec!["l".into(), "r".into()])
+        }
+        fn jack_status(&self) -> JackStatus {
+            JackStatus {
+                sample_rate: 48_000,
+                buffer_size: 256,
+            }
+        }
+        fn apply_audio(&mut self, audio: AudioSettings) {
+            self.applied.push(audio);
+        }
+        fn rescan_nam_models(&mut self, dir: &str) -> Result<usize, String> {
+            self.scanned.push(dir.to_owned());
+            Ok(3)
+        }
+        fn save(&mut self, settings: &Settings) {
+            self.saved.push(settings.clone());
+        }
+        fn open_folder(&mut self, path: &str) {
+            self.opened.push(path.to_owned());
+        }
+    }
+
+    pub fn saved_settings() -> Settings {
+        Settings {
+            nam_dir: "/saved/nam".to_owned(),
+            recording_dir: "/saved/rec".to_owned(),
+            ..Settings::default()
+        }
+    }
+
+    fn send(
+        handler: &mut SettingsHandler,
+        settings: &mut Settings,
+        host: &mut FakeHost,
+        messages: impl IntoIterator<Item = SettingsMessage>,
+    ) {
+        for message in messages {
+            let _ = handler.handle(message, settings, host);
+        }
+    }
+
+    #[test]
+    fn apply_after_a_live_factor_change_keeps_the_factor_and_the_saved_path() {
+        let mut settings = saved_settings();
+        let mut host = FakeHost::default();
+        let mut handler = SettingsHandler::new(&settings.audio);
+        send(
+            &mut handler,
+            &mut settings,
+            &mut host,
+            [
+                SettingsMessage::Open,
+                SettingsMessage::BufferSizeChanged(1024),
+                SettingsMessage::NamDirChanged("/typed/nam".into()),
+            ],
+        );
+        // The Engine row applies at once; the app mirrors it into `settings.audio` (SE-6).
+        settings.audio.oversampling_factor = 8;
+        send(
+            &mut handler,
+            &mut settings,
+            &mut host,
+            [SettingsMessage::Apply],
+        );
+
+        assert_eq!(settings.audio.buffer_size, 1024);
+        assert_eq!(settings.audio.oversampling_factor, 8, "SE-5");
+        assert_eq!(
+            settings.nam_dir, "/saved/nam",
+            "SE-5: Apply leaves the path"
+        );
+        let applied = host.applied.last().expect("the manager got the rows");
+        assert_eq!(
+            (applied.buffer_size, applied.oversampling_factor),
+            (1024, 8)
+        );
+        assert_eq!(
+            host.saved.last().map(|s| s.audio.oversampling_factor),
+            Some(8)
+        );
+        assert!(host.scanned.is_empty(), "Apply does not rescan");
+        assert!(!handler.is_visible(), "Apply closes the sheet");
+    }
+
+    #[test]
+    fn the_models_path_commits_on_rescan_only() {
+        let mut settings = saved_settings();
+        let mut host = FakeHost::default();
+        let mut handler = SettingsHandler::new(&settings.audio);
+        send(
+            &mut handler,
+            &mut settings,
+            &mut host,
+            [
+                SettingsMessage::Open,
+                SettingsMessage::NamDirChanged("/typed".into()),
+                SettingsMessage::NamDirChanged("/typed/nam".into()),
+            ],
+        );
+        assert_eq!(settings.nam_dir, "/saved/nam", "typing alone saves nothing");
+        assert!(host.saved.is_empty() && host.scanned.is_empty());
+
+        send(
+            &mut handler,
+            &mut settings,
+            &mut host,
+            [SettingsMessage::Close],
+        );
+        assert_eq!(
+            settings.nam_dir, "/saved/nam",
+            "Close discards the typed path"
+        );
+
+        // Rescan Models and Enter in the field send the same message (SE-10).
+        send(
+            &mut handler,
+            &mut settings,
+            &mut host,
+            [
+                SettingsMessage::Open,
+                SettingsMessage::NamDirChanged("/typed/nam".into()),
+                SettingsMessage::RescanNamModels,
+            ],
+        );
+        assert_eq!(host.scanned, ["/typed/nam"]);
+        assert_eq!(settings.nam_dir, "/typed/nam");
+        assert_eq!(
+            host.saved.last().map(|s| s.nam_dir.as_str()),
+            Some("/typed/nam")
+        );
+        assert!(handler.is_visible(), "a rescan keeps the sheet open");
+    }
+
+    #[test]
+    fn refresh_ports_keeps_pending_edits() {
+        let mut settings = saved_settings();
+        let mut host = FakeHost::default();
+        let mut handler = SettingsHandler::new(&settings.audio);
+        send(
+            &mut handler,
+            &mut settings,
+            &mut host,
+            [
+                SettingsMessage::Open,
+                SettingsMessage::SampleRateChanged(96_000),
+                SettingsMessage::RefreshPorts,
+            ],
+        );
+        assert_eq!(handler.dialog().pending().sample_rate, 96_000);
+        assert!(host.applied.is_empty());
+    }
+
+    #[test]
+    fn open_folder_opens_the_saved_recordings_dir() {
+        let mut settings = saved_settings();
+        let mut host = FakeHost::default();
+        let mut handler = SettingsHandler::new(&settings.audio);
+        send(
+            &mut handler,
+            &mut settings,
+            &mut host,
+            [SettingsMessage::Open, SettingsMessage::OpenRecordingsFolder],
+        );
+        assert_eq!(host.opened, ["/saved/rec"]);
     }
 }

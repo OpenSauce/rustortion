@@ -353,6 +353,10 @@ pub struct Translations {
     pub open_hotkeys: &'static str,
     pub open_midi: &'static str,
     pub controls_hint: &'static str,
+    pub settings_unapplied: &'static str,
+    pub nam_rate_note: &'static str,
+    pub nam_rate_bypassed: &'static str,
+    pub recordings_dir: &'static str,
 }
 
 impl Translations {
@@ -645,6 +649,10 @@ pub static EN: Translations = Translations {
     open_hotkeys: "Hotkeys...",
     open_midi: "MIDI...",
     controls_hint: "Map preset changes to keys or MIDI controls.",
+    settings_unapplied: "Not applied yet",
+    nam_rate_note: "NAM models run only at their own rate.",
+    nam_rate_bypassed: "NAM stages are bypassed at this rate.",
+    recordings_dir: "Recordings Folder",
 };
 
 pub static ZH_CN: Translations = Translations {
@@ -928,6 +936,10 @@ pub static ZH_CN: Translations = Translations {
     open_hotkeys: "快捷键...",
     open_midi: "MIDI...",
     controls_hint: "将预设切换映射到按键或 MIDI 控制。",
+    settings_unapplied: "尚未应用",
+    nam_rate_note: "NAM 模型只能在其自身的采样率下运行。",
+    nam_rate_bypassed: "当前采样率下 NAM 级已被旁通。",
+    recordings_dir: "录音文件夹",
 };
 
 #[cfg(test)]
@@ -1050,6 +1062,27 @@ mod tests {
             (ZH_CN.theme, ZH_CN.theme_tokyo_night, ZH_CN.theme_rail),
             ("主题", "Tokyo Night", "Rail")
         );
+    }
+
+    #[test]
+    fn settings_sheet_keys_match_rl3_section_l() {
+        let keys: [(Getter, &str, &str); 4] = [
+            (|t| t.settings_unapplied, "Not applied yet", "尚未应用"),
+            (
+                |t| t.nam_rate_note,
+                "NAM models run only at their own rate.",
+                "NAM 模型只能在其自身的采样率下运行。",
+            ),
+            (
+                |t| t.nam_rate_bypassed,
+                "NAM stages are bypassed at this rate.",
+                "当前采样率下 NAM 级已被旁通。",
+            ),
+            (|t| t.recordings_dir, "Recordings Folder", "录音文件夹"),
+        ];
+        for (get, en, zh) in keys {
+            assert_eq!((get(&EN), get(&ZH_CN)), (en, zh));
+        }
     }
 
     #[test]

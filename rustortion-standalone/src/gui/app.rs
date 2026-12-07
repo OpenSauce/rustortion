@@ -9,8 +9,9 @@ use log::{debug, error, warn};
 
 use crate::audio::manager::Manager;
 use crate::backend::StandaloneBackend;
+use crate::gui::components::dialogs::settings::SheetContext;
 use crate::gui::handlers::midi::MidiHandler;
-use crate::gui::handlers::settings::SettingsHandler;
+use crate::gui::handlers::settings::{LiveHost, SettingsHandler};
 use crate::gui::handlers::tuner::TunerHandler;
 use crate::midi::start_midi_manager;
 use crate::settings::{Settings, TrimDebounce};
@@ -45,6 +46,7 @@ pub struct AmplifierApp {
     rejected_seen: u32,
     /// Holds trim saves back until a drag settles (not serialised, so not in `Settings`).
     trim_debounce: TrimDebounce,
+    return_to_settings: ReturnToSettings,
 }
 
 impl AmplifierApp {
@@ -177,6 +179,7 @@ impl AmplifierApp {
             midi_handler,
             rejected_seen: 0,
             trim_debounce: TrimDebounce::default(),
+            return_to_settings: ReturnToSettings::default(),
         })
     }
 
@@ -185,16 +188,26 @@ impl AmplifierApp {
             .width(Length::Fill)
             .height(Length::Fill);
 
+        let settings = SheetContext {
+            settings: &self.settings,
+            theme: self.shared.theme,
+            oversampling_factor: self.shared.oversampling_factor,
+            stages: &self.shared.stages,
+        };
         let dialogs = [
-            self.settings_handler.view(self.shared.theme),
+            self.settings_handler.view(&settings),
             self.tuner_handler.view(),
             self.midi_handler.view(),
             self.shared.hotkey_handler.view(),
         ];
 
-        // An open dialog is a sheet over the still-drawn window (RL-2 D-1).
+        // An open dialog is a sheet over the still-drawn window (RL-2 D-1); a click on its
+        // scrim does what Esc does there (SE-9a).
         match dialogs.into_iter().flatten().next() {
-            Some(sheet) => dialogs::common::over(main_content, sheet),
+            Some(sheet) => {
+                let close = scrim_message(self.topmost_own_sheet(), &self.shared.hotkey_handler);
+                dialogs::common::over(main_content, sheet, close)
+            }
             None => main_content.into(),
         }
     }
@@ -224,6 +237,25 @@ impl AmplifierApp {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        self.return_to_settings
+            .before(&message, &mut self.settings_handler);
+        let task = self.update_inner(message);
+        let child_visible = self.child_sheet_visible();
+        match self
+            .return_to_settings
+            .after(child_visible, &mut self.settings_handler)
+        {
+            Some(back) => Task::batch([task, back]),
+            None => task,
+        }
+    }
+
+    /// The Hotkeys or MIDI sheet is up.
+    const fn child_sheet_visible(&self) -> bool {
+        self.shared.hotkey_handler.is_visible() || self.midi_handler.is_visible()
+    }
+
+    fn update_inner(&mut self, message: Message) -> Task<Message> {
         // Detect messages that need standalone-side persistence *before*
         // shared handles them (because shared may consume the variant).
         let needs_collapse_persist = needs_collapse_persist(&message);
@@ -391,7 +423,7 @@ impl AmplifierApp {
                 return self.settings_handler.handle(
                     msg,
                     &mut self.settings,
-                    self.shared.backend.manager_mut(),
+                    &mut LiveHost(self.shared.backend.manager_mut()),
                 );
             }
             Message::Tuner(msg) => {
@@ -515,6 +547,49 @@ impl OwnSheet {
     }
 }
 
+/// What a click on the scrim sends: what Esc does in the topmost sheet (SE-9a). Without an
+/// own sheet up the sheet is Hotkeys, where Esc cancels a capture or closes.
+const fn scrim_message(own_sheet: Option<OwnSheet>, hotkeys: &HotkeyHandler) -> Message {
+    match own_sheet {
+        Some(sheet) => sheet.escape_message(),
+        None if hotkeys.is_learning() => Message::Hotkey(HotkeyMessage::CancelLearning),
+        None => Message::Hotkey(HotkeyMessage::Close),
+    }
+}
+
+/// Settings hidden, edits kept, behind the Hotkeys or MIDI sheet it opened (SE-8, F-10).
+#[derive(Debug, Default)]
+struct ReturnToSettings {
+    waiting: bool,
+}
+
+impl ReturnToSettings {
+    /// Before `message` is handled: hides Settings if the message opens a child from it.
+    const fn before(&mut self, message: &Message, settings: &mut SettingsHandler) {
+        let opens_child = matches!(
+            message,
+            Message::Hotkey(HotkeyMessage::Open) | Message::Midi(MidiMessage::Open)
+        );
+        if opens_child && settings.is_visible() {
+            settings.suspend();
+            self.waiting = true;
+        }
+    }
+
+    /// After it: once the child is gone (Close, Esc, scrim), Settings comes back as it was.
+    fn after(
+        &mut self,
+        child_visible: bool,
+        settings: &mut SettingsHandler,
+    ) -> Option<Task<Message>> {
+        if !self.waiting || child_visible {
+            return None;
+        }
+        self.waiting = false;
+        Some(settings.resume())
+    }
+}
+
 /// Where `AmplifierApp::update` sends a key press.
 enum KeyRoute {
     /// Esc over one of this shell's sheets: send that sheet's message instead.
@@ -584,7 +659,9 @@ const fn needs_collapse_persist(message: &Message) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gui::handlers::settings::tests::FakeHost;
     use iced::keyboard::{Key, Modifiers};
+    use iced::widget::scrollable::AbsoluteOffset;
     use rustortion_core::preset::InputFilterConfig;
     use rustortion_core::preset::stage_config::StageConfig;
     use rustortion_ui::backend::{Capabilities, ExternalEvent};
@@ -867,6 +944,150 @@ mod tests {
             mappings: vec![HotkeyMapping::new("Escape".into(), vec![], "Lead".into())],
         });
         assert_eq!(escape_to_shared(&mut app, false).units(), 0);
+    }
+
+    #[test]
+    fn a_scrim_click_on_an_own_sheet_sends_what_esc_sends() {
+        let hotkeys = HotkeyHandler::new(HotkeySettings::default());
+        for sheet in [
+            OwnSheet::Settings,
+            OwnSheet::Tuner,
+            OwnSheet::Midi { learning: false },
+            OwnSheet::Midi { learning: true },
+        ] {
+            let scrim = format!("{:?}", scrim_message(Some(sheet), &hotkeys));
+            let esc = format!("{:?}", own_escape(sheet, true));
+            assert_eq!(scrim, esc, "{sheet:?}");
+        }
+        // Learning MIDI: the scrim cancels the learning and keeps the sheet.
+        assert!(matches!(
+            scrim_message(Some(OwnSheet::Midi { learning: true }), &hotkeys),
+            Message::Midi(MidiMessage::CancelLearning)
+        ));
+    }
+
+    #[test]
+    fn a_scrim_click_on_the_idle_hotkey_sheet_closes_it() {
+        let mut app = shared_with_k_mapped();
+        hotkey(&mut app, HotkeyMessage::Open);
+        let _ = app.update(scrim_message(None, &app.hotkey_handler));
+        assert!(!app.hotkey_handler.is_visible());
+    }
+
+    #[test]
+    fn a_scrim_click_while_capturing_a_hotkey_cancels_and_keeps_the_sheet() {
+        let mut app = shared_with_k_mapped();
+        hotkey(&mut app, HotkeyMessage::Open);
+        hotkey(&mut app, HotkeyMessage::StartLearning);
+        let _ = app.update(scrim_message(None, &app.hotkey_handler));
+        assert!(!app.hotkey_handler.is_learning());
+        assert!(app.hotkey_handler.is_visible());
+    }
+
+    /// Settings open with an unapplied buffer size, a typed models path and a scroll.
+    fn settings_with_edits() -> SettingsHandler {
+        let mut settings = crate::gui::handlers::settings::tests::saved_settings();
+        let mut host = FakeHost::default();
+        let mut handler = SettingsHandler::new(&settings.audio);
+        for message in [
+            SettingsMessage::Open,
+            SettingsMessage::BufferSizeChanged(2048),
+            SettingsMessage::NamDirChanged("/typed".into()),
+            SettingsMessage::Scrolled(AbsoluteOffset { x: 0.0, y: 84.0 }),
+        ] {
+            let _ = handler.handle(message, &mut settings, &mut host);
+        }
+        handler
+    }
+
+    fn assert_edits_kept(handler: &SettingsHandler) {
+        assert!(handler.is_visible(), "back on Settings");
+        let dialog = handler.dialog();
+        assert_eq!(dialog.pending().buffer_size, 2048);
+        assert_eq!(dialog.nam_dir(), "/typed");
+        assert_eq!(dialog.scroll(), AbsoluteOffset { x: 0.0, y: 84.0 });
+    }
+
+    /// `AmplifierApp::update` for a message the shared app (the Hotkeys sheet's owner)
+    /// handles; `true` when Settings came back.
+    fn update_hotkeys(
+        back: &mut ReturnToSettings,
+        settings: &mut SettingsHandler,
+        app: &mut SharedApp<NullBackend>,
+        message: Message,
+    ) -> bool {
+        back.before(&message, settings);
+        let _ = app.update(message);
+        back.after(app.hotkey_handler.is_visible(), settings)
+            .is_some()
+    }
+
+    #[test]
+    fn hotkeys_opened_from_settings_return_to_it_with_the_edits() {
+        for close in [
+            Message::Hotkey(HotkeyMessage::Close),
+            Message::KeyPressed(esc(), Modifiers::empty()),
+        ] {
+            let mut settings = settings_with_edits();
+            let mut app = shared_with_k_mapped();
+            let mut back = ReturnToSettings::default();
+            let open = Message::Hotkey(HotkeyMessage::Open);
+            assert!(!update_hotkeys(&mut back, &mut settings, &mut app, open));
+            assert!(
+                !settings.is_visible(),
+                "Hotkeys is drawn in Settings' place"
+            );
+            assert!(app.hotkey_handler.is_visible());
+
+            // A capture cancelled from the scrim stays on Hotkeys.
+            hotkey(&mut app, HotkeyMessage::StartLearning);
+            let cancel = scrim_message(None, &app.hotkey_handler);
+            assert!(!update_hotkeys(&mut back, &mut settings, &mut app, cancel));
+            assert!(app.hotkey_handler.is_visible() && !settings.is_visible());
+
+            assert!(update_hotkeys(&mut back, &mut settings, &mut app, close));
+            assert_edits_kept(&settings);
+        }
+    }
+
+    #[test]
+    fn a_scrim_click_on_a_child_sheet_returns_to_settings() {
+        let mut settings = settings_with_edits();
+        let mut app = shared_with_k_mapped();
+        let mut back = ReturnToSettings::default();
+        let open = Message::Hotkey(HotkeyMessage::Open);
+        update_hotkeys(&mut back, &mut settings, &mut app, open);
+        let scrim = scrim_message(None, &app.hotkey_handler);
+        assert!(update_hotkeys(&mut back, &mut settings, &mut app, scrim));
+        assert_edits_kept(&settings);
+    }
+
+    #[test]
+    fn midi_opened_from_settings_returns_to_it_once_closed() {
+        let mut settings = settings_with_edits();
+        let mut back = ReturnToSettings::default();
+        back.before(&Message::Midi(MidiMessage::Open), &mut settings);
+        assert!(!settings.is_visible());
+        // Learning, then cancelled: the MIDI sheet is still up.
+        assert!(back.after(true, &mut settings).is_none());
+        assert!(!settings.is_visible());
+        assert!(back.after(false, &mut settings).is_some());
+        assert_edits_kept(&settings);
+        // Waiting is over: a later MIDI close has nothing to return to.
+        settings.suspend();
+        assert!(back.after(false, &mut settings).is_none());
+    }
+
+    #[test]
+    fn hotkeys_opened_from_the_header_do_not_open_settings() {
+        let mut settings = SettingsHandler::new(&Settings::default().audio);
+        let mut app = shared_with_k_mapped();
+        let mut back = ReturnToSettings::default();
+        let open = Message::Hotkey(HotkeyMessage::Open);
+        update_hotkeys(&mut back, &mut settings, &mut app, open);
+        let close = Message::Hotkey(HotkeyMessage::Close);
+        assert!(!update_hotkeys(&mut back, &mut settings, &mut app, close));
+        assert!(!settings.is_visible());
     }
 
     #[test]
