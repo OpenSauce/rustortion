@@ -19,10 +19,11 @@ use crate::components::nam_browser::selection::ChainEdit;
 use crate::components::peak_meter::PeakMeterDisplay;
 use crate::components::pitch_shift_control::PitchShiftControl;
 use crate::components::settings_sheet;
+use crate::components::status_slot::{self, StatusSlot};
 use crate::components::widgets::common::SPACING_NORMAL;
 use crate::handlers::hotkey::HotkeyHandler;
 use crate::handlers::preset::PresetHandler;
-use crate::messages::Message;
+use crate::messages::{Message, PresetMessage, StatusMessage};
 use crate::stages::{ParamUpdate, StageCategory, StageConfig, StageType, apply_stage_config};
 use crate::tabs::Tab;
 use crate::theme::{ColorTheme, TOP_ROW_HEIGHT};
@@ -64,6 +65,8 @@ pub struct SharedApp<B: ParamBackend> {
     pub theme: ColorTheme,
     /// The plugin's ⚙ settings sheet is open.
     pub show_settings: bool,
+    /// The status and hint slot in the tab row; `status.report(..)` shows a result there.
+    pub status: StatusSlot,
 }
 
 impl<B: ParamBackend> SharedApp<B> {
@@ -251,7 +254,12 @@ impl<B: ParamBackend> SharedApp<B> {
                 self.show_settings = !self.backend.capabilities().has_settings_dialog;
             }
             Message::CloseSettingsSheet => self.show_settings = false,
+            Message::Status(msg) => self.status.update(msg, self.bar_state()),
             Message::Preset(msg) => {
+                let selecting = match &msg {
+                    PresetMessage::Select(name) => Some(name.clone()),
+                    _ => None,
+                };
                 let task = self.preset_handler.handle(
                     msg,
                     self.stages.clone(),
@@ -261,6 +269,14 @@ impl<B: ParamBackend> SharedApp<B> {
                     self.pitch_shift_control.get_semitones(),
                     self.input_filter_config,
                 );
+                // TB-18: the description of the preset now selected (not of one a guard refused).
+                if let Some(name) = selecting
+                    && self.preset_handler.selected_preset_name() == Some(name.as_str())
+                {
+                    let preset = self.preset_handler.get_preset_by_name(&name);
+                    self.status
+                        .describe_preset(preset.and_then(|p| p.description.as_deref()));
+                }
                 // Notify backend of the new preset index for DAW state persistence
                 if let Some(idx) = self.preset_handler.selected_preset_index() {
                     self.backend.set_preset_index(idx);
@@ -347,7 +363,14 @@ impl<B: ParamBackend> SharedApp<B> {
 
         let keyboard_sub = iced::event::listen_with(key_message);
 
-        Subscription::batch(vec![rebuild_sub, peak_meter_sub, keyboard_sub])
+        // F-12: only while a timed status line is live.
+        let status_sub = if self.status.needs_tick() {
+            time::every(status_slot::TICK).map(|now| Message::Status(StatusMessage::Tick(now)))
+        } else {
+            Subscription::none()
+        };
+
+        Subscription::batch(vec![rebuild_sub, peak_meter_sub, keyboard_sub, status_sub])
     }
 
     // -- Helpers -------------------------------------------------------------

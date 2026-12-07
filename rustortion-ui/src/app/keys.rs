@@ -4,7 +4,7 @@ use iced::keyboard::key::Named;
 
 use super::{SharedApp, UpdateResult};
 use crate::backend::ParamBackend;
-use crate::messages::{HotkeyMessage, Message, PresetGuiMessage, PresetMessage};
+use crate::messages::{HotkeyMessage, Message, PresetGuiMessage, PresetMessage, StatusMessage};
 
 impl<B: ParamBackend> SharedApp<B> {
     pub(super) fn handle_hotkey(&mut self, msg: HotkeyMessage) -> UpdateResult {
@@ -59,6 +59,9 @@ impl<B: ParamBackend> SharedApp<B> {
             PresetMessage::Gui(PresetGuiMessage::CancelOverwrite).into()
         } else if self.preset_handler.is_save_input_visible() {
             PresetMessage::Gui(PresetGuiMessage::CancelSave).into()
+        } else if self.status.is_dismissable() {
+            // SS-4: last, so a sheet or field always takes Esc first.
+            StatusMessage::Dismiss.into()
         } else {
             return UpdateResult::Handled(Task::none());
         };

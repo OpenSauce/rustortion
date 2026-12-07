@@ -257,6 +257,26 @@ fn pointer_at(
     Ok(messages)
 }
 
+/// [`render_element`] with the pointer resting at `at` past the tooltip delay, so an open
+/// tooltip is drawn. iced's tooltip reads the wall clock, so this sleeps that long.
+pub fn render_element_hovered(
+    root: Element<'_, Message>,
+    size: Size,
+    theme: &Theme,
+    at: iced::Point,
+) -> Result<Rendered, Error> {
+    install_fonts(FontSet::Embedded)?;
+    rasterise_with(
+        root,
+        size,
+        1.0,
+        crate::font::EMBEDDED_FONT,
+        theme,
+        None,
+        Some(at),
+    )
+}
+
 fn rasterise(
     root: Element<'_, Message>,
     size: Size,
@@ -264,6 +284,26 @@ fn rasterise(
     default_font: Font,
     theme: &Theme,
     scrolled_to_end: Option<&'static str>,
+) -> Result<Rendered, Error> {
+    rasterise_with(
+        root,
+        size,
+        scale,
+        default_font,
+        theme,
+        scrolled_to_end,
+        None,
+    )
+}
+
+fn rasterise_with(
+    root: Element<'_, Message>,
+    size: Size,
+    scale: f32,
+    default_font: Font,
+    theme: &Theme,
+    scrolled_to_end: Option<&'static str>,
+    hover: Option<iced::Point>,
 ) -> Result<Rendered, Error> {
     let mut renderer = headless(default_font)?;
 
@@ -281,7 +321,17 @@ fn rasterise(
     // One redraw pass before drawing, as `Simulator::snapshot` does, so widgets that lay out
     // on redraw are current. Messages it produces are dropped.
     let mut messages = Vec::new();
-    let cursor = mouse::Cursor::Unavailable;
+    let cursor = hover.map_or(mouse::Cursor::Unavailable, mouse::Cursor::Available);
+    if let Some(position) = hover {
+        let _ = ui.update(
+            &[Event::Mouse(mouse::Event::CursorMoved { position })],
+            cursor,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        std::thread::sleep(crate::theme::TOOLTIP_DELAY + std::time::Duration::from_millis(100));
+    }
     let _ = ui.update(
         &[Event::Window(
             window::Event::RedrawRequested(Instant::now()),

@@ -30,12 +30,13 @@ use crate::components::ir_cabinet_control::IrCabinetControl;
 use crate::components::nam_browser::NamBrowser;
 use crate::components::peak_meter::PeakMeterDisplay;
 use crate::components::pitch_shift_control::PitchShiftControl;
+use crate::components::status_slot::{HintKey, StatusAction, StatusKind, StatusSlot};
 use crate::font::EMBEDDED_FONT;
 use crate::handlers::hotkey::HotkeyHandler;
 use crate::handlers::preset::PresetHandler;
 use crate::hotkey::HotkeySettings;
 use crate::i18n::{self, Language};
-use crate::messages::{Message, NamTabMessage};
+use crate::messages::{Message, NamTabMessage, StatusMessage};
 use crate::stages::{NamMessage, StageConfig, StageMessage, StageType};
 use crate::tabs::Tab;
 use crate::theme::ColorTheme;
@@ -454,7 +455,88 @@ pub fn all() -> Vec<Scene> {
         .with_theme(ColorTheme::Rail)
         .with_prepare(dialogs::hotkey_mappings)
         .with_overlay(dialogs::hotkeys),
+        // RL-3 §SS: the status slot in the tab row, one scene per kind (`amp-saved-…` etc.);
+        // the recorded and error lines are cut at the slot's edge.
+        status(
+            "standalone-status-hint-rail-800x600",
+            Shell::Standalone,
+            |app| {
+                app.active_tab = Tab::Amp;
+                let _ = app.update(Message::Status(StatusMessage::Hint {
+                    key: HintKey::Slider {
+                        stage: Some(0),
+                        field: "/threshold_db",
+                    },
+                    text: crate::tr!(hint_slider).into(),
+                }));
+            },
+        ),
+        status(
+            "standalone-status-info-rail-800x600",
+            Shell::Standalone,
+            |app| {
+                app.status.report(StatusKind::Info, SCENE_DESCRIPTION, None);
+            },
+        ),
+        status(
+            "standalone-status-saved-rail-800x600",
+            Shell::Standalone,
+            |app| {
+                app.status
+                    .report(StatusKind::Success, "Saved 'Scene Crunch'", None);
+            },
+        ),
+        status(
+            "standalone-status-recorded-rail-800x600",
+            Shell::Standalone,
+            |app| {
+                let open_folder =
+                    StatusAction::new(crate::tr!(nam_open_folder), Message::RebuildTick);
+                app.status
+                    .report(StatusKind::Success, SCENE_RECORDED, Some(open_folder));
+            },
+        ),
+        status(
+            "standalone-status-clip-rail-800x600",
+            Shell::Standalone,
+            |app| {
+                app.status.report(StatusKind::Warning, SCENE_CLIPPED, None);
+            },
+        ),
+        status(
+            "standalone-status-error-rail-800x600",
+            Shell::Standalone,
+            |app| {
+                app.status
+                    .report(StatusKind::Error, SCENE_SAVE_FAILED, None);
+            },
+        ),
+        status("plugin-status-error-rail-900x700", Shell::Plugin, |app| {
+            app.status
+                .report(StatusKind::Error, SCENE_SAVE_FAILED, None);
+        }),
     ]
+}
+
+/// A preset description long enough to fill most of the slot (TB-18).
+const SCENE_DESCRIPTION: &str = "Plexi crunch: push Gain for rhythm, back it off to clean up.";
+const SCENE_RECORDED: &str = "Recorded 0:42 to ~/Music/rustortion/2026-12-07_14-32-08.wav";
+const SCENE_CLIPPED: &str = "Input clipped. Lower IN, then click the meter to clear.";
+const SCENE_SAVE_FAILED: &str = "Could not save 'Dual Rectifier': Permission denied (os error 13)";
+
+/// The AMP tab in Rail with the status slot put in a state by `prepare`.
+const fn status(
+    id: &'static str,
+    shell: Shell,
+    prepare: fn(&mut SharedApp<SceneBackend>),
+) -> Scene {
+    let size = match shell {
+        Shell::Plugin => (900.0, 700.0),
+        Shell::Standalone => (800.0, 600.0),
+    };
+    Scene::new(id, shell, size, || tab(Tab::Amp))
+        .with_theme(ColorTheme::Rail)
+        .with_prepare(prepare)
 }
 
 /// The 20-stage chain on the AMP tab, with bypassed stages and the IR bypassed.
@@ -606,6 +688,7 @@ fn scene_app(backend: SceneBackend) -> SharedApp<SceneBackend> {
         nam_browser: NamBrowser::default(),
         theme: ColorTheme::default(),
         show_settings: false,
+        status: StatusSlot::default(),
     }
 }
 
@@ -773,6 +856,47 @@ mod tests {
                 .iter()
                 .all(|s| s.category() == crate::stages::StageCategory::Effect)
         );
+    }
+
+    #[test]
+    fn status_scenes_show_the_kind_they_name() {
+        use crate::components::status_slot::Shown;
+        for (id, want) in [
+            ("standalone-status-hint-rail-800x600", None),
+            (
+                "standalone-status-info-rail-800x600",
+                Some(StatusKind::Info),
+            ),
+            (
+                "standalone-status-saved-rail-800x600",
+                Some(StatusKind::Success),
+            ),
+            (
+                "standalone-status-recorded-rail-800x600",
+                Some(StatusKind::Success),
+            ),
+            (
+                "standalone-status-clip-rail-800x600",
+                Some(StatusKind::Warning),
+            ),
+            (
+                "standalone-status-error-rail-800x600",
+                Some(StatusKind::Error),
+            ),
+            ("plugin-status-error-rail-900x700", Some(StatusKind::Error)),
+        ] {
+            let app = by_id(id).unwrap_or_else(|| panic!("missing {id}")).app();
+            let shown = app.status.shown(crate::components::status_slot::BarState {
+                tab: Tab::Amp,
+                ..Default::default()
+            });
+            let kind = match shown {
+                Some(Shown::Line { kind, .. }) => Some(kind),
+                Some(Shown::Hint(_)) => None,
+                None => panic!("{id}: nothing shown"),
+            };
+            assert_eq!(kind, want, "{id}");
+        }
     }
 
     #[test]
