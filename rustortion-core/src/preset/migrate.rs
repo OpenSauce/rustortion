@@ -115,13 +115,21 @@ const MAX_IMPORTED_SUFFIX: usize = 1000;
 impl Pass<'_> {
     /// Handle every `*.json` in `dir` in filename byte order. False if the source must be retried.
     fn read_source(&mut self, dir: &Path) -> bool {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return false;
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                self.report.failed.push((dir.to_path_buf(), e.to_string()));
+                return false;
+            }
         };
         let mut names: Vec<OsString> = Vec::new();
         for entry in entries {
-            let Ok(entry) = entry else {
-                return false;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    self.report.failed.push((dir.to_path_buf(), e.to_string()));
+                    return false;
+                }
             };
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) == Some("json") && !path.is_dir() {
@@ -235,11 +243,11 @@ fn without_name(preset: &Preset) -> Option<serde_json::Value> {
 }
 
 /// FNV-1a ([`stable_hash`]) of the raw bytes of every `presets/*.json` blob of a shipped
-/// name ever committed. Append when a factory preset changes; keep it sorted.
+/// name in release history (main and tags). Append when a factory preset changes; keep it sorted.
 /// Regenerate from the repo root (output gains `_` grouping by hand):
 ///
 /// ```text
-/// git rev-list --all -- presets/ | while read -r c; do git ls-tree "$c" -- presets/; done |
+/// git rev-list origin/main --tags -- presets/ | while read -r c; do git ls-tree "$c" -- presets/; done |
 ///   grep -E 'presets/(Bitey|Clean|Clean_Eb|Clean_Overdrive|Crunch|Djent|Djent_Eb|Funky_Bass|High_Gain|NAM_Starter|Petrucci|Sabbath)\.json$' |
 ///   awk '{print $3}' | sort -u | while read -r b; do git cat-file blob "$b" |
 ///   python3 -c 'import sys,functools as f;print("0x%016x"%f.reduce(lambda h,b:((h^b)*0x100000001b3)%2**64,sys.stdin.buffer.read(),0xcbf29ce484222325))'; done | sort
@@ -248,9 +256,7 @@ pub(crate) const PAST_SHIPPED_HASHES: &[u64] = &[
     0x062b_656c_837b_d2de,
     0x0f28_af70_b715_af92,
     0x0fe4_ee66_9117_794e,
-    0x180b_13d3_af32_654f,
     0x1a53_0a0b_431f_cb07,
-    0x1a9d_e80c_9724_cfbf,
     0x1d5e_6db5_db96_68ad,
     0x2114_2bd3_4d0c_4baa,
     0x22aa_bd0b_0071_aedd,
@@ -258,7 +264,6 @@ pub(crate) const PAST_SHIPPED_HASHES: &[u64] = &[
     0x27b0_ac5d_16d1_b573,
     0x2b23_39d4_42c8_4405,
     0x2eb8_9c42_6199_2b60,
-    0x2f3a_5c0f_ca97_c10b,
     0x302c_e2ba_c9e8_f820,
     0x36d5_65d2_67d5_d3dd,
     0x3a10_79fa_41a0_a931,
@@ -272,7 +277,6 @@ pub(crate) const PAST_SHIPPED_HASHES: &[u64] = &[
     0x60f2_a67c_3e7a_65c5,
     0x6ac6_f51c_a2fb_c285,
     0x6ea8_5f69_b052_4be4,
-    0x6edf_1790_2e3d_c526,
     0x7335_ecf1_7b6c_0acf,
     0x74d0_5e76_5a11_78e6,
     0x7bbc_bd4d_9b2b_2d0a,
@@ -286,12 +290,10 @@ pub(crate) const PAST_SHIPPED_HASHES: &[u64] = &[
     0x9c2f_b130_a421_766d,
     0xa0fc_5035_a12e_0266,
     0xa44c_2ac2_6a59_7457,
-    0xb873_0264_7861_8daf,
     0xb9e5_28f9_1a7f_29ee,
     0xbc62_302c_471d_7057,
     0xc491_7632_0b07_6e8a,
     0xc9e0_2720_5185_e572,
-    0xcadb_c156_072c_8a7e,
     0xcc23_7aca_0970_c4b9,
     0xd28e_78c7_f5c9_4c93,
     0xd3d1_ca03_8e18_72db,
@@ -306,7 +308,6 @@ pub(crate) const PAST_SHIPPED_HASHES: &[u64] = &[
     0xe697_7c80_322d_e8ac,
     0xeaa2_5ece_231a_2f5f,
     0xf58c_6edc_4fe6_a5dc,
-    0xfafa_9bdf_dfa3_e122,
 ];
 
 #[cfg(test)]
@@ -721,6 +722,31 @@ mod tests {
             presets(&tmp.path().join("user0")),
             pitches(&[("X", 1), ("X (imported)", 2)])
         );
+    }
+
+    #[test]
+    fn failed_write_leaves_source_out_of_sources_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, user) = (tmp.path().join("presets"), tmp.path().join("user"));
+        write(&src, "Crunch.json", factory_json("Crunch"));
+        write(&src, "Mine.json", &preset_json("Mine", 2));
+        // A regular file where the user folder should be: Manager::new cannot open it.
+        fs::write(&user, "not a folder").unwrap();
+        let before = snapshot(&src);
+
+        let report = migrate(std::slice::from_ref(&src), &user, &[]);
+
+        let failed: Vec<&PathBuf> = report.failed.iter().map(|(path, _)| path).collect();
+        assert_eq!(failed, vec![&canon(&src).join("Mine.json")], "{report:?}");
+        assert!(report.sources_read.is_empty(), "{report:?}");
+        assert!(report.imported.is_empty());
+        assert_eq!(snapshot(&src), before);
+
+        // Once the user folder can be created, the next pass imports and records the source.
+        fs::remove_file(&user).unwrap();
+        let retry = migrate(std::slice::from_ref(&src), &user, &report.sources_read);
+        assert_eq!(retry.imported, imported(&[("Mine", "Mine")]));
+        assert_eq!(retry.sources_read, vec![canon(&src)]);
     }
 
     #[test]
