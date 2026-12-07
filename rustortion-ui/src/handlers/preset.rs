@@ -2561,15 +2561,26 @@ mod tests {
         }
     }
 
-    /// A pick while an unrelated warning shows leaves that warning alone.
+    /// The gone warning, then a newer one over it: picking another preset withdraws only the
+    /// gone warning's own line, so the newer one survives.
     #[test]
     fn picking_keeps_other_warnings() {
+        crate::i18n::set_language(crate::i18n::Language::English);
         let dir = ScratchDir::new("shared-pick-other");
         let mut handler = shared_with(&dir, &[("A", 1), ("B", 2)], None);
         let mut status = StatusSlot::default();
+        std::fs::remove_file(dir.0.join("A.json")).unwrap();
+        drive(&mut handler, &mut status, PresetMessage::Poll, &rig(1));
+        assert_eq!(
+            shown(&status),
+            warning("'A' was deleted in another window. It is still loaded.")
+        );
         status.report(StatusKind::Warning, "Input clipped.", None);
+
         let pick = PresetMessage::Pick(PresetRef::user("B"));
         drive(&mut handler, &mut status, pick, &rig(1));
+        assert!(!handler.share_looks().gone);
+        assert_eq!(handler.gone_warned, None, "the gone warning is withdrawn");
         assert_eq!(shown(&status), warning("Input clipped."));
     }
 
