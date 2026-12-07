@@ -110,6 +110,10 @@ pub struct Translations {
     pub cancel: &'static str,
     pub apply: &'static str,
     pub language: &'static str,
+    /// Theme picker label and the two theme names (P-1: proper names in every language).
+    pub theme: &'static str,
+    pub theme_tokyo_night: &'static str,
+    pub theme_rail: &'static str,
 
     // Tuner dialog
     pub tuner_title: &'static str,
@@ -385,6 +389,9 @@ pub static EN: Translations = Translations {
     cancel: "Cancel",
     apply: "Apply",
     language: "Language:",
+    theme: "Theme",
+    theme_tokyo_night: "Tokyo Night",
+    theme_rail: "Rail",
 
     // Tuner dialog
     tuner_title: "Tuner",
@@ -651,6 +658,9 @@ pub static ZH_CN: Translations = Translations {
     cancel: "取消",
     apply: "应用",
     language: "语言:",
+    theme: "主题",
+    theme_tokyo_night: "Tokyo Night",
+    theme_rail: "Rail",
 
     // Tuner dialog
     tuner_title: "调音器",
@@ -947,6 +957,18 @@ mod tests {
                 assert_eq!(value, value.trim(), "{key} has stray whitespace in {lang}");
             }
         }
+    }
+
+    #[test]
+    fn theme_keys_match_rl2_section_l() {
+        assert_eq!(
+            (EN.theme, EN.theme_tokyo_night, EN.theme_rail),
+            ("Theme", "Tokyo Night", "Rail")
+        );
+        assert_eq!(
+            (ZH_CN.theme, ZH_CN.theme_tokyo_night, ZH_CN.theme_rail),
+            ("主题", "Tokyo Night", "Rail")
+        );
     }
 
     #[test]

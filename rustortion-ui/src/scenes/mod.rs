@@ -152,6 +152,10 @@ pub fn all() -> Vec<Scene> {
             tab(Tab::Cabinet)
         }),
         Scene::new("plugin-io-900x700", Plugin, (900.0, 700.0), || tab(Tab::Io)),
+        // TH-1 / P-3: the ⚙ sheet open over the NAM tab.
+        Scene::new("plugin-settings-900x700", Plugin, (900.0, 700.0), || {
+            vec![Message::TabSelected(Tab::Nam), Message::OpenSettingsSheet]
+        }),
         Scene::new("standalone-amp-800x600", Standalone, (800.0, 600.0), || {
             tab(Tab::Amp)
         }),
@@ -263,6 +267,7 @@ fn scene_app(backend: SceneBackend) -> SharedApp<SceneBackend> {
         is_recording: false,
         nam_browser: NamBrowser::default(),
         theme: ColorTheme::default(),
+        show_settings: false,
     }
 }
 
@@ -311,6 +316,17 @@ mod tests {
             standalone.preset_handler.selected_preset_name(),
             Some(SCENE_PRESET)
         );
+    }
+
+    #[test]
+    fn only_the_settings_scene_has_the_sheet_open() {
+        for s in all() {
+            let open = s.app().show_settings;
+            assert_eq!(open, s.id == "plugin-settings-900x700", "{}", s.id);
+        }
+        let settings = by_id("plugin-settings-900x700").expect("scene");
+        assert_eq!(settings.shell, Shell::Plugin);
+        assert_eq!(settings.app().active_tab, Tab::Nam);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use crate::stages::{StageConfig, StageType};
 use crate::tabs::Tab;
+use crate::theme::ColorTheme;
 use rustortion_core::preset::InputFilterConfig;
 
 pub mod hotkey;
@@ -54,6 +55,12 @@ pub enum Message {
 
     // Settings messages
     Settings(SettingsMessage),
+
+    /// The palette both shells draw with; `SharedApp` applies it at once.
+    ThemeChanged(ColorTheme),
+    /// The plugin's ⚙ settings sheet.
+    OpenSettingsSheet,
+    CloseSettingsSheet,
 
     // IR Cabinet messages
     IrSelected(String),

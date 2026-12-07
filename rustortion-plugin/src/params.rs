@@ -2,6 +2,7 @@ use nice_plug::prelude::*;
 use rustortion_core::ir::cabinet::{DEFAULT_IR_GAIN, IR_GAIN_MAX_DB, IR_GAIN_MIN_DB};
 use rustortion_core::preset::InputFilterConfig;
 use rustortion_ui::tabs::Tab;
+use rustortion_ui::theme::ColorTheme;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU32;
@@ -69,6 +70,10 @@ pub struct RustortionParams {
     /// Logical editor size (width, height) the user resized to; `None` = the 900×700 default.
     #[persist = "editor_size"]
     pub editor_size: Arc<Mutex<Option<(f32, f32)>>>,
+
+    /// The editor's palette, per instance; an unknown stored name loads as the default.
+    #[persist = "color_theme"]
+    pub color_theme: Arc<Mutex<ColorTheme>>,
 }
 
 impl RustortionParams {
@@ -160,6 +165,7 @@ impl Default for RustortionParams {
             chain_state: PersistedChain::default(),
             active_tab: Arc::new(Mutex::new(Tab::default())),
             editor_size: Arc::new(Mutex::new(None)),
+            color_theme: Arc::new(Mutex::new(ColorTheme::DEFAULT)),
         }
     }
 }
@@ -241,6 +247,7 @@ mod tests {
             [
                 "active_tab",
                 "chain_state",
+                "color_theme",
                 "editor_size",
                 "ir_name",
                 "oversampling_factor"
@@ -248,6 +255,7 @@ mod tests {
         );
         assert_eq!(fields["chain_state"], "null");
         assert_eq!(fields["editor_size"], "null");
+        assert_eq!(fields["color_theme"], r#""tokyo_night""#);
 
         let revision = params.chain_state.revision();
         assert!(params.chain_state.store_from_editor(
@@ -314,5 +322,62 @@ mod tests {
         params.deserialize_fields(&old_state);
         assert_eq!(*params.active_tab.lock().unwrap(), Tab::Cabinet);
         assert_eq!(*params.editor_size.lock().unwrap(), Some((1200.0, 900.0)));
+    }
+
+    #[test]
+    fn color_theme_round_trips_through_persisted_state() {
+        let saved = RustortionParams::default();
+        *saved.color_theme.lock().unwrap() = ColorTheme::Rail;
+        let fields = saved.serialize_fields();
+        assert_eq!(fields["color_theme"], r#""rail""#);
+
+        let restored = RustortionParams::default();
+        restored.deserialize_fields(&fields);
+        assert_eq!(*restored.color_theme.lock().unwrap(), ColorTheme::Rail);
+    }
+
+    #[test]
+    fn a_project_saved_before_the_theme_picker_opens_in_tokyo_night() {
+        let params = RustortionParams::default();
+        let old_state: BTreeMap<String, String> = [
+            ("active_tab".to_owned(), r#""Nam""#.to_owned()),
+            (
+                "chain_state".to_owned(),
+                r#"[{"Level":{"gain":0.25}}]"#.to_owned(),
+            ),
+            ("ir_name".to_owned(), r#""Old Cab""#.to_owned()),
+        ]
+        .into();
+        params.deserialize_fields(&old_state);
+        assert_eq!(*params.color_theme.lock().unwrap(), ColorTheme::TokyoNight);
+        assert_eq!(*params.active_tab.lock().unwrap(), Tab::Nam);
+        assert_eq!(params.chain_state.get().map(|s| s.len()), Some(1));
+    }
+
+    /// A newer build's theme name must not fail the load (nice-plug asserts on a failed field in tests).
+    #[test]
+    fn an_unknown_stored_theme_loads_as_the_default_and_the_rest_still_loads() {
+        let params = RustortionParams::default();
+        *params.color_theme.lock().unwrap() = ColorTheme::Rail;
+        let newer_state: BTreeMap<String, String> = [
+            ("color_theme".to_owned(), r#""solarized""#.to_owned()),
+            (
+                "chain_state".to_owned(),
+                r#"[{"Level":{"gain":0.25}}]"#.to_owned(),
+            ),
+            ("ir_name".to_owned(), r#""Loaded Cab""#.to_owned()),
+            ("oversampling_factor".to_owned(), "4".to_owned()),
+        ]
+        .into();
+        params.deserialize_fields(&newer_state);
+        assert_eq!(*params.color_theme.lock().unwrap(), ColorTheme::TokyoNight);
+        assert_eq!(params.chain_state.get().map(|s| s.len()), Some(1));
+        assert_eq!(params.saved_ir_or(None).as_deref(), Some("Loaded Cab"));
+        assert_eq!(
+            params
+                .oversampling_factor
+                .load(std::sync::atomic::Ordering::Relaxed),
+            4
+        );
     }
 }

@@ -12,6 +12,7 @@ IRs, 48 kHz, a −12.5 dB meter reading), plugin or standalone capabilities, a l
 the tiny models in `src/scenes/nam/`. Every scene draws the default palette (Tokyo Night,
 `ColorTheme::DEFAULT`) except `standalone-amp-rail-800x600`, which draws the bypassed-amp state in
 the Rail charcoal/rust palette to show the switch (`crate::theme::ColorTheme`).
+`plugin-settings-900x700` is the plugin's NAM tab with the ⚙ settings sheet (the theme picker) open.
 
 List: `cargo run -p rustortion-ui --features render --bin render-scenes -- --list`
 

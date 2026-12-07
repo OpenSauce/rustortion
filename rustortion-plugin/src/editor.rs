@@ -29,6 +29,7 @@ use rustortion_ui::hotkey::HotkeySettings;
 use rustortion_ui::messages::Message;
 use rustortion_ui::stages::StageType;
 use rustortion_ui::tabs::Tab;
+use rustortion_ui::theme::ColorTheme;
 
 /// Initial and minimum editor size in logical pixels; the host may resize larger.
 const EDITOR_SIZE: LogicalSize<f32> = LogicalSize::new(900.0, 700.0);
@@ -306,7 +307,11 @@ pub fn startup(
         oversampling_factor,
         is_recording: false,
         nam_browser: NamBrowser::default(),
-        theme: rustortion_ui::theme::ColorTheme::default(),
+        theme: params
+            .color_theme
+            .lock()
+            .map_or(ColorTheme::DEFAULT, |t| *t),
+        show_settings: false,
     }
 }
 
@@ -411,10 +416,18 @@ fn update(app: &mut PluginApp, message: EditorMessage) -> Task<EditorMessage> {
             Task::none()
         }
     };
-    if let Ok(mut tab) = app.params.active_tab.lock() {
-        *tab = app.shared.active_tab;
-    }
+    store_view_state(&app.params, &app.shared);
     task
+}
+
+/// The tab and theme the editor shows, into the persisted fields the project saves.
+fn store_view_state(params: &RustortionParams, shared: &SharedApp<PluginBackend>) {
+    if let Ok(mut tab) = params.active_tab.lock() {
+        *tab = shared.active_tab;
+    }
+    if let Ok(mut theme) = params.color_theme.lock() {
+        *theme = shared.theme;
+    }
 }
 
 #[allow(clippy::cast_possible_truncation)] // window sizes are far inside f32 range
@@ -443,6 +456,7 @@ fn subscription(app: &PluginApp) -> Subscription<EditorMessage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nice_plug::params::Params;
 
     const MIN: (f32, f32) = (900.0, 700.0);
 
@@ -586,5 +600,66 @@ mod tests {
         assert!(has(rustortion_ui::font::EMBEDDED_FONT_BYTES));
         assert!(has(rustortion_ui::font::ICON_FONT_BYTES));
         assert_eq!(settings.default_font, iced::Font::with_name("Inter"));
+    }
+
+    /// A host that ignores every write: these tests only read the editor's own state.
+    struct SilentHost;
+
+    impl nice_plug::context::gui::GuiContextInner for SilentHost {
+        fn plugin_api(&self) -> nice_plug::prelude::PluginApi {
+            nice_plug::prelude::PluginApi::Clap
+        }
+        unsafe fn raw_begin_set_parameter(&self, _: nice_plug::prelude::ParamPtr) {}
+        unsafe fn raw_set_parameter_normalized(&self, _: nice_plug::prelude::ParamPtr, _: f32) {}
+        unsafe fn raw_end_set_parameter(&self, _: nice_plug::prelude::ParamPtr) {}
+        fn get_state(&self) -> nice_plug::prelude::PluginState {
+            unreachable!("no test reads the state")
+        }
+        fn set_state(&self, _: nice_plug::prelude::PluginState) {}
+        fn request_restart(&self) {}
+    }
+
+    fn editor_for(params: &Arc<RustortionParams>) -> SharedApp<PluginBackend> {
+        let gui = GuiContext::new(Arc::new(SilentHost));
+        startup(params, &Arc::new(SharedState::default()), gui)
+    }
+
+    #[test]
+    fn the_editor_opens_in_the_saved_theme_and_writes_a_pick_back() {
+        let params = Arc::new(RustortionParams::default());
+        *params.color_theme.lock().unwrap() = ColorTheme::Rail;
+        let mut app = editor_for(&params);
+        assert_eq!(app.theme, ColorTheme::Rail);
+        assert!(!app.show_settings);
+
+        let _ = app.update(Message::ThemeChanged(ColorTheme::TokyoNight));
+        store_view_state(&params, &app);
+        assert_eq!(*params.color_theme.lock().unwrap(), ColorTheme::TokyoNight);
+        assert_eq!(params.serialize_fields()["color_theme"], r#""tokyo_night""#);
+    }
+
+    #[test]
+    fn two_instances_keep_their_own_themes() {
+        let (a, b) = (
+            Arc::new(RustortionParams::default()),
+            Arc::new(RustortionParams::default()),
+        );
+        let mut first = editor_for(&a);
+        let second = editor_for(&b);
+        let _ = first.update(Message::ThemeChanged(ColorTheme::Rail));
+        store_view_state(&a, &first);
+        store_view_state(&b, &second);
+        assert_eq!(*a.color_theme.lock().unwrap(), ColorTheme::Rail);
+        assert_eq!(*b.color_theme.lock().unwrap(), ColorTheme::TokyoNight);
+        assert_eq!(editor_for(&b).theme, ColorTheme::TokyoNight);
+    }
+
+    #[test]
+    fn the_plugin_editor_opens_the_sheet_from_the_gear() {
+        let mut app = editor_for(&Arc::new(RustortionParams::default()));
+        let _ = app.update(Message::OpenSettingsSheet);
+        assert!(app.show_settings);
+        let _ = app.update(Message::CloseSettingsSheet);
+        assert!(!app.show_settings);
     }
 }
