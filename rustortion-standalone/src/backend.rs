@@ -4,6 +4,8 @@ use log::error;
 use rustortion_core::amp::chain::AmplifierChain;
 use rustortion_core::amp::stages::Stage;
 use rustortion_core::amp::stages::filter::{FilterStage, FilterType};
+use rustortion_core::audio::engine::{TRIM_MAX_DB, TRIM_MIN_DB};
+use rustortion_core::audio::peak_meter::PeakMeterInfo;
 use rustortion_core::audio::samplers::Samplers;
 use rustortion_core::preset::InputFilterConfig;
 use rustortion_core::preset::stage_config::StageConfig;
@@ -15,15 +17,26 @@ pub struct StandaloneBackend {
     manager: Manager,
     capabilities: Capabilities,
     oversampling_factor: AtomicU32,
+    /// Trims in dB as `f32` bits: what the engine was last told, for the GUI and settings.
+    input_trim_db: AtomicU32,
+    output_trim_db: AtomicU32,
+}
+
+/// A trim from the GUI, clamped to the range; NaN/±inf is dropped.
+fn accept_trim_db(db: f32) -> Option<f32> {
+    db.is_finite().then(|| db.clamp(TRIM_MIN_DB, TRIM_MAX_DB))
 }
 
 impl StandaloneBackend {
     pub const fn new(manager: Manager) -> Self {
         let factor = manager.current_oversampling_factor();
+        let (input_trim_db, output_trim_db) = manager.startup_trims_db();
         Self {
             manager,
             capabilities: Capabilities::standalone(),
             oversampling_factor: AtomicU32::new(factor),
+            input_trim_db: AtomicU32::new(input_trim_db.to_bits()),
+            output_trim_db: AtomicU32::new(output_trim_db.to_bits()),
         }
     }
 
@@ -163,6 +176,32 @@ impl ParamBackend for StandaloneBackend {
         self.manager.rescan_nam_models(&dir)
     }
 
+    fn set_input_trim_db(&self, db: f32) {
+        if let Some(db) = accept_trim_db(db) {
+            self.input_trim_db.store(db.to_bits(), Ordering::Relaxed);
+            self.manager.engine().set_input_trim_db(db);
+        }
+    }
+
+    fn set_output_trim_db(&self, db: f32) {
+        if let Some(db) = accept_trim_db(db) {
+            self.output_trim_db.store(db.to_bits(), Ordering::Relaxed);
+            self.manager.engine().set_output_trim_db(db);
+        }
+    }
+
+    fn input_trim_db(&self) -> f32 {
+        f32::from_bits(self.input_trim_db.load(Ordering::Relaxed))
+    }
+
+    fn output_trim_db(&self) -> f32 {
+        f32::from_bits(self.output_trim_db.load(Ordering::Relaxed))
+    }
+
+    fn get_input_peak_info(&self) -> Option<PeakMeterInfo> {
+        Some(self.manager.input_meter().get_info())
+    }
+
     fn get_peak_meter_info(&self) -> Option<ExternalEvent> {
         let info = self.manager.peak_meter().get_info();
         let xrun_count = self.manager.xrun_count();
@@ -172,5 +211,21 @@ impl ParamBackend for StandaloneBackend {
             xrun_count,
             cpu_load,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::accept_trim_db;
+
+    #[test]
+    fn trims_clamp_to_the_range_and_drop_non_finite() {
+        // SG-6: -30 ... +12 dB.
+        assert_eq!(accept_trim_db(-12.5), Some(-12.5));
+        assert_eq!(accept_trim_db(50.0), Some(12.0));
+        assert_eq!(accept_trim_db(-100.0), Some(-30.0));
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(accept_trim_db(bad), None);
+        }
     }
 }

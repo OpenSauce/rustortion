@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::i18n::Language;
 use crate::midi::MidiMapping;
@@ -103,6 +103,50 @@ pub struct Settings {
     /// The palette; absent or unknown loads as Tokyo Night.
     #[serde(default)]
     pub color_theme: ColorTheme,
+    /// Engine input trim in dB, per user, not per preset. Clamped to -30…+12 on use.
+    #[serde(default)]
+    pub input_trim_db: f32,
+    /// Engine output trim in dB; the recorder follows it.
+    #[serde(default)]
+    pub output_trim_db: f32,
+}
+
+/// How long the trims must be still before they are written to settings.json.
+pub const TRIM_SAVE_DELAY: Duration = Duration::from_millis(500);
+
+/// Holds a trim change back until it has been still for [`TRIM_SAVE_DELAY`], so a drag saves once.
+#[derive(Debug, Default)]
+pub struct TrimDebounce {
+    pending: Option<((f32, f32), Instant)>,
+}
+
+impl TrimDebounce {
+    /// `live` is the backend's `(input, output)` trims. Returns them once they differ from
+    /// `settings` and have not moved for [`TRIM_SAVE_DELAY`].
+    pub fn poll(
+        &mut self,
+        settings: &Settings,
+        live: (f32, f32),
+        now: Instant,
+    ) -> Option<(f32, f32)> {
+        if live == (settings.input_trim_db, settings.output_trim_db) {
+            self.pending = None;
+            return None;
+        }
+        match self.pending {
+            Some((value, since)) if value == live => {
+                if now.saturating_duration_since(since) < TRIM_SAVE_DELAY {
+                    return None;
+                }
+                self.pending = None;
+                Some(live)
+            }
+            _ => {
+                self.pending = Some((live, now));
+                None
+            }
+        }
+    }
 }
 
 impl std::fmt::Display for Settings {
@@ -131,6 +175,8 @@ impl std::fmt::Display for Settings {
         )?;
         writeln!(f, "Language: {}", self.language)?;
         writeln!(f, "Theme: {}", self.color_theme.key())?;
+        writeln!(f, "Input Trim: {:+.1} dB", self.input_trim_db)?;
+        writeln!(f, "Output Trim: {:+.1} dB", self.output_trim_db)?;
         Ok(())
     }
 }
@@ -151,6 +197,8 @@ impl Default for Settings {
             collapsed_stages: HashMap::new(),
             active_tab: Tab::default(),
             color_theme: ColorTheme::DEFAULT,
+            input_trim_db: 0.0,
+            output_trim_db: 0.0,
         }
     }
 }
@@ -426,6 +474,79 @@ mod tests {
         assert_eq!(
             Settings::load_from(&path).unwrap().color_theme,
             ColorTheme::TokyoNight
+        );
+    }
+
+    #[test]
+    fn trims_survive_a_save_and_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let settings = Settings {
+            input_trim_db: -12.5,
+            output_trim_db: 6.0,
+            ..Settings::default()
+        };
+        settings.save_to(&path).unwrap();
+        let loaded = Settings::load_from(&path).unwrap();
+        assert_eq!(loaded.input_trim_db, -12.5);
+        assert_eq!(loaded.output_trim_db, 6.0);
+    }
+
+    #[test]
+    fn settings_from_before_the_trims_load_them_at_0_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut json = serde_json::to_value(Settings::default()).unwrap();
+        let obj = json.as_object_mut().unwrap();
+        obj.remove("input_trim_db");
+        obj.remove("output_trim_db");
+        obj.insert("preset_dir".into(), "./mine".into());
+        fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+
+        let loaded = Settings::load_from(&path).unwrap();
+        assert_eq!((loaded.input_trim_db, loaded.output_trim_db), (0.0, 0.0));
+        assert_eq!(loaded.preset_dir, "./mine", "the rest still loads");
+        assert!(backups_in(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn trim_debounce_saves_once_the_trims_are_still() {
+        let settings = Settings::default();
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut debounce = TrimDebounce::default();
+
+        assert_eq!(debounce.poll(&settings, (0.0, 0.0), t0), None, "unchanged");
+        // A drag: the value moves every 20 ms tick, so nothing is written.
+        for (i, n) in (0..40_u16).zip((20..).step_by(20)) {
+            let live = (-0.5 * f32::from(i + 1), 0.0);
+            assert_eq!(debounce.poll(&settings, live, ms(n)), None, "moving");
+        }
+        // Released at -20 dB at 800 ms: still for 480 ms is not enough, 500 ms is.
+        assert_eq!(debounce.poll(&settings, (-20.0, 0.0), ms(1280)), None);
+        assert_eq!(
+            debounce.poll(&settings, (-20.0, 0.0), ms(1300)),
+            Some((-20.0, 0.0))
+        );
+
+        let saved = Settings {
+            input_trim_db: -20.0,
+            ..Settings::default()
+        };
+        assert_eq!(
+            debounce.poll(&saved, (-20.0, 0.0), ms(2000)),
+            None,
+            "equal to settings"
+        );
+        // Moved back to what is saved before the delay ran out: nothing to write.
+        assert_eq!(debounce.poll(&saved, (-19.5, 0.0), ms(2020)), None);
+        assert_eq!(debounce.poll(&saved, (-20.0, 0.0), ms(2040)), None);
+        assert_eq!(debounce.poll(&saved, (-20.0, 0.0), ms(3000)), None);
+        // The output trim counts too.
+        assert_eq!(debounce.poll(&saved, (-20.0, 3.0), ms(4000)), None);
+        assert_eq!(
+            debounce.poll(&saved, (-20.0, 3.0), ms(4500)),
+            Some((-20.0, 3.0))
         );
     }
 
