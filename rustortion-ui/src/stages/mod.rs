@@ -134,6 +134,7 @@ mod tests {
         }
     }
 
+    // Guards against a config field the card cannot edit or reset; a hidden field fails here.
     #[test]
     fn every_numeric_config_field_has_exactly_one_slider() {
         for &kind in StageType::ALL {

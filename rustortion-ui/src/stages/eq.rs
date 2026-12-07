@@ -96,15 +96,13 @@ pub fn view(
             fader_bank(BAND_FREQS.iter().zip(SLIDERS).enumerate().map(|(band, (&freq, spec))| {
                 labeled_vertical_slider(
                     format_freq(freq),
-                    spec.range(),
+                    spec,
                     cfg.gains[band],
                     move |v| {
                         Message::Stage(idx, StageMessage::Eq(EqMessage::GainChanged(band, v)))
                     },
                     |v| format!("{v:+.1}"),
-                    spec.step,
                     FADER_HEIGHT,
-                    spec.default,
                 )
             }))
         },

@@ -62,39 +62,33 @@ pub fn view(
                 }),
                 labeled_slider(
                     tr!(drive),
-                    DRIVE.range(),
+                    DRIVE,
                     cfg.drive,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::PowerAmp(PowerAmpMessage::DriveChanged(v))
                     ),
                     |v| format!("{v:.2}"),
-                    DRIVE.step,
-                    DRIVE.default,
                 ),
                 labeled_slider(
                     tr!(sag),
-                    SAG.range(),
+                    SAG,
                     cfg.sag,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::PowerAmp(PowerAmpMessage::SagChanged(v))
                     ),
                     |v| format!("{v:.2}"),
-                    SAG.step,
-                    SAG.default,
                 ),
                 labeled_slider(
                     tr!(sag_release),
-                    SAG_RELEASE.range(),
+                    SAG_RELEASE,
                     cfg.sag_release,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::PowerAmp(PowerAmpMessage::SagReleaseChanged(v))
                     ),
                     |v| format!("{v:.0} {}", tr!(ms)),
-                    SAG_RELEASE.step,
-                    SAG_RELEASE.default,
                 ),
             ]
             .spacing(SPACING_TIGHT)

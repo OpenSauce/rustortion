@@ -58,7 +58,7 @@ pub fn labeled_row<'a>(
 }
 
 /// A slider's range, step and Ctrl/Cmd-click default. `field` is the JSON pointer of the
-/// config field it edits, so a test can check `default` against the config's `Default`.
+/// config field it edits, so a stage test can check `default` against the config's `Default`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SliderSpec {
     pub field: &'static str,
@@ -84,26 +84,20 @@ impl SliderSpec {
     }
 }
 
-/// With Shift held a slider moves in steps this many times finer than its own.
-pub const FINE_STEP_DIVISOR: f32 = 10.0;
-
 /// A slider, then its value right-aligned in the value column: all of a row right of its label.
-/// Ctrl/Cmd-click resets it to `default`; Shift steps in tenths of `step`.
+/// Range and step come from `spec`; Ctrl/Cmd-click resets to `spec.default`.
 pub fn slider_with_value<'a, F: 'a + Fn(f32) -> Message>(
-    range: std::ops::RangeInclusive<f32>,
+    spec: SliderSpec,
     value: f32,
     on_change: F,
     shown: String,
-    step: f32,
-    default: f32,
 ) -> Element<'a, Message> {
     row![
-        slider(range, value, on_change)
+        slider(spec.range(), value, on_change)
             .width(Length::Fill)
             .height(SLIDER_HEIGHT)
-            .step(step)
-            .shift_step(step / FINE_STEP_DIVISOR)
-            .default(default)
+            .step(spec.step)
+            .default(spec.default)
             .style(theme::slider),
         text(shown)
             .width(VALUE_COLUMN)
@@ -120,16 +114,14 @@ pub fn slider_with_value<'a, F: 'a + Fn(f32) -> Message>(
 /// right-aligned to the right edge.
 pub fn labeled_slider<'a, F: 'a + Fn(f32) -> Message>(
     label: &'a str,
-    range: std::ops::RangeInclusive<f32>,
+    spec: SliderSpec,
     value: f32,
     on_change: F,
     format: impl Fn(f32) -> String + 'a,
-    step: f32,
-    default: f32,
 ) -> Element<'a, Message> {
     labeled_row(
         label,
-        slider_with_value(range, value, on_change, format(value), step, default),
+        slider_with_value(spec, value, on_change, format(value)),
     )
     .height(ROW_HEIGHT)
     .into()
@@ -143,26 +135,22 @@ fn fader(theme: &iced::Theme, status: slider::Status) -> slider::Style {
 }
 
 /// A vertical fader: band name above (11 px, label colour), value below (11 px, title colour).
-/// Ctrl/Cmd-click resets it to `default`; Shift steps in tenths of `step`.
-#[allow(clippy::too_many_arguments)]
+/// Range and step come from `spec`; Ctrl/Cmd-click resets to `spec.default`.
 pub fn labeled_vertical_slider<'a, F: 'a + Fn(f32) -> Message>(
     label: String,
-    range: std::ops::RangeInclusive<f32>,
+    spec: SliderSpec,
     value: f32,
     on_change: F,
     format: impl Fn(f32) -> String + 'a,
-    step: f32,
     height: f32,
-    default: f32,
 ) -> Element<'a, Message> {
     column![
         text(label).size(TYPE_META).style(theme::text_label),
-        vertical_slider(range, value, on_change)
+        vertical_slider(spec.range(), value, on_change)
             .height(height)
             .width(SLIDER_HEIGHT)
-            .step(step)
-            .shift_step(step / FINE_STEP_DIVISOR)
-            .default(default)
+            .step(spec.step)
+            .default(spec.default)
             .style(fader),
         text(format(value)).size(TYPE_META).style(theme::text_title),
     ]

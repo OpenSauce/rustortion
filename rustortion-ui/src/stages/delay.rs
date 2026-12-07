@@ -49,39 +49,33 @@ pub fn view(
             column![
                 labeled_slider(
                     tr!(delay_time),
-                    DELAY.range(),
+                    DELAY,
                     cfg.delay_ms,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::Delay(DelayMessage::DelayTimeChanged(v))
                     ),
                     |v| format!("{v:.0} {}", tr!(ms)),
-                    DELAY.step,
-                    DELAY.default,
                 ),
                 labeled_slider(
                     tr!(feedback),
-                    FEEDBACK.range(),
+                    FEEDBACK,
                     cfg.feedback,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::Delay(DelayMessage::FeedbackChanged(v))
                     ),
                     |v| format!("{v:.2}"),
-                    FEEDBACK.step,
-                    FEEDBACK.default,
                 ),
                 labeled_slider(
                     tr!(dry_wet),
-                    MIX.range(),
+                    MIX,
                     cfg.mix,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::Delay(DelayMessage::MixChanged(v))
                     ),
                     |v| format!("{:.0}%", v * 100.0),
-                    MIX.step,
-                    MIX.default,
                 ),
             ]
             .spacing(SPACING_TIGHT)

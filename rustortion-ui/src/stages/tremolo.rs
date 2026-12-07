@@ -52,30 +52,24 @@ pub fn view(idx: usize, cfg: &TremoloConfig, state: StageViewState) -> Element<'
         column![
             labeled_slider(
                 tr!(rate),
-                RATE.range(),
+                RATE,
                 cfg.rate_hz,
                 move |v| Message::Stage(idx, StageMessage::Tremolo(TremoloMessage::RateChanged(v))),
                 |v| format!("{v:.2} {}", tr!(hz)),
-                RATE.step,
-                RATE.default,
             ),
             labeled_slider(
                 tr!(depth),
-                DEPTH.range(),
+                DEPTH,
                 cfg.depth,
                 move |v| Message::Stage(idx, StageMessage::Tremolo(TremoloMessage::DepthChanged(v))),
                 |v| format!("{:.0}%", v * 100.0),
-                DEPTH.step,
-                DEPTH.default,
             ),
             labeled_slider(
                 tr!(shape),
-                SHAPE.range(),
+                SHAPE,
                 cfg.shape,
                 move |v| Message::Stage(idx, StageMessage::Tremolo(TremoloMessage::ShapeChanged(v))),
                 |v| format!("{:.0}%", v * 100.0),
-                SHAPE.step,
-                SHAPE.default,
             ),
         ]
         .spacing(SPACING_TIGHT)

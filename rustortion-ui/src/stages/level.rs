@@ -38,12 +38,10 @@ pub fn view(
     stage_card(tr!(stage_level), idx, state, || {
         column![labeled_slider(
             tr!(gain),
-            GAIN.range(),
+            GAIN,
             cfg.gain,
             move |v| Message::Stage(idx, StageMessage::Level(LevelMessage::GainChanged(v))),
             |v| format!("{v:.2}"),
-            GAIN.step,
-            GAIN.default,
         ),]
         .spacing(SPACING_TIGHT)
         .into()

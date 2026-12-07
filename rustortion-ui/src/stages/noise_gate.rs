@@ -55,63 +55,53 @@ pub fn view(
             column![
                 labeled_slider(
                     tr!(threshold),
-                    THRESHOLD.range(),
+                    THRESHOLD,
                     cfg.threshold_db,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::NoiseGate(NoiseGateMessage::ThresholdChanged(v))
                     ),
                     |v| format!("{v:.1} {}", tr!(db)),
-                    THRESHOLD.step,
-                    THRESHOLD.default,
                 ),
                 labeled_slider(
                     tr!(ratio),
-                    RATIO.range(),
+                    RATIO,
                     cfg.ratio,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::NoiseGate(NoiseGateMessage::RatioChanged(v))
                     ),
                     |v| format!("{v:.0}:1"),
-                    RATIO.step,
-                    RATIO.default,
                 ),
                 labeled_slider(
                     tr!(attack),
-                    ATTACK.range(),
+                    ATTACK,
                     cfg.attack_ms,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::NoiseGate(NoiseGateMessage::AttackChanged(v))
                     ),
                     |v| format!("{v:.1} {}", tr!(ms)),
-                    ATTACK.step,
-                    ATTACK.default,
                 ),
                 labeled_slider(
                     tr!(hold),
-                    HOLD.range(),
+                    HOLD,
                     cfg.hold_ms,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::NoiseGate(NoiseGateMessage::HoldChanged(v))
                     ),
                     |v| format!("{v:.0} {}", tr!(ms)),
-                    HOLD.step,
-                    HOLD.default,
                 ),
                 labeled_slider(
                     tr!(release),
-                    RELEASE.range(),
+                    RELEASE,
                     cfg.release_ms,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::NoiseGate(NoiseGateMessage::ReleaseChanged(v))
                     ),
                     |v| format!("{v:.0} {}", tr!(ms)),
-                    RELEASE.step,
-                    RELEASE.default,
                 ),
             ]
             .spacing(SPACING_TIGHT)

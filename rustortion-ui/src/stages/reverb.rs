@@ -49,39 +49,33 @@ pub fn view(
             column![
                 labeled_slider(
                     tr!(room_size),
-                    ROOM_SIZE.range(),
+                    ROOM_SIZE,
                     cfg.room_size,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::Reverb(ReverbMessage::RoomSizeChanged(v))
                     ),
                     |v| format!("{:.0}%", v * 100.0),
-                    ROOM_SIZE.step,
-                    ROOM_SIZE.default,
                 ),
                 labeled_slider(
                     tr!(damping),
-                    DAMPING.range(),
+                    DAMPING,
                     cfg.damping,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::Reverb(ReverbMessage::DampingChanged(v))
                     ),
                     |v| format!("{:.0}%", v * 100.0),
-                    DAMPING.step,
-                    DAMPING.default,
                 ),
                 labeled_slider(
                     tr!(dry_wet),
-                    MIX.range(),
+                    MIX,
                     cfg.mix,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::Reverb(ReverbMessage::MixChanged(v))
                     ),
                     |v| format!("{:.0}%", v * 100.0),
-                    MIX.step,
-                    MIX.default,
                 ),
             ]
             .spacing(SPACING_TIGHT)

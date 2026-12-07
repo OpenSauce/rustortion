@@ -69,51 +69,43 @@ pub fn view(
                 }),
                 labeled_slider(
                     tr!(bass),
-                    BASS.range(),
+                    BASS,
                     cfg.bass,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::ToneStack(ToneStackMessage::BassChanged(v))
                     ),
                     |v| format!("{v:.2}"),
-                    BASS.step,
-                    BASS.default,
                 ),
                 labeled_slider(
                     tr!(mid),
-                    MID.range(),
+                    MID,
                     cfg.mid,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::ToneStack(ToneStackMessage::MidChanged(v))
                     ),
                     |v| format!("{v:.2}"),
-                    MID.step,
-                    MID.default,
                 ),
                 labeled_slider(
                     tr!(treble),
-                    TREBLE.range(),
+                    TREBLE,
                     cfg.treble,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::ToneStack(ToneStackMessage::TrebleChanged(v))
                     ),
                     |v| format!("{v:.2}"),
-                    TREBLE.step,
-                    TREBLE.default,
                 ),
                 labeled_slider(
                     tr!(presence),
-                    PRESENCE.range(),
+                    PRESENCE,
                     cfg.presence,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::ToneStack(ToneStackMessage::PresenceChanged(v))
                     ),
                     |v| format!("{v:.2}"),
-                    PRESENCE.step,
-                    PRESENCE.default,
                 ),
             ]
             .spacing(SPACING_TIGHT)

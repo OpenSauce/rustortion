@@ -79,21 +79,17 @@ fn band_rows<'a>(
     [
         labeled_slider(
             tr!(drive),
-            drive_spec.range(),
+            drive_spec,
             drive,
             on_drive,
             |v| format!("{:.0}%", v * 100.0),
-            drive_spec.step,
-            drive_spec.default,
         ),
         labeled_slider(
             tr!(level),
-            level_spec.range(),
+            level_spec,
             level,
             on_level,
             |v| format!("{v:.2}"),
-            level_spec.step,
-            level_spec.default,
         ),
     ]
 }
@@ -115,21 +111,17 @@ pub fn view(
                 [
                     labeled_slider(
                         tr!(low_freq),
-                        LOW_FREQ.range(),
+                        LOW_FREQ,
                         cfg.low_freq,
                         move |v| msg(idx, M::LowFreqChanged(v)),
                         |v| format!("{v:.0} {}", tr!(hz)),
-                        LOW_FREQ.step,
-                        LOW_FREQ.default,
                     ),
                     labeled_slider(
                         tr!(high_freq),
-                        HIGH_FREQ.range(),
+                        HIGH_FREQ,
                         cfg.high_freq,
                         move |v| msg(idx, M::HighFreqChanged(v)),
                         |v| format!("{v:.0} {}", tr!(hz)),
-                        HIGH_FREQ.step,
-                        HIGH_FREQ.default,
                     ),
                 ],
             );

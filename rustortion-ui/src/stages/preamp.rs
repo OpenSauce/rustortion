@@ -59,21 +59,17 @@ pub fn view(
             }),
             labeled_slider(
                 tr!(gain),
-                GAIN.range(),
+                GAIN,
                 cfg.gain,
                 move |v| Message::Stage(idx, StageMessage::Preamp(PreampMessage::GainChanged(v))),
                 |v| format!("{v:.1}"),
-                GAIN.step,
-                GAIN.default,
             ),
             labeled_slider(
                 tr!(bias),
-                BIAS.range(),
+                BIAS,
                 cfg.bias,
                 move |v| Message::Stage(idx, StageMessage::Preamp(PreampMessage::BiasChanged(v))),
                 |v| format!("{v:.2}"),
-                BIAS.step,
-                BIAS.default,
             ),
         ]
         .spacing(SPACING_TIGHT)
