@@ -147,6 +147,7 @@ impl History {
         self.open = None;
     }
 
+    /// The point steps stored from now on start at.
     pub const fn mark(&self) -> HistoryMark {
         HistoryMark(self.next_seq)
     }

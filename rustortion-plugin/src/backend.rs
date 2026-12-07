@@ -11,7 +11,6 @@ use rustortion_core::ir::loader::IrLoader;
 use rustortion_core::preset::stage_config::StageConfig;
 use rustortion_core::preset::{InputFilterConfig, Preset, PresetRef};
 use rustortion_ui::backend::{Capabilities, ExternalEvent, ParamBackend};
-use rustortion_ui::history::HistoryMark;
 
 use crate::SharedState;
 use crate::host_state::{CurrentPreset, resolve_chainless};
@@ -99,8 +98,6 @@ pub struct PluginBackend {
     /// The `chain_state` revision the editor's stages belong to.
     seen_revision: AtomicU64,
     sync: Mutex<EditorSync>,
-    /// The instance history's mark when this window opened (RL-3d3).
-    opened_at: HistoryMark,
 }
 
 impl PluginBackend {
@@ -114,7 +111,6 @@ impl PluginBackend {
             generation: params.chain_state.generation(),
             ..EditorSync::default()
         });
-        let opened_at = shared_state.undo_history().mark();
         Self {
             params,
             context,
@@ -122,7 +118,6 @@ impl PluginBackend {
             capabilities: Capabilities::plugin(),
             seen_revision,
             sync,
-            opened_at,
         }
     }
 
@@ -132,11 +127,6 @@ impl PluginBackend {
 
     pub(crate) const fn shared_state(&self) -> &Arc<SharedState> {
         &self.shared_state
-    }
-
-    /// Steps the instance history stored from here on were made in this window.
-    pub(crate) const fn opened_at(&self) -> HistoryMark {
-        self.opened_at
     }
 
     fn lock_sync(&self) -> MutexGuard<'_, EditorSync> {

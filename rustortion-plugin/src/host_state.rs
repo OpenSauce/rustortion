@@ -43,6 +43,8 @@ pub struct ChainView {
     pub current: Option<CurrentPreset>,
     pub revision: u64,
     pub edits: u64,
+    /// Host state loads and host preset picks so far: what replaced the rig (UN-8).
+    pub replaced: (u64, u64),
 }
 
 impl ChainView {
@@ -74,6 +76,8 @@ pub struct PersistedChain {
     revision: AtomicU64,
     /// Accepted editor writes. Bumped under the slot's lock.
     edits: AtomicU64,
+    /// Host preset picks applied (`clear_for_preset`). Bumped under the slot's lock.
+    host_picks: AtomicU64,
 }
 
 impl PersistedChain {
@@ -122,6 +126,7 @@ impl PersistedChain {
             current: guard.current.clone(),
             revision: self.revision(),
             edits: self.edits(),
+            replaced: (self.generation(), self.host_picks.load(Ordering::Acquire)),
         }
     }
 
@@ -200,7 +205,8 @@ impl PersistedChain {
         }
         guard.stages = None;
         guard.current = Some(current);
-        // Bumped before the guard drops, so a snapshot never pairs the old chain with it.
+        // Bumped before the guard drops, so a snapshot never pairs the old chain with them.
+        self.host_picks.fetch_add(1, Ordering::AcqRel);
         self.revision.fetch_add(1, Ordering::AcqRel);
         drop(guard);
         true
@@ -589,6 +595,28 @@ mod tests {
         chain.deserialize_fields(&fields(Some(TWO_STAGES_JSON)));
         assert!(!chain.clear_for_preset(generation, current("Djent", 5, 1.0)));
         assert!(chain.current().is_none());
+    }
+
+    /// RL-3d3: the view counts host loads and accepted host picks; editor writes count neither.
+    #[test]
+    fn the_view_counts_what_replaced_the_rig() {
+        let chain = PersistedChain::default();
+        assert_eq!(chain.snapshot().replaced, (0, 0));
+        editor_store(&chain, &two_stages());
+        assert!(chain.store_current_from_editor(current("Clean", 1, 1.0), chain.revision()));
+        chain.mark_changed();
+        assert_eq!(chain.snapshot().replaced, (0, 0));
+        assert!(chain.clear_for_preset(chain.generation(), current("Crunch", 4, 0.3)));
+        assert_eq!(chain.snapshot().replaced, (0, 1));
+        let generation = chain.generation();
+        chain.deserialize_fields(&fields(Some(TWO_STAGES_JSON)));
+        assert_eq!(chain.snapshot().replaced, (1, 1));
+        assert!(!chain.clear_for_preset(generation, current("Djent", 5, 1.0)));
+        assert_eq!(
+            chain.snapshot().replaced,
+            (1, 1),
+            "a refused clear is no pick"
+        );
     }
 
     // --- PS-5a: the restore rules, over a list in non-name order ---
