@@ -476,8 +476,10 @@ impl PresetHandler {
     }
 
     /// A factory preset holds `name` and no user preset does: the library would refuse it.
+    /// Shared only: a local store looks up by name alone, so it has no factory namespace.
     fn name_reserved(&self, name: &str) -> bool {
-        self.entry(&PresetRef::factory(name)).is_some()
+        matches!(self.store, Store::Shared(_))
+            && self.entry(&PresetRef::factory(name)).is_some()
             && self.entry(&PresetRef::user(name)).is_none()
     }
 
