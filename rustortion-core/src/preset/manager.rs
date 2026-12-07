@@ -247,6 +247,7 @@ impl Manager {
             return self.place(name, bytes, IfPresent::ChangedElsewhere, io);
         };
         // Accepted TOCTOU: a write landing between this compare and the rename is lost.
+        // The baseline is the last scan's, not the rig-load's (review M1, a later PS task).
         match fs::read(&loaded.path) {
             Ok(current) if loaded.matches(&current) => {
                 let target = loaded.path.clone();
@@ -1097,6 +1098,30 @@ mod tests {
         assert!(temp_files(dir.path()).is_empty());
     }
 
+    /// The race the opening rescan cannot see: A's file lands after B's scan listed the
+    /// folder. B's `path_for` steps aside from the occupied plain name; the step-aside
+    /// rescan must find "Lead" rather than write a second file carrying it.
+    #[test]
+    fn step_aside_rescans_before_writing_a_second_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = Manager::new(dir.path()).unwrap();
+        let mut b = Manager::new(dir.path()).unwrap();
+        a.save_preset(&preset_with_pitch("Lead", 1), SaveMode::New)
+            .unwrap();
+
+        // Straight to placement, skipping `save_with`'s opening rescan: B is still stale.
+        assert!(!b.preset_exists("Lead"));
+        let bytes = serde_json::to_vec_pretty(&preset_with_pitch("Lead", 2)).unwrap();
+        let err = b
+            .place("Lead", &bytes, IfPresent::NameTaken, &PlaceIo::production())
+            .unwrap_err();
+
+        assert!(matches!(err, SaveError::NameTaken), "{err}");
+        assert_eq!(files_named(dir.path(), "Lead").len(), 1, "duplicate name");
+        assert_eq!(json_files(dir.path()).len(), 1);
+        assert!(temp_files(dir.path()).is_empty());
+    }
+
     #[test]
     fn new_save_rescans_first() {
         let dir = tempfile::tempdir().unwrap();
@@ -1167,6 +1192,27 @@ mod tests {
             .unwrap();
         assert_eq!(stored(&path).pitch_shift_semitones, 4);
         assert!(a.preset_exists("Lead"));
+    }
+
+    /// Our own saves refresh the Update baseline, so back-to-back saves are never "changed elsewhere".
+    #[test]
+    fn update_after_own_save_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = Manager::new(dir.path()).unwrap();
+        let path = dir.path().join("Lead.json");
+
+        let saves = [
+            (SaveMode::New, 1),
+            (SaveMode::Update, 2),
+            (SaveMode::Update, 3),
+            (SaveMode::ConfirmedOverwrite, 4),
+            (SaveMode::Update, 5),
+        ];
+        for (mode, pitch) in saves {
+            a.save_preset(&preset_with_pitch("Lead", pitch), mode)
+                .unwrap_or_else(|e| panic!("{mode:?} after own save: {e}"));
+            assert_eq!(stored(&path).pitch_shift_semitones, pitch, "{mode:?}");
+        }
     }
 
     #[test]

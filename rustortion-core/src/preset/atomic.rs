@@ -21,25 +21,41 @@ pub enum Placed {
     Taken,
 }
 
+/// Temp names tried before giving up when each one is already taken.
+const MAX_TEMP_ATTEMPTS: usize = 8;
+
 /// Write `bytes` to `.<stem>.<pid>.<n>.tmp` in `dir` and `sync_all` it.
 /// On failure the temp file is removed.
 pub fn write_temp(dir: &Path, stem: &str, bytes: &[u8]) -> io::Result<PathBuf> {
-    let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".{stem}.{}.{n}.tmp", std::process::id()));
+    write_temp_with(dir, stem, bytes, || {
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    })
+}
 
-    let result = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .and_then(|mut file| write_synced(&mut file, bytes));
-
-    match result {
-        Ok(()) => Ok(tmp),
-        Err(e) => {
-            remove_quietly(&tmp);
-            Err(e)
-        }
+/// [`write_temp`] with the counter injected. A taken name belongs to someone else
+/// (a second copy of this crate in the process, a reused pid): skip it, never remove it.
+fn write_temp_with(
+    dir: &Path,
+    stem: &str,
+    bytes: &[u8],
+    mut next: impl FnMut() -> u64,
+) -> io::Result<PathBuf> {
+    for _ in 0..MAX_TEMP_ATTEMPTS {
+        let tmp = dir.join(format!(".{stem}.{}.{}.tmp", std::process::id(), next()));
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        // Only now is `tmp` ours to remove.
+        return write_synced(&mut file, bytes)
+            .map(|()| tmp.clone())
+            .inspect_err(|_| remove_quietly(&tmp));
     }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "every temp file name tried was taken",
+    ))
 }
 
 /// Move `tmp` over `target`, replacing it. `tmp` is removed if this fails.
@@ -193,6 +209,27 @@ mod tests {
             assert!(name.starts_with(".Lead."), "{name}");
         }
         assert_eq!(fs::read(&a).unwrap(), b"a");
+    }
+
+    /// Someone else's file at our temp name is skipped and left alone, never removed.
+    #[test]
+    fn write_temp_skips_a_taken_name_without_removing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        let theirs = dir.path().join(format!(".Lead.{pid}.7.tmp"));
+        fs::write(&theirs, b"theirs").unwrap();
+
+        let mut counter = [7, 8].into_iter();
+        let ours =
+            write_temp_with(dir.path(), "Lead", b"ours", || counter.next().unwrap()).unwrap();
+        assert_eq!(ours, dir.path().join(format!(".Lead.{pid}.8.tmp")));
+        assert_eq!(fs::read(&ours).unwrap(), b"ours");
+        assert_eq!(fs::read(&theirs).unwrap(), b"theirs");
+
+        // Every name taken: fail, and still leave the other file alone.
+        let err = write_temp_with(dir.path(), "Lead", b"ours", || 7).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&theirs).unwrap(), b"theirs");
     }
 
     /// M5: vfat's `link(2)` gives `EPERM`; only `AlreadyExists` means "taken".

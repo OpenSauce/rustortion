@@ -204,7 +204,7 @@ impl PresetHandler {
                 self.available_presets = preset_names(&self.preset_manager);
             }
             // Another instance saved this name, or changed the file, since we loaded:
-            // ask, and Yes sends `SaveConfirmed`. The folder changed, so refresh the list.
+            // ask, and Yes sends `SaveConfirmed`. Refresh the list: a NameTaken save rescanned.
             Err(SaveError::NameTaken | SaveError::ChangedElsewhere) => {
                 debug!("Preset {name} changed on disk; asking before overwriting");
                 self.available_presets = preset_names(&self.preset_manager);
