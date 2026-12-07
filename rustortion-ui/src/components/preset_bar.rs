@@ -61,7 +61,6 @@ pub enum Prompt {
 
 /// States the shared preset folder adds (PS-SHARE): drawn here, all false until PS-4 sets them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[allow(clippy::struct_excessive_bools)]
 pub struct ShareLooks {
     /// The selected preset is a factory preset (TB-11).
     pub factory: bool,
@@ -98,7 +97,7 @@ impl PresetItem {
 
 impl PartialEq for PresetItem {
     fn eq(&self, other: &Self) -> bool {
-        self.name == other.name && self.factory == other.factory
+        self.name == other.name
     }
 }
 
@@ -741,7 +740,12 @@ mod tests {
         assert_eq!(item.to_string(), "Clean \u{b7} Factory");
         assert_eq!(item.clone().closed().to_string(), "Clean");
         assert_eq!(item.clone().closed(), item);
-        assert_ne!(PresetItem::new("Clean".into(), false), item);
+        assert_eq!(
+            PresetItem::new("Clean".into(), false),
+            item,
+            "the reference only"
+        );
+        assert_ne!(PresetItem::new("Lead".into(), true), item);
         assert_eq!(PresetItem::new("Lead".into(), false).to_string(), "Lead");
     }
 
