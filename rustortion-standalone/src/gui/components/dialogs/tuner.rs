@@ -1,13 +1,12 @@
-use iced::widget::{column, container, row, rule, space, text};
+use iced::widget::{column, row, space, text};
 use iced::{Alignment, Element, Length};
 
 use crate::tr;
 use rustortion_core::tuner::TunerInfo;
-use rustortion_ui::components::dialogs::common::{dialog_container, dialog_title_row};
-use rustortion_ui::components::dialogs::{DIALOG_CONTENT_PADDING, DIALOG_CONTENT_SPACING};
+use rustortion_ui::components::dialogs::common::Sheet;
 use rustortion_ui::components::widgets::common::{SPACING_NORMAL, SPACING_TIGHT, TEXT_SIZE_INFO};
 use rustortion_ui::messages::TunerMessage;
-use rustortion_ui::theme;
+use rustortion_ui::theme::{self, TUNER_SHEET_WIDTH};
 
 pub struct TunerDisplay {
     info: TunerInfo,
@@ -50,8 +49,6 @@ impl TunerDisplay {
             return None;
         }
 
-        let title_row = dialog_title_row(tr!(tuner_title), TunerMessage::Toggle);
-
         let note_display = if let Some(ref note) = self.info.note {
             text(note).size(96).style(if self.info.in_tune {
                 theme::text_success
@@ -84,25 +81,15 @@ impl TunerDisplay {
 
         let tuner_display = column![note_display, freq_display, cents_indicator, status_text,]
             .spacing(SPACING_NORMAL)
-            .align_x(Alignment::Center);
+            .align_x(Alignment::Center)
+            .width(Length::Fill);
 
-        let tuner_centered = container(tuner_display)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .center_x(Length::Fill)
-            .center_y(Length::Fill);
-
-        let dialog_content = column![
-            title_row,
-            rule::horizontal(1).style(theme::rule),
-            tuner_centered,
-        ]
-        .spacing(DIALOG_CONTENT_SPACING)
-        .padding(DIALOG_CONTENT_PADDING)
-        .width(Length::Fill)
-        .height(Length::Fill);
-
-        Some(dialog_container(dialog_content.into()))
+        // The built tuner inside a 480 sheet until its widget bar lands (RL-2e).
+        Some(
+            Sheet::new(TUNER_SHEET_WIDTH, tr!(tuner_title), TunerMessage::Toggle)
+                .flowing(tuner_display)
+                .into_element(),
+        )
     }
 
     fn cents_display(&self) -> Element<'static, TunerMessage> {

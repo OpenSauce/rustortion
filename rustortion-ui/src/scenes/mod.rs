@@ -7,6 +7,7 @@
 pub mod backend;
 #[cfg(test)]
 mod checks;
+pub mod dialogs;
 pub mod hashes;
 pub mod render;
 
@@ -23,6 +24,7 @@ use rustortion_core::preset::{InputFilterConfig, Preset};
 
 use crate::app::SharedApp;
 use crate::backend::ParamBackend;
+use crate::components::dialogs::common::over;
 use crate::components::ir_cabinet_control::IrCabinetControl;
 use crate::components::nam_browser::NamBrowser;
 use crate::components::peak_meter::PeakMeterDisplay;
@@ -78,6 +80,8 @@ pub struct Scene {
     pub theme: ColorTheme,
     /// State no message can reach (no IR picked), applied before `messages`.
     pub prepare: Option<fn(&mut SharedApp<SceneBackend>)>,
+    /// A standalone dialog drawn as a sheet over the window.
+    pub overlay: Option<dialogs::Overlay>,
 }
 
 impl Scene {
@@ -95,7 +99,13 @@ impl Scene {
             messages,
             theme: ColorTheme::DEFAULT,
             prepare: None,
+            overlay: None,
         }
+    }
+
+    const fn with_overlay(mut self, overlay: dialogs::Overlay) -> Self {
+        self.overlay = Some(overlay);
+        self
     }
 
     const fn with_theme(mut self, theme: ColorTheme) -> Self {
@@ -134,11 +144,16 @@ impl Scene {
     pub fn root<'a>(&self, app: &'a SharedApp<SceneBackend>) -> Element<'a, Message> {
         match self.shell {
             Shell::Plugin => app.view(),
-            // `AmplifierApp::view` with no dialog open.
-            Shell::Standalone => container(app.view())
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into(),
+            // `AmplifierApp::view`: the window, and an open dialog's sheet over it.
+            Shell::Standalone => {
+                let main = container(app.view())
+                    .width(Length::Fill)
+                    .height(Length::Fill);
+                match self.overlay.and_then(|overlay| overlay(app)) {
+                    Some(sheet) => over(main, sheet),
+                    None => main.into(),
+                }
+            }
         }
     }
 
@@ -372,7 +387,48 @@ pub fn all() -> Vec<Scene> {
             (800.0, 600.0),
             || amp_stage_second(StageType::Compressor),
         ),
+        // RL-2 §D: each standalone dialog as a sheet over the AMP tab, in Rail as drawn.
+        dialog("standalone-settings-rail-800x600", dialogs::settings),
+        dialog(
+            "standalone-settings-mismatch-rail-800x600",
+            dialogs::settings_mismatch,
+        ),
+        dialog("standalone-midi-rail-800x600", dialogs::midi),
+        dialog(
+            "standalone-midi-learning-rail-800x600",
+            dialogs::midi_learning,
+        ),
+        dialog(
+            "standalone-midi-captured-rail-800x600",
+            dialogs::midi_captured,
+        ),
+        Scene::new(
+            "standalone-hotkeys-rail-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || dialogs::hotkey_capture(Some("Scene Lead")),
+        )
+        .with_theme(ColorTheme::Rail)
+        .with_prepare(dialogs::hotkey_mappings)
+        .with_overlay(dialogs::hotkeys),
+        // D-7: captured, no preset yet, so Confirm Mapping is disabled.
+        Scene::new(
+            "standalone-hotkeys-unchosen-rail-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || dialogs::hotkey_capture(None),
+        )
+        .with_theme(ColorTheme::Rail)
+        .with_prepare(dialogs::hotkey_mappings)
+        .with_overlay(dialogs::hotkeys),
     ]
+}
+
+/// A standalone scene with `overlay` open over the AMP tab, in Rail.
+const fn dialog(id: &'static str, overlay: dialogs::Overlay) -> Scene {
+    Scene::new(id, Shell::Standalone, (800.0, 600.0), dialogs::under_sheet)
+        .with_theme(ColorTheme::Rail)
+        .with_overlay(overlay)
 }
 
 fn input_lowpass_off() -> Vec<Message> {
@@ -566,6 +622,21 @@ mod tests {
         let settings = by_id("plugin-settings-900x700").expect("scene");
         assert_eq!(settings.shell, Shell::Plugin);
         assert_eq!(settings.app().active_tab, Tab::Nam);
+    }
+
+    #[test]
+    fn dialog_scenes_draw_a_sheet_and_no_other_scene_does() {
+        for s in all() {
+            let app = s.app();
+            let sheet = s.overlay.and_then(|overlay| overlay(&app)).is_some();
+            let dialog = ["settings", "midi", "hotkeys", "tuner"]
+                .iter()
+                .any(|d| s.id.starts_with(&format!("standalone-{d}-")));
+            assert_eq!(sheet, dialog, "{}", s.id);
+            if dialog {
+                assert_eq!(s.shell, Shell::Standalone, "{}", s.id);
+            }
+        }
     }
 
     #[test]

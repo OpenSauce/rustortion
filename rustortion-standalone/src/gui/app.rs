@@ -15,6 +15,7 @@ use crate::settings::Settings;
 use rustortion_core::audio::engine::{newly_rejected, rejected_messages_warning};
 use rustortion_ui::app::{SharedApp, UpdateResult};
 use rustortion_ui::backend::ParamBackend;
+use rustortion_ui::components::dialogs;
 use rustortion_ui::components::ir_cabinet_control::IrCabinetControl;
 use rustortion_ui::components::nam_browser::NamBrowser;
 use rustortion_ui::components::peak_meter::PeakMeterDisplay;
@@ -174,7 +175,9 @@ impl AmplifierApp {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
-        let main_content = self.shared.view();
+        let main_content = container(self.shared.view())
+            .width(Length::Fill)
+            .height(Length::Fill);
 
         let dialogs = [
             self.settings_handler.view(self.shared.theme),
@@ -183,13 +186,10 @@ impl AmplifierApp {
             self.shared.hotkey_handler.view(),
         ];
 
-        if let Some(dialog) = dialogs.into_iter().flatten().next() {
-            dialog
-        } else {
-            container(main_content)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
+        // An open dialog is a sheet over the still-drawn window (RL-2 D-1).
+        match dialogs.into_iter().flatten().next() {
+            Some(sheet) => dialogs::common::over(main_content, sheet),
+            None => main_content.into(),
         }
     }
 

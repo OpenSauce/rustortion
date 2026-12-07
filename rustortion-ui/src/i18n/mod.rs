@@ -110,6 +110,8 @@ pub struct Translations {
     pub cancel: &'static str,
     pub apply: &'static str,
     pub language: &'static str,
+    /// The Settings sheet's last section head (RL-2 §L).
+    pub general_section: &'static str,
     /// Theme picker label and the two theme names (P-1: proper names in every language).
     pub theme: &'static str,
     pub theme_tokyo_night: &'static str,
@@ -389,6 +391,7 @@ pub static EN: Translations = Translations {
     cancel: "Cancel",
     apply: "Apply",
     language: "Language:",
+    general_section: "General",
     theme: "Theme",
     theme_tokyo_night: "Tokyo Night",
     theme_rail: "Rail",
@@ -658,6 +661,7 @@ pub static ZH_CN: Translations = Translations {
     cancel: "取消",
     apply: "应用",
     language: "语言:",
+    general_section: "通用",
     theme: "主题",
     theme_tokyo_night: "Tokyo Night",
     theme_rail: "Rail",
@@ -968,6 +972,14 @@ mod tests {
         assert_eq!(
             (ZH_CN.theme, ZH_CN.theme_tokyo_night, ZH_CN.theme_rail),
             ("主题", "Tokyo Night", "Rail")
+        );
+    }
+
+    #[test]
+    fn general_section_matches_rl2_section_l() {
+        assert_eq!(
+            (EN.general_section, ZH_CN.general_section),
+            ("General", "通用")
         );
     }
 

@@ -441,6 +441,10 @@ impl<B: ParamBackend> SharedApp<B> {
         key: &iced::keyboard::Key,
         modifiers: iced::keyboard::Modifiers,
     ) -> UpdateResult {
+        // The plugin's sheet blocks keys as the standalone's dialogs do (D-2).
+        if self.show_settings {
+            return UpdateResult::Handled(Task::none());
+        }
         if self.hotkey_handler.is_learning() {
             self.hotkey_handler.on_key_input(key, modifiers);
             return UpdateResult::Handled(Task::none());
@@ -1312,5 +1316,26 @@ mod tests {
         // Nor can the sheet open there: the Settings dialog has the Theme row.
         standalone.update(Message::OpenSettingsSheet);
         assert!(!standalone.show_settings);
+    }
+
+    #[test]
+    fn the_settings_sheet_blocks_hotkeys() {
+        use crate::hotkey::HotkeyMapping;
+        let mut app = app(Vec::new());
+        app.hotkey_handler = HotkeyHandler::new(HotkeySettings {
+            mappings: vec![HotkeyMapping::new("k".into(), Vec::new(), "Clean".into())],
+        });
+        let press = |app: &mut SharedApp<MockBackend>| match app.update(Message::KeyPressed(
+            keyboard::Key::Character("k".into()),
+            keyboard::Modifiers::empty(),
+        )) {
+            UpdateResult::Handled(task) => task.units(),
+            UpdateResult::Unhandled(msg) => panic!("{msg:?} unhandled"),
+        };
+        assert!(press(&mut app) > 0, "a mapped key fires with no sheet");
+        app.update(Message::OpenSettingsSheet);
+        assert_eq!(press(&mut app), 0, "the sheet must swallow the key");
+        app.update(Message::CloseSettingsSheet);
+        assert!(press(&mut app) > 0, "keys work again once it closes");
     }
 }

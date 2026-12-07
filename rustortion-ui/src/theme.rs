@@ -38,6 +38,11 @@ pub const TITLE_EDGE: f32 = 74.0;
 pub const LABEL_COLUMN: f32 = 144.0;
 /// The narrower label column of a pane beside a list (the NAM stage pane, N-7).
 pub const PANE_LABEL_COLUMN: f32 = 96.0;
+/// A dialog sheet's label column, from the row inset to the field (D-3).
+pub const DIALOG_LABEL_COLUMN: f32 = 176.0;
+/// Sheet widths: Settings, MIDI and Hotkeys; the Tuner (D-1, H-13).
+pub const SHEET_WIDTH: f32 = 640.0;
+pub const TUNER_SHEET_WIDTH: f32 = 480.0;
 /// The widest the content column grows; wider windows centre it (W-1).
 pub const COLUMN_MAX: f32 = 1040.0;
 /// "Output" / "Preset": the meter and the preset pick list both start at 74 (T-1).
