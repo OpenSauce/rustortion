@@ -4,6 +4,7 @@ mod atomic;
 pub mod factory;
 pub mod library;
 pub mod manager;
+pub mod migrate;
 pub mod stage_config;
 
 use crate::amp::stages::common::finite_or;
@@ -15,6 +16,7 @@ pub use library::{
     user_preset_dir, user_preset_dir_from,
 };
 pub use manager::{Manager, SaveError, SaveMode};
+pub use migrate::{MigrationReport, default_sources, migrate};
 pub use stage_config::{StageCategory, StageConfig, StageType};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
