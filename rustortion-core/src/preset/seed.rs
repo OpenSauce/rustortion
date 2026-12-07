@@ -13,10 +13,11 @@ use super::migrate::PAST_SHIPPED_HASHES;
 use log::warn;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// The record of seeded names, in the user folder. Not `*.json`, so scans never list it.
 pub const SEED_RECORD: &str = ".rustortion-seeded";
@@ -25,6 +26,10 @@ pub const SEED_LOCK: &str = ".rustortion-seed.lock";
 const RECORD_VERSION: u32 = 1;
 /// Unlocked passes re-check the record after writing it; this bounds the rewrites.
 const MAX_COMMITS: usize = 3;
+/// How long a pass waits for another seeder's lock before skipping (a hung host must not
+/// hang start-up). The pass itself takes milliseconds.
+pub const LOCK_WAIT: Duration = Duration::from_secs(2);
+const LOCK_RETRY: Duration = Duration::from_millis(25);
 
 /// Why a whole pass, or its record write, did not happen.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,12 +41,16 @@ pub enum SeedError {
     Record(String),
     /// The presets were placed but the record was not written; the next pass records them.
     RecordWrite(String),
+    /// Another seeder held the lock past [`LOCK_WAIT`]: skipped, nothing written, retried
+    /// next pass.
+    Busy,
 }
 
 impl std::fmt::Display for SeedError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Folder(why) | Self::Record(why) | Self::RecordWrite(why) => f.write_str(why),
+            Self::Busy => write!(f, "skipped: {SEED_LOCK} is held by another seeder"),
         }
     }
 }
@@ -69,11 +78,11 @@ impl SeedReport {
     }
 
     /// The reason for a "could not set up the preset folder" line, if there is one. An
-    /// unreadable record is only logged: the folder was set up by someone.
+    /// unreadable record or a busy lock is only logged: someone else set the folder up.
     pub fn failure(&self) -> Option<&str> {
         match &self.error {
             Some(SeedError::Folder(why) | SeedError::RecordWrite(why)) => Some(why),
-            Some(SeedError::Record(_)) => None,
+            Some(SeedError::Record(_) | SeedError::Busy) => None,
             None => self.failed.first().map(|(_, why)| why.as_str()),
         }
     }
@@ -152,7 +161,8 @@ pub fn seed(user_dir: &Path, manifest: &[FactoryFile]) -> SeedReport {
         |manager: &mut Manager, name: &str, bytes: &[u8]| manager.place_raw(name, bytes);
     let mut seam = Seam {
         place: &mut place,
-        lock: File::lock,
+        lock: File::try_lock,
+        lock_wait: LOCK_WAIT,
         hook: &mut |_| {},
     };
     let report = seed_with(user_dir, manifest, PAST_SHIPPED_HASHES, &mut seam);
@@ -176,7 +186,8 @@ type PlaceFn<'a> = dyn FnMut(&mut Manager, &str, &[u8]) -> Result<(), SaveError>
 /// The pass's injectable operations.
 struct Seam<'a> {
     place: &'a mut PlaceFn<'a>,
-    lock: fn(&File) -> io::Result<()>,
+    lock: fn(&File) -> Result<(), TryLockError>,
+    lock_wait: Duration,
     hook: &'a mut (dyn FnMut(Point) + 'a),
 }
 
@@ -193,9 +204,12 @@ fn seed_with(
         report.error = Some(SeedError::Folder(e.to_string()));
         return report;
     }
-    let Ok(lock) = acquire_lock(dir, seam.lock) else {
-        report.error = Some(SeedError::Folder(format!("cannot lock {SEED_LOCK}")));
-        return report;
+    let lock = match acquire_lock(dir, seam.lock, seam.lock_wait) {
+        Ok(lock) => lock,
+        Err(e) => {
+            report.error = Some(e);
+            return report;
+        }
     };
     let mut ours = match read_record(dir) {
         Recorded::Absent => BTreeSet::new(),
@@ -279,7 +293,12 @@ fn refresh(
 
 /// The lock file, locked; `None` to go on unlocked. An unopenable lock file means a folder
 /// no one can write, so there is nothing to race; `Unsupported` is some network filesystems.
-fn acquire_lock(dir: &Path, lock: fn(&File) -> io::Result<()>) -> Result<Option<File>, ()> {
+/// A lock still held elsewhere after `wait` is [`SeedError::Busy`].
+fn acquire_lock(
+    dir: &Path,
+    try_lock: fn(&File) -> Result<(), TryLockError>,
+    wait: Duration,
+) -> Result<Option<File>, SeedError> {
     let file = match OpenOptions::new()
         .read(true)
         .write(true)
@@ -293,15 +312,25 @@ fn acquire_lock(dir: &Path, lock: fn(&File) -> io::Result<()>) -> Result<Option<
             return Ok(None);
         }
     };
-    match lock(&file) {
-        Ok(()) => Ok(Some(file)),
-        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
-            warn!("Seeding presets unlocked: {e}");
-            Ok(None)
-        }
-        Err(e) => {
-            warn!("Not seeding presets: cannot lock {SEED_LOCK}: {e}");
-            Err(())
+    let start = Instant::now();
+    loop {
+        match try_lock(&file) {
+            Ok(()) => return Ok(Some(file)),
+            Err(TryLockError::WouldBlock) if start.elapsed() < wait => {
+                std::thread::sleep(LOCK_RETRY);
+            }
+            Err(TryLockError::WouldBlock) => {
+                warn!("Not seeding presets: {}", SeedError::Busy);
+                return Err(SeedError::Busy);
+            }
+            Err(TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => {
+                warn!("Seeding presets unlocked: {e}");
+                return Ok(None);
+            }
+            Err(TryLockError::Error(e)) => {
+                warn!("Not seeding presets: cannot lock {SEED_LOCK}: {e}");
+                return Err(SeedError::Folder(format!("cannot lock {SEED_LOCK}: {e}")));
+            }
         }
     }
 }
@@ -346,7 +375,7 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
-    use std::time::{Duration, Instant, SystemTime};
+    use std::time::SystemTime;
 
     /// A pass without the process guard, with production I/O.
     fn pass(dir: &Path, manifest: &[FactoryFile]) -> SeedReport {
@@ -356,7 +385,8 @@ mod tests {
     fn pass_with(dir: &Path, manifest: &[FactoryFile], place: &mut PlaceFn<'_>) -> SeedReport {
         let mut seam = Seam {
             place,
-            lock: File::lock,
+            lock: File::try_lock,
+            lock_wait: LOCK_WAIT,
             hook: &mut |_| {},
         };
         seed_with(dir, manifest, PAST_SHIPPED_HASHES, &mut seam)
@@ -590,7 +620,8 @@ mod tests {
             let mut place = |m: &mut Manager, n: &str, b: &[u8]| m.place_raw(n, b);
             let mut seam = Seam {
                 place: &mut place,
-                lock: File::lock,
+                lock: File::try_lock,
+                lock_wait: LOCK_WAIT,
                 hook: &mut |_| {},
             };
             seed_with(dir, &release, &past, &mut seam)
@@ -832,8 +863,10 @@ mod tests {
         assert_eq!(recorded(dir), manifest_names());
     }
 
-    fn unsupported(_: &File) -> io::Result<()> {
-        Err(io::Error::from(io::ErrorKind::Unsupported))
+    fn unsupported(_: &File) -> Result<(), TryLockError> {
+        Err(TryLockError::Error(io::Error::from(
+            io::ErrorKind::Unsupported,
+        )))
     }
 
     /// C3: without a lock (some network filesystems) the record is read, merged and written,
@@ -850,6 +883,7 @@ mod tests {
                 let mut seam = Seam {
                     place: &mut place_b,
                     lock: unsupported,
+                    lock_wait: LOCK_WAIT,
                     hook: &mut |_| {},
                 };
                 assert!(seed_with(tmp.path(), second, PAST_SHIPPED_HASHES, &mut seam).is_clean());
@@ -859,6 +893,7 @@ mod tests {
         let mut seam = Seam {
             place: &mut place,
             lock: unsupported,
+            lock_wait: LOCK_WAIT,
             hook: &mut |_| {},
         };
         assert!(seed_with(tmp.path(), first, PAST_SHIPPED_HASHES, &mut seam).is_clean());
@@ -882,6 +917,7 @@ mod tests {
         let mut seam = Seam {
             place: &mut place,
             lock: unsupported,
+            lock_wait: LOCK_WAIT,
             hook: &mut hook,
         };
         assert!(seed_with(dir, FACTORY_MANIFEST, PAST_SHIPPED_HASHES, &mut seam).is_clean());
@@ -902,6 +938,41 @@ mod tests {
         let again = seed(tmp.path(), FACTORY_MANIFEST);
         assert!(again.already_done, "{again:?}");
         assert!(!tmp.path().join("Crunch.json").exists());
+    }
+
+    /// A lock held elsewhere (a host hung mid-pass) makes `seed` give up after `LOCK_WAIT`:
+    /// nothing written, the record untouched, and the next call retries.
+    #[test]
+    fn a_held_lock_skips_the_pass_within_the_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let record = r#"{"version": 1, "names": ["Bitey"]}"#;
+        fs::write(dir.join(SEED_RECORD), record).unwrap();
+        let holder = File::create(dir.join(SEED_LOCK)).unwrap();
+        holder.lock().unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        let worker = {
+            let dir = dir.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(seed(&dir, FACTORY_MANIFEST));
+            })
+        };
+        // A blocking wait fails here; unwinding drops `holder`, which frees the worker.
+        let report = rx
+            .recv_timeout(LOCK_WAIT + Duration::from_secs(3))
+            .expect("seed waited on the lock");
+        assert!(start.elapsed() < LOCK_WAIT + Duration::from_secs(1));
+        assert_eq!(report.error, Some(SeedError::Busy), "{report:?}");
+        assert_eq!(report.failure(), None);
+        assert!(files_by_name(&dir).is_empty(), "wrote while locked out");
+        assert_eq!(fs::read_to_string(dir.join(SEED_RECORD)).unwrap(), record);
+
+        drop(holder);
+        worker.join().unwrap();
+        assert!(seed(&dir, FACTORY_MANIFEST).is_clean(), "not retried");
+        assert_eq!(files_by_name(&dir).len(), FACTORY_MANIFEST.len() - 1);
     }
 
     /// Restores a path's permissions on drop, so the temp dir can be removed.
