@@ -1,8 +1,10 @@
 use iced::Task;
+use iced::keyboard::Key;
+use iced::keyboard::key::Named;
 
 use super::{SharedApp, UpdateResult};
 use crate::backend::ParamBackend;
-use crate::messages::{HotkeyMessage, Message, PresetMessage};
+use crate::messages::{HotkeyMessage, Message, PresetGuiMessage, PresetMessage};
 
 impl<B: ParamBackend> SharedApp<B> {
     pub(super) fn handle_hotkey(&mut self, msg: HotkeyMessage) -> UpdateResult {
@@ -21,6 +23,9 @@ impl<B: ParamBackend> SharedApp<B> {
         key: &iced::keyboard::Key,
         modifiers: iced::keyboard::Modifiers,
     ) -> UpdateResult {
+        if matches!(key, Key::Named(Named::Escape)) {
+            return self.escape();
+        }
         // The plugin's sheet blocks keys as the standalone's dialogs do (D-2).
         if self.show_settings {
             return UpdateResult::Handled(Task::none());
@@ -40,5 +45,23 @@ impl<B: ParamBackend> SharedApp<B> {
         }
 
         UpdateResult::Handled(Task::none())
+    }
+
+    /// Esc does what the topmost Close or Cancel does; with nothing open it does nothing.
+    fn escape(&mut self) -> UpdateResult {
+        let message = if self.show_settings {
+            Message::CloseSettingsSheet
+        } else if self.hotkey_handler.is_learning() {
+            HotkeyMessage::CancelLearning.into()
+        } else if self.hotkey_handler.is_visible() {
+            HotkeyMessage::Close.into()
+        } else if self.preset_handler.is_overwrite_confirmation_visible() {
+            PresetMessage::Gui(PresetGuiMessage::CancelOverwrite).into()
+        } else if self.preset_handler.is_save_input_visible() {
+            PresetMessage::Gui(PresetGuiMessage::CancelSave).into()
+        } else {
+            return UpdateResult::Handled(Task::none());
+        };
+        self.update(message)
     }
 }

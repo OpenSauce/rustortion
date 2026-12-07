@@ -8,7 +8,7 @@ use crate::backend::Capabilities;
 use crate::components::minimap;
 use crate::components::nam_browser::NamBrowser;
 use crate::hotkey::HotkeySettings;
-use crate::messages::NamTabMessage;
+use crate::messages::{HotkeyMessage, NamTabMessage, PresetGuiMessage, PresetMessage};
 use crate::theme;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -409,4 +409,163 @@ fn the_settings_sheet_blocks_hotkeys() {
     assert_eq!(press(&mut app), 0, "the sheet must swallow the key");
     app.update(Message::CloseSettingsSheet);
     assert!(press(&mut app) > 0, "keys work again once it closes");
+}
+
+// -- Esc and Enter (IX-4) -------------------------------------------------------
+
+/// Presses `key` through `update`; returns how many follow-up messages it queued.
+fn press_key(app: &mut SharedApp<MockBackend>, key: keyboard::Key) -> usize {
+    match app.update(Message::KeyPressed(key, keyboard::Modifiers::empty())) {
+        UpdateResult::Handled(task) => task.units(),
+        UpdateResult::Unhandled(msg) => panic!("{msg:?} unhandled"),
+    }
+}
+
+fn escape(app: &mut SharedApp<MockBackend>) -> usize {
+    press_key(app, keyboard::Key::Named(keyboard::key::Named::Escape))
+}
+
+fn preset_named(name: &str) -> rustortion_core::preset::Preset {
+    rustortion_core::preset::Preset {
+        name: name.to_owned(),
+        ..rustortion_core::preset::Preset::default()
+    }
+}
+
+fn preset_gui(app: &mut SharedApp<MockBackend>, msg: PresetGuiMessage) {
+    let _ = app.update(Message::Preset(PresetMessage::Gui(msg)));
+}
+
+#[test]
+fn escape_closes_the_plugin_settings_sheet() {
+    let mut app = app(Vec::new());
+    app.update(Message::OpenSettingsSheet);
+    assert!(app.show_settings);
+    escape(&mut app);
+    assert!(!app.show_settings);
+}
+
+#[test]
+fn escape_closes_the_hotkey_sheet() {
+    let mut app = standalone_app();
+    app.update(Message::Hotkey(HotkeyMessage::Open));
+    assert!(app.hotkey_handler.is_visible());
+    escape(&mut app);
+    assert!(!app.hotkey_handler.is_visible());
+}
+
+#[test]
+fn escape_cancels_hotkey_learning_without_closing_the_sheet() {
+    let mut app = standalone_app();
+    app.update(Message::Hotkey(HotkeyMessage::Open));
+    app.update(Message::Hotkey(HotkeyMessage::StartLearning));
+    assert!(app.hotkey_handler.is_learning());
+    escape(&mut app);
+    assert!(
+        !app.hotkey_handler.is_learning(),
+        "Esc cancels the learning"
+    );
+    assert!(app.hotkey_handler.is_visible(), "the sheet stays open");
+
+    // Also once a key is captured and the preset is still to pick.
+    app.update(Message::Hotkey(HotkeyMessage::StartLearning));
+    press_key(&mut app, keyboard::Key::Character("j".into()));
+    assert!(app.hotkey_handler.is_learning());
+    escape(&mut app);
+    assert!(!app.hotkey_handler.is_learning());
+    assert!(app.hotkey_handler.is_visible());
+    assert!(
+        app.hotkey_handler.settings().mappings.is_empty(),
+        "no mapping saved"
+    );
+}
+
+#[test]
+fn escape_closes_only_the_topmost_sheet() {
+    let mut app = standalone_app();
+    preset_gui(&mut app, PresetGuiMessage::ShowSave);
+    app.update(Message::Hotkey(HotkeyMessage::Open));
+    escape(&mut app);
+    assert!(!app.hotkey_handler.is_visible());
+    assert!(
+        app.preset_handler.is_save_input_visible(),
+        "the Save As field under the sheet stays open"
+    );
+    escape(&mut app);
+    assert!(!app.preset_handler.is_save_input_visible());
+}
+
+#[test]
+fn escape_cancels_save_as() {
+    let mut app = standalone_app();
+    preset_gui(&mut app, PresetGuiMessage::ShowSave);
+    preset_gui(&mut app, PresetGuiMessage::NameChanged("Rig".into()));
+    assert!(app.preset_handler.is_save_input_visible());
+    assert_eq!(escape(&mut app), 0, "Cancel saves nothing");
+    assert!(!app.preset_handler.is_save_input_visible());
+}
+
+#[test]
+fn escape_cancels_the_overwrite_prompt_like_no() {
+    let mut app = standalone_app();
+    app.preset_handler = PresetHandler::new_from_presets(vec![preset_named("Lead")]);
+    preset_gui(&mut app, PresetGuiMessage::ShowSave);
+    preset_gui(&mut app, PresetGuiMessage::NameChanged("Lead".into()));
+    let _ = app.update(Message::Preset(PresetMessage::Save("Lead".into())));
+    assert!(app.preset_handler.is_overwrite_confirmation_visible());
+
+    assert_eq!(escape(&mut app), 0, "No saves nothing");
+    assert!(!app.preset_handler.is_overwrite_confirmation_visible());
+    // Back to the name field, as the No button leaves it.
+    assert!(app.preset_handler.is_save_input_visible());
+}
+
+#[test]
+fn escape_with_nothing_open_changes_nothing_and_fires_no_hotkey() {
+    use crate::hotkey::HotkeyMapping;
+    let mut app = standalone_app();
+    // A hand-edited settings file can map Escape; Esc must still not switch presets.
+    app.hotkey_handler = HotkeyHandler::new(HotkeySettings {
+        mappings: vec![HotkeyMapping::new(
+            "Escape".into(),
+            Vec::new(),
+            "Lead".into(),
+        )],
+    });
+    let tab = app.active_tab;
+    assert_eq!(escape(&mut app), 0, "Esc must not fire a hotkey");
+    assert!(!app.show_settings);
+    assert!(!app.hotkey_handler.is_visible());
+    assert!(!app.preset_handler.is_save_input_visible());
+    assert!(!app.preset_handler.is_overwrite_confirmation_visible());
+    assert_eq!(app.active_tab, tab);
+}
+
+#[test]
+fn the_key_subscription_sees_esc_even_when_a_text_field_took_it() {
+    use iced::event::Status;
+    use iced::keyboard::key::{Named, NativeCode, Physical};
+    let press = |key: keyboard::Key, repeat: bool| {
+        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            modified_key: key.clone(),
+            key,
+            physical_key: Physical::Unidentified(NativeCode::Unidentified),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat,
+        })
+    };
+    let esc = || keyboard::Key::Named(Named::Escape);
+    let k = || keyboard::Key::Character("k".into());
+    let window = iced::window::Id::unique();
+    let seen = |event, status| key_message(event, status, window).is_some();
+
+    // A focused Save As field captures Esc to blur itself; Esc must still cancel.
+    assert!(seen(press(esc(), false), Status::Captured));
+    assert!(seen(press(esc(), false), Status::Ignored));
+    // Typing into a field must not fire hotkeys.
+    assert!(!seen(press(k(), false), Status::Captured));
+    assert!(seen(press(k(), false), Status::Ignored));
+    assert!(!seen(press(esc(), true), Status::Ignored), "auto-repeat");
 }

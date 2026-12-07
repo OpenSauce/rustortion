@@ -151,6 +151,11 @@ impl PresetHandler {
         self.preset_bar.is_overwrite_confirmation_visible()
     }
 
+    /// Whether the Save As name field is open.
+    pub const fn is_save_input_visible(&self) -> bool {
+        self.preset_bar.is_save_input_visible()
+    }
+
     pub fn selected_preset_index(&self) -> Option<usize> {
         let name = self.selected_preset.as_ref()?;
         self.available_presets.iter().position(|n| n == name)
@@ -370,5 +375,42 @@ mod tests {
 
         save(&mut handler, PresetMessage::Update, true);
         assert_eq!(stored_ir_enabled(&dir, "Rig"), Some(false));
+    }
+
+    fn type_name(handler: &mut PresetHandler, name: &str) {
+        use crate::messages::PresetGuiMessage;
+        save(
+            handler,
+            PresetMessage::Gui(PresetGuiMessage::ShowSave),
+            false,
+        );
+        save(
+            handler,
+            PresetMessage::Gui(PresetGuiMessage::NameChanged(name.to_owned())),
+            false,
+        );
+    }
+
+    /// Enter in Save As sends `Save(name)` (the bar's `on_submit`): a new name is written
+    /// and closes the field; an existing one raises the overwrite prompt and writes nothing.
+    #[test]
+    fn enter_saves_a_new_name_and_prompts_on_an_existing_one() {
+        let dir = ScratchDir::new("enter");
+        let mut handler = PresetHandler::new(&dir.0).unwrap();
+
+        type_name(&mut handler, "Rig");
+        save(&mut handler, PresetMessage::Save("Rig".to_owned()), false);
+        assert_eq!(stored_ir_enabled(&dir, "Rig"), Some(true));
+        assert!(!handler.is_save_input_visible(), "a save closes the field");
+        assert_eq!(handler.selected_preset_name(), Some("Rig"));
+
+        type_name(&mut handler, "Rig");
+        save(&mut handler, PresetMessage::Save("Rig".to_owned()), true);
+        assert!(handler.is_overwrite_confirmation_visible());
+        assert_eq!(
+            stored_ir_enabled(&dir, "Rig"),
+            Some(true),
+            "nothing written before Yes"
+        );
     }
 }
