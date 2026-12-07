@@ -16,6 +16,10 @@ which draw the Rail charcoal/rust palette (`crate::theme::ColorTheme`), matching
 they are compared with. The other `*-nam-*` scenes are the NAM tab's states: model missing, rate
 mismatch, two NAM stages, and no NAM stage with filter text (`plugin-nam-none-900x700`).
 `plugin-settings-900x700` is the plugin's NAM tab with the ⚙ settings sheet (the theme picker) open.
+`standalone-amp-1700x800` shows the content column stopping at 1040 px and centring (330–1370).
+`standalone-chain-wrap-800x600` loads a 20-stage chain (24 footer blocks) so the chain wraps to a
+second line; it has bypassed stages, a NAM stage whose model is not in the registry (warning colour)
+and the IR bypassed (CAB dim).
 
 `src/scenes/checks.rs` measures layout on renders (band edge against the tab hairline on lists that
 scroll and lists that fit; an off input filter's dimming and its slider still taking a press).
