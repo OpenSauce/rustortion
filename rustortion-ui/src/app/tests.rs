@@ -525,6 +525,22 @@ fn escape_cancels_the_overwrite_prompt_like_no() {
 }
 
 #[test]
+fn escape_cancels_the_delete_prompt_like_no() {
+    let mut app = standalone_app();
+    app.preset_handler = PresetHandler::new_from_presets(vec![preset_named("Lead")]);
+    preset_gui(&mut app, PresetGuiMessage::AskDelete("Lead".into()));
+    assert!(app.preset_handler.prompt().is_some());
+
+    assert_eq!(
+        escape(&mut app),
+        0,
+        "No deletes nothing and refocuses nothing"
+    );
+    assert!(app.preset_handler.prompt().is_none());
+    assert_eq!(app.preset_handler.get_available_presets(), ["Lead"]);
+}
+
+#[test]
 fn escape_with_nothing_open_changes_nothing_and_fires_no_hotkey() {
     use crate::hotkey::HotkeyMapping;
     let mut app = standalone_app();
@@ -709,6 +725,44 @@ fn the_status_tick_runs_only_while_a_timed_line_shows() {
     assert_eq!(subscriptions(&app), idle, "the tick stops with the line");
     app.status.report(StatusKind::Error, "boom", None);
     assert_eq!(subscriptions(&app), idle, "a sticky line has no timer");
+}
+
+#[cfg(feature = "render")]
+#[test]
+fn the_status_tick_keeps_running_while_recording() {
+    // F-12: Record's time is driven by the tick, so it runs after every timed line has gone.
+    let mut app = app(Vec::new());
+    let idle = subscriptions(&app);
+    let start = iced::time::Instant::now();
+    app.status.report(StatusKind::Success, "Saved 'Lead'", None);
+    app.recording = Some(crate::components::preset_bar::Recording::started(start));
+    app.update(Message::Status(StatusMessage::Tick(
+        start + Duration::from_mins(1),
+    )));
+    assert_eq!(status_text(&app), None, "the timed line has expired");
+    assert_eq!(subscriptions(&app), idle + 1, "a recording keeps the tick");
+    app.recording = None;
+    assert_eq!(
+        subscriptions(&app),
+        idle,
+        "the tick stops with the recording"
+    );
+}
+
+#[test]
+fn removing_a_stage_names_it_as_its_card_does() {
+    // AM-6: `Removed <Stage n>`, n counted from 1 like the stage card's title.
+    let mut app = app(vec![stage(StageType::NoiseGate), stage(StageType::Preamp)]);
+    app.update(Message::RemoveStage(1));
+    assert_eq!(app.stages.len(), 1);
+    assert_eq!(
+        app.status.shown(app.bar_state()).map(|s| match s {
+            crate::components::status_slot::Shown::Line { kind, text, .. } =>
+                (Some(kind), text.to_owned()),
+            crate::components::status_slot::Shown::Hint(text) => (None, text.to_owned()),
+        }),
+        Some((Some(StatusKind::Info), "Removed Preamp 2".to_owned()))
+    );
 }
 
 #[test]
