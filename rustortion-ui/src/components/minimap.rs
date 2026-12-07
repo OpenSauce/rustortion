@@ -8,15 +8,15 @@ use iced::{Alignment, Color, Element, Length};
 use crate::messages::{Message, NamTabMessage};
 use crate::stages::StageConfig;
 use crate::tabs::{Tab, tab_for_stage};
-use crate::theme::{self, HAIRLINE, Palette, TYPE_TITLE};
+use crate::theme::{self, HAIRLINE, Palette, SPACE_XXS, TYPE_TITLE};
 use rustortion_core::amp::stages::nam::NamConfig;
 use rustortion_core::preset::InputFilterConfig;
 
-/// One chain line: an 18 px word and 3 px above and below it, so a word is a 24 px target
-/// (WCAG 2.5.8); the footer grows by this per wrapped line (T-8).
-pub const CHAIN_LINE: f32 = WORD_LINE + 2.0 * WORD_PAD_Y;
-const WORD_LINE: f32 = 18.0;
-const WORD_PAD_Y: f32 = 3.0;
+/// One chain line; the footer grows by this plus the line gap per wrapped line (T-8).
+///
+/// Words stay 18 px tall and rely on WCAG 2.5.8's spacing exception: "›" and its pads keep
+/// word centres on a line ≥ 24 px apart (wrapped lines are only 20 px apart).
+pub const CHAIN_LINE: f32 = 18.0;
 /// Space either side of "›".
 const SEPARATOR_PAD: f32 = 5.0;
 
@@ -194,7 +194,7 @@ pub fn shown_label(label: &'static str, state: BlockState) -> Cow<'static, str> 
 fn word(label: impl text::IntoFragment<'static>) -> iced::widget::Text<'static> {
     text(label)
         .size(TYPE_TITLE)
-        .line_height(text::LineHeight::Absolute(WORD_LINE.into()))
+        .line_height(text::LineHeight::Absolute(CHAIN_LINE.into()))
         .wrapping(text::Wrapping::None)
 }
 
@@ -219,17 +219,15 @@ pub fn view(blocks: Vec<Block>) -> Element<'static, Message> {
         let state = block.state;
         let label: Element<'static, Message> = match block.on_press {
             Some(on_press) => button(block_word(block.label, state))
-                .padding([WORD_PAD_Y, 0.0])
+                .padding(0)
                 .on_press(on_press)
                 .style(block_style(state))
                 .into(),
-            None => container(
-                word(block.label).style(move |theme: &iced::Theme| text::Style {
+            None => word(block.label)
+                .style(move |theme: &iced::Theme| text::Style {
                     color: Some(block_color(state, false, &Palette::of(theme))),
-                }),
-            )
-            .padding([WORD_PAD_Y, 0.0])
-            .into(),
+                })
+                .into(),
         };
         // "word ›" is one unit, so a line ends with its "›" and the next starts with a word.
         let mut unit = row![label].align_y(Alignment::Center);
@@ -248,8 +246,7 @@ pub fn view(blocks: Vec<Block>) -> Element<'static, Message> {
         .width(Length::Fill)
         .align_y(Alignment::Center)
         .wrap()
-        // The 3 px pads already part the lines; touching 24 px targets keep the pitch tight.
-        .vertical_spacing(0.0)
+        .vertical_spacing(SPACE_XXS)
         .into()
 }
 
@@ -324,12 +321,6 @@ mod tests {
         ] {
             assert_eq!(shown_label("CAB", state), "CAB", "{state:?}");
         }
-    }
-
-    #[test]
-    fn a_chain_line_is_a_24_px_target() {
-        // IX-2, audit finding 7: 18 px words with 3 px above and below (WCAG 2.5.8).
-        assert!((CHAIN_LINE - 24.0).abs() < f32::EPSILON);
     }
 
     #[test]

@@ -54,4 +54,10 @@ To see what this machine's fonts give, write elsewhere:
 Known renderer difference: tiny-skia does not clip pick-list text (drawn through `fill_text`, a
 `Text::Cached` primitive) at the edge of a scrollable, so the Amp tab's last visible pick list can
 draw past the list's bottom edge. Plain `text` labels in the same row are clipped. The wgpu window
-clips both.
+clips both. The cause is in `iced_tiny_skia` 0.14.0/0.14.1 `engine.rs:418-429`: for `Text::Cached`
+it tests the widget's clip rectangle (the scrollable's viewport) against the layer, finds it inside,
+and draws with no mask, where `Text::Paragraph` (`engine.rs:343-356`) tests the text's own bounds.
+Wrapping the pick list in a clipping container does not help: the clipped viewport is still inside
+the layer. A real window hits it only when iced falls back to tiny-skia (no GPU adapter).
+`standalone-picklist-clip-800x590` is `standalone-chain-wrap-800x600` 10 px shorter, so Tone Stack's
+pick list straddles the list's bottom edge and its "Modern" draws over "+ Add Stage"; it pins this.
