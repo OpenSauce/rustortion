@@ -34,14 +34,16 @@ plugin-install:
 
 # Desktop entry + hicolor icons into $XDG_DATA_HOME (default ~/.local/share), so the
 # Wayland taskbar shows the app icon. Run from the repo: presets are CWD-relative.
+RELEASE_BIN := $(or $(CARGO_TARGET_DIR),target)/release/rustortion
+
 install-desktop:
 	cargo build --release
-	./target/release/rustortion --install-desktop
+	$(RELEASE_BIN) --install-desktop
 
 uninstall-desktop:
-	@test -x ./target/release/rustortion || \
-		{ echo "target/release/rustortion not found: run cargo build --release first" >&2; exit 1; }
-	./target/release/rustortion --uninstall-desktop
+	@test -x $(RELEASE_BIN) || \
+		{ echo "$(RELEASE_BIN) not found: run cargo build --release first" >&2; exit 1; }
+	$(RELEASE_BIN) --uninstall-desktop
 
 # TAG is required: without --tag, git-cliff files the commits you are about to
 # release under "[unreleased]" instead of the version being cut.
