@@ -14,6 +14,17 @@ pub mod reverb;
 pub mod tonestack;
 pub mod tremolo;
 
+/// One stage's reading over a window of samples (see [`Stage::take_meter`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StageMeter {
+    /// Smallest applied gain in the window, linear 0..=1.
+    pub gain: f32,
+    /// Largest detector value in the window, linear, on the scale the stage's threshold uses.
+    pub level: f32,
+    /// The stage's open decision held at some sample in the window.
+    pub open: bool,
+}
+
 // The core trait that all processing stages must implement
 pub trait Stage: Send + Sync + 'static {
     // Process a single sample through this stage
@@ -77,6 +88,12 @@ pub trait Stage: Send + Sync + 'static {
     /// the author to decide what its state is, and the compiler lists every
     /// impl that has not.
     fn reset(&mut self);
+
+    /// The reading since the last call (`None` if no sample was processed), and a new window.
+    /// Runs on the audio thread once per host block: no allocation, no lock.
+    fn take_meter(&mut self) -> Option<StageMeter> {
+        None
+    }
 
     // Set a parameter value by name
     fn set_parameter(&mut self, name: &str, value: f32) -> Result<(), &'static str>;
