@@ -12,6 +12,7 @@ use crate::audio::pitch_shifter::PitchShifter;
 use crate::audio::recorder::Recorder;
 use crate::audio::rt_drop::RtDropHandle;
 use crate::audio::samplers::Samplers;
+use crate::audio::stage_meters::StageMetersHandle;
 use crate::ir::cabinet::IrCabinet;
 use crate::ir::convolver::Convolver;
 use crate::math::MulAdd;
@@ -287,6 +288,8 @@ pub struct Engine {
     /// Messages refused on the audio thread (bad parameter, missing stage). Counted
     /// rather than logged: a log record formats and writes to stderr on the RT thread.
     rejected_messages: Arc<AtomicU32>,
+    /// Per-position stage readings, published once per block; cleared on every structural edit.
+    stage_meters: StageMetersHandle,
 }
 
 #[derive(Clone)]
@@ -331,6 +334,7 @@ impl Engine {
             fast_path_reported: false,
             nonfinite_seen: false,
             rejected_messages: Arc::clone(&rejected_messages),
+            stage_meters: StageMetersHandle::new(),
         };
         engine.recompute_tail();
 
@@ -384,6 +388,7 @@ impl Engine {
             fast_path_reported: false,
             nonfinite_seen: false,
             rejected_messages: Arc::clone(&rejected_messages),
+            stage_meters: StageMetersHandle::new(),
         };
         engine.recompute_tail();
 
@@ -444,6 +449,9 @@ impl Engine {
         } else {
             self.process_with_upsampling(output)?;
         }
+        // Once per block, whatever the oversampling did: each stage kept its own window.
+        self.chain
+            .take_meters(|i, m| self.stage_meters.publish(i, m));
         // Catches a NaN made in the chain before the cab spreads it over a whole IR length.
         self.guard_nonfinite(output);
 
@@ -508,6 +516,7 @@ impl Engine {
         if let Some(ref mut meter) = self.input_meter {
             meter.reset();
         }
+        self.stage_meters.clear();
     }
 
     /// [`Engine::reset`] minus the meters: NaN recovery must not blank a reading
@@ -535,6 +544,17 @@ impl Engine {
     /// `None` for the plugin engine, which meters in its own `process()`.
     pub fn input_meter_handle(&self) -> Option<PeakMeterHandle> {
         self.input_meter.as_ref().map(PeakMeter::handle)
+    }
+
+    /// The stage meter slots this engine publishes into (standalone: take before the engine moves).
+    pub fn stage_meters_handle(&self) -> StageMetersHandle {
+        self.stage_meters.clone()
+    }
+
+    /// Publish into `meters` from now on, cleared first. Off the audio thread only.
+    pub fn attach_stage_meters(&mut self, meters: StageMetersHandle) {
+        meters.clear();
+        self.stage_meters = meters;
     }
 
     /// Safety net, run after the chain and on the master bus: replace any
@@ -846,6 +866,7 @@ impl Engine {
             handled_any = true;
             match message {
                 EngineMessage::SetAmpChain(new_chain) => {
+                    self.stage_meters.clear();
                     let old = std::mem::replace(&mut self.chain, new_chain);
                     self.rt_drop.retire(old);
                 }
@@ -855,6 +876,8 @@ impl Engine {
                     }
                 }
                 EngineMessage::ReplaceStage(idx, new_stage) => {
+                    // Structural edits clear the slots, applied or refused (a refusal is rare).
+                    self.stage_meters.clear();
                     // Either way a box leaves the chain; retire it so nothing frees here.
                     match self.chain.replace_stage(idx, new_stage) {
                         Ok(old) => self.rt_drop.retire(old),
@@ -865,6 +888,7 @@ impl Engine {
                     }
                 }
                 EngineMessage::AddStage(idx, stage) => {
+                    self.stage_meters.clear();
                     if let Some(rejected) = self.chain.insert_stage(idx, stage) {
                         // Chain is at its reserved capacity. Retire the rejected
                         // stage off the RT thread rather than dropping (freeing)
@@ -874,6 +898,7 @@ impl Engine {
                     }
                 }
                 EngineMessage::RemoveStage(idx) => {
+                    self.stage_meters.clear();
                     if let Some(old) = self.chain.remove_stage(idx) {
                         self.rt_drop.retire(old);
                     } else {
@@ -881,6 +906,7 @@ impl Engine {
                     }
                 }
                 EngineMessage::SwapStages(a, b) => {
+                    self.stage_meters.clear();
                     self.chain.swap_stages(a, b);
                 }
                 EngineMessage::SetStageBypassed(idx, bypassed) => {
@@ -1256,6 +1282,122 @@ mod tests {
     fn plugin_engine_has_no_input_meter() {
         let (engine, _, _rx) = Engine::new_for_plugin(SR, BLOCK, None, 1.0).unwrap();
         assert!(engine.input_meter_handle().is_none());
+    }
+
+    // --- NG-2: stage meters ---
+
+    fn mute_gate(stage_rate: f32) -> Box<dyn Stage> {
+        Box::new(crate::amp::stages::noise_gate::NoiseGateConfig::DEFAULT.to_stage(stage_rate))
+    }
+
+    /// Note test 11: every structural message bumps the generation once, a refused AddStage at
+    /// capacity included; parameter and bypass edits do not.
+    #[test]
+    fn structural_edits_advance_the_generation_once_each() {
+        use crate::amp::chain::DEFAULT_CHAIN_CAPACITY;
+        let (mut engine, handle, _rx) = Engine::new_for_plugin(SR, BLOCK, None, 1.0).unwrap();
+        let meters = engine.stage_meters_handle();
+        let input = vec![0.0; BLOCK];
+        let mut output = vec![0.0; BLOCK];
+        let mut expect = meters.generation();
+        let mut step = |engine: &mut Engine, bump: u32, what: &str| {
+            engine.process(&input, &mut output).unwrap();
+            expect += bump;
+            assert_eq!(meters.generation(), expect, "{what}");
+        };
+
+        let mut chain = AmplifierChain::new();
+        chain.add_stage(Box::new(LevelStage::new(1.0)));
+        chain.add_stage(mute_gate(SR as f32));
+        handle.set_amp_chain(chain);
+        step(&mut engine, 1, "SetAmpChain");
+        handle.add_stage(0, Box::new(LevelStage::new(1.0)));
+        step(&mut engine, 1, "AddStage");
+        handle.remove_stage(0);
+        step(&mut engine, 1, "RemoveStage");
+        handle.swap_stages(0, 1);
+        step(&mut engine, 1, "SwapStages");
+        handle.replace_stage(0, Box::new(LevelStage::new(0.5)));
+        step(&mut engine, 1, "ReplaceStage");
+        handle.set_parameter(0, "gain", 0.25);
+        step(&mut engine, 0, "SetParameter");
+        handle.set_stage_bypassed(1, true);
+        step(&mut engine, 0, "SetStageBypassed");
+
+        let mut full = AmplifierChain::new();
+        for _ in 0..DEFAULT_CHAIN_CAPACITY {
+            full.add_stage(Box::new(LevelStage::new(1.0)));
+        }
+        handle.set_amp_chain(full);
+        step(&mut engine, 1, "SetAmpChain (full)");
+        let refused_before = handle.rejected_messages();
+        handle.add_stage(0, Box::new(LevelStage::new(1.0)));
+        step(&mut engine, 1, "refused AddStage");
+        assert_eq!(
+            handle.rejected_messages(),
+            refused_before + 1,
+            "AddStage was refused"
+        );
+    }
+
+    /// Note test 12: the FIFO path (ragged blocks at 4x) publishes, and reset empties the slots.
+    #[test]
+    fn oversampled_ragged_blocks_publish_and_reset_clears() {
+        let (mut engine, handle, _rx) = Engine::new_for_plugin(SR, 512, None, 4.0).unwrap();
+        let meters = engine.stage_meters_handle();
+        let mut chain = AmplifierChain::new();
+        chain.add_stage(mute_gate(SR as f32 * 4.0));
+        handle.set_amp_chain(chain);
+        let input = vec![0.0; 100];
+        let mut output = vec![0.0; 100];
+        for _ in 0..10 {
+            engine.process(&input, &mut output).unwrap();
+        }
+        assert!(engine.fifo_engaged());
+        assert_eq!(meters.take(0).map(|m| m.gain), Some(0.0));
+
+        engine.process(&input, &mut output).unwrap();
+        engine.reset();
+        assert_eq!(meters.take(0), None);
+    }
+
+    /// Note test 13.
+    #[test]
+    fn attach_clears_the_handle_and_process_writes_into_it() {
+        let (mut engine, handle, _rx) = Engine::new_for_plugin(SR, BLOCK, None, 1.0).unwrap();
+        handle.add_stage(0, mute_gate(SR as f32));
+        let attached = StageMetersHandle::new();
+        attached.publish(
+            0,
+            crate::amp::stages::StageMeter {
+                gain: 0.5,
+                level: 0.5,
+                open: true,
+            },
+        );
+        engine.attach_stage_meters(attached.clone());
+        assert_eq!(attached.take(0), None);
+
+        let input = vec![0.0; BLOCK];
+        let mut output = vec![0.0; BLOCK];
+        engine.process(&input, &mut output).unwrap();
+        assert_eq!(attached.take(0).map(|m| m.gain), Some(0.0));
+    }
+
+    /// Review m1: the tuner mutes before the chain, so nothing is published.
+    #[test]
+    fn tuner_on_publishes_nothing() {
+        let (mut engine, handle, _) = standalone_engine();
+        let meters = engine.stage_meters_handle();
+        handle.add_stage(0, mute_gate(SR as f32));
+        let input = sine_block(MINUS_6_DBFS);
+        let mut output = vec![0.0; BLOCK];
+        engine.process(&input, &mut output).unwrap();
+        assert!(meters.take(0).is_some(), "tuner off: the gate reports");
+
+        handle.set_tuner_enabled(true);
+        engine.process(&input, &mut output).unwrap();
+        assert_eq!(meters.take(0), None);
     }
 
     #[test]

@@ -2,8 +2,8 @@ use std::ops::RangeInclusive;
 
 use serde::{Deserialize, Serialize};
 
-use crate::amp::stages::Stage;
 use crate::amp::stages::common::{EnvelopeFollower, db_to_lin, finite_or};
+use crate::amp::stages::{Stage, StageMeter};
 use crate::math::MulAdd;
 
 /// Range at this value is mute: the release ramps to −90 dB, then the gain steps to exactly 0.
@@ -44,6 +44,11 @@ pub struct NoiseGateStage {
     release_ratio: f64,
     floor: f64,
     ramp_end: f64,
+
+    // Meter window since the last `take_meter`; gain ∞ means no sample yet.
+    meter_gain: f64,
+    meter_level: f32,
+    meter_open: bool,
 }
 
 const fn clamp_to(value: f32, range: &RangeInclusive<f32>) -> f32 {
@@ -81,6 +86,9 @@ impl NoiseGateStage {
             release_ratio: 1.0,
             floor: 0.0,
             ramp_end: 0.0,
+            meter_gain: f64::INFINITY,
+            meter_level: 0.0,
+            meter_open: false,
         };
         gate.set_threshold_db(finite_or(threshold_db, d.threshold_db));
         gate.update_attack();
@@ -148,7 +156,16 @@ impl NoiseGateStage {
             };
         }
 
+        self.meter_gain = self.meter_gain.min(self.g);
+        self.meter_level = self.meter_level.max(env);
+        self.meter_open |= self.is_open;
         self.g
+    }
+
+    const fn restart_meter(&mut self) {
+        self.meter_gain = f64::INFINITY;
+        self.meter_level = 0.0;
+        self.meter_open = false;
     }
 }
 
@@ -180,6 +197,20 @@ impl Stage for NoiseGateStage {
         self.is_open = false;
         self.hold_counter = 0;
         self.g = self.floor;
+        self.restart_meter();
+    }
+
+    fn take_meter(&mut self) -> Option<StageMeter> {
+        if self.meter_gain.is_infinite() {
+            return None;
+        }
+        let m = StageMeter {
+            gain: self.meter_gain as f32,
+            level: self.meter_level,
+            open: self.meter_open,
+        };
+        self.restart_meter();
+        Some(m)
     }
 
     fn set_parameter(&mut self, name: &str, value: f32) -> Result<(), &'static str> {
@@ -1092,6 +1123,112 @@ mod tests {
             prev = f64::from(x);
         }
         assert_eq!(buf[4799], 0.5);
+    }
+
+    // --- NG-2: stage meter ---
+
+    fn default_gate() -> NoiseGateStage {
+        NoiseGateConfig::DEFAULT.to_stage(SR)
+    }
+
+    /// Note test 5.
+    #[test]
+    fn meter_is_empty_until_a_sample_and_after_reset() {
+        let mut g = default_gate();
+        assert_eq!(g.take_meter(), None);
+        g.process(0.0);
+        assert!(g.take_meter().is_some());
+        assert_eq!(g.take_meter(), None, "a take restarts the window");
+        g.process(0.5);
+        g.reset();
+        assert_eq!(g.take_meter(), None);
+    }
+
+    /// Note test 6: the floor is 10^(−20/20).
+    #[test]
+    fn meter_reads_the_range_floor_on_silence() {
+        let mut g = gate(-20.0, 0.5, 10.0, 100.0, SR);
+        for _ in 0..4800 {
+            g.process(0.0);
+        }
+        let m = g.take_meter().unwrap();
+        assert!(!m.open);
+        assert!((m.gain - 0.1).abs() < 1e-6, "{}", m.gain);
+        assert_eq!(m.level, 0.0);
+    }
+
+    /// Note test 7: within 0.01 dB of unity, level the DC input.
+    #[test]
+    fn meter_reads_an_open_gate() {
+        let mut g = default_gate();
+        for _ in 0..4800 {
+            g.process(0.5);
+        }
+        g.take_meter().unwrap();
+        for _ in 0..480 {
+            g.process(0.5);
+        }
+        let m = g.take_meter().unwrap();
+        assert!(m.open);
+        assert!(m.gain >= 0.9989, "{}", m.gain);
+        assert!((m.level - 0.5).abs() < 1e-3, "{}", m.level);
+    }
+
+    /// Note test 8: hold 10 ms + release 100 ms ≪ 1 s, so one window holds the opening and mute.
+    #[test]
+    fn meter_window_keeps_both_the_opening_and_the_mute() {
+        let mut g = default_gate();
+        for _ in 0..4800 {
+            g.process(0.5);
+        }
+        for _ in 0..48_000 {
+            g.process(0.0);
+        }
+        let m = g.take_meter().unwrap();
+        assert!(m.open);
+        assert_eq!(m.gain, 0.0);
+        assert!(m.level >= 0.499, "{}", m.level);
+    }
+
+    /// Note test 9: metering is read-only, plain and keyed.
+    #[test]
+    fn taking_the_meter_does_not_change_the_audio() {
+        let mut noise = Lcg(11);
+        let input: Vec<f32> = (0..20_000)
+            .map(|i| {
+                let amp: f32 = if (3000..9000).contains(&i) { 0.3 } else { 0.0 };
+                amp.mul_add(noise.next(), noise.white(lin(-60.0)))
+            })
+            .collect();
+        let key: Vec<f32> = input.iter().map(|x| x * 0.5).collect();
+        for keyed in [false, true] {
+            let (mut a, mut b) = (key_gate(keyed), key_gate(keyed));
+            let (mut out_a, mut out_b) = (input.clone(), input.clone());
+            a.process_block_keyed(&mut out_a, &key);
+            for (chunk, k) in out_b.chunks_mut(64).zip(key.chunks(64)) {
+                b.process_block_keyed(chunk, k);
+                b.take_meter();
+            }
+            assert!(
+                out_a
+                    .iter()
+                    .zip(&out_b)
+                    .all(|(x, y)| x.to_bits() == y.to_bits()),
+                "keyed {keyed}"
+            );
+            assert!(out_a.iter().any(|&x| x != 0.0));
+        }
+    }
+
+    /// Keyed, the meter shows what decides the gate: the key's level, not the input's.
+    #[test]
+    fn keyed_meter_reads_the_key() {
+        let mut g = key_gate(true);
+        let mut buf = vec![0.001_f32; 4800];
+        g.process_block_keyed(&mut buf, &vec![0.5; 4800]);
+        let m = g.take_meter().unwrap();
+        assert!(m.open);
+        assert!((m.level - 0.5).abs() < 1e-3, "{}", m.level);
     }
 }
 

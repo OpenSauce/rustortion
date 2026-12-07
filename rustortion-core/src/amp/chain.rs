@@ -1,5 +1,5 @@
-use crate::amp::stages::Stage;
 use crate::amp::stages::common::finite;
+use crate::amp::stages::{Stage, StageMeter};
 
 struct BypassableStage {
     inner: Box<dyn Stage>,
@@ -113,6 +113,16 @@ impl AmplifierChain {
     pub fn reset(&mut self) {
         for stage in &mut self.stages {
             stage.inner.reset();
+        }
+    }
+
+    /// Hand `sink` each stage's meter reading with its chain position, restarting every window.
+    /// Bypassed stages are asked too: they read `None`, or drain what they had before the bypass.
+    pub fn take_meters(&mut self, mut sink: impl FnMut(usize, StageMeter)) {
+        for (i, stage) in self.stages.iter_mut().enumerate() {
+            if let Some(m) = stage.inner.take_meter() {
+                sink(i, m);
+            }
         }
     }
 
@@ -492,6 +502,49 @@ mod tests {
         let mut buf = vec![0.1_f32; 2000];
         chain.process_block(&mut buf);
         assert!(buf.iter().all(|&x| (x - 0.001).abs() < 1e-9));
+    }
+
+    // --- NG-2: stage meters ---
+
+    fn meters(chain: &mut AmplifierChain) -> [Option<StageMeter>; 4] {
+        let mut out = [None; 4];
+        chain.take_meters(|i, m| out[i] = Some(m));
+        out
+    }
+
+    /// Note test 10, with review C4: the swap moves the bypass flag with the stage.
+    #[test]
+    fn meters_follow_the_stage_through_bypass_and_swap() {
+        use crate::amp::stages::noise_gate::{MUTE_DB, NoiseGateStage};
+        let gate = |range| {
+            Box::new(NoiseGateStage::new(
+                -40.0, range, 0.5, 10.0, 100.0, 48_000.0,
+            ))
+        };
+        let mut chain = AmplifierChain::new();
+        chain.add_stage(make_level(1.0));
+        chain.add_stage(gate(-20.0));
+        chain.add_stage(make_level(1.0));
+        chain.add_stage(gate(MUTE_DB));
+        let silent = |chain: &mut AmplifierChain| chain.process_block(&mut [0.0; 256]);
+
+        silent(&mut chain);
+        let m = meters(&mut chain);
+        assert_eq!((m[0], m[2]), (None, None), "levels do not meter");
+        assert!((m[1].unwrap().gain - 0.1).abs() < 1e-6, "{:?}", m[1]); // 10^(−20/20)
+        assert_eq!(m[3].unwrap().gain, 0.0);
+
+        chain.set_bypassed(1, true);
+        silent(&mut chain);
+        let m = meters(&mut chain);
+        assert_eq!(m[1], None);
+        assert_eq!(m[3].unwrap().gain, 0.0);
+
+        chain.swap_stages(1, 3);
+        silent(&mut chain);
+        let m = meters(&mut chain);
+        assert_eq!(m[1].unwrap().gain, 0.0, "the mute gate moved to 1");
+        assert_eq!(m[3], None, "the bypassed −20 dB gate moved to 3");
     }
 
     #[test]
