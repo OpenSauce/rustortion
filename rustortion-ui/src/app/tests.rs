@@ -1,0 +1,412 @@
+use std::sync::Mutex;
+
+use rustortion_core::amp::chain::DEFAULT_CHAIN_CAPACITY;
+use rustortion_core::amp::stages::nam::NamConfig;
+
+use super::*;
+use crate::backend::Capabilities;
+use crate::components::minimap;
+use crate::components::nam_browser::NamBrowser;
+use crate::hotkey::HotkeySettings;
+use crate::messages::NamTabMessage;
+use crate::theme;
+
+#[derive(Debug, Clone, PartialEq)]
+enum Call {
+    AddStage(usize),
+    RemoveStage(usize),
+    RebuildStage(usize),
+    SetParameter(usize, &'static str),
+    Rescan,
+}
+
+struct MockBackend {
+    calls: Mutex<Vec<Call>>,
+    capabilities: Capabilities,
+}
+
+impl MockBackend {
+    fn record(&self, call: Call) {
+        self.calls.lock().unwrap().push(call);
+    }
+}
+
+impl ParamBackend for MockBackend {
+    fn set_parameter(&self, stage_idx: usize, name: &'static str, _value: f32) {
+        self.record(Call::SetParameter(stage_idx, name));
+    }
+    fn rebuild_stage(&self, stage_idx: usize, _config: &StageConfig) {
+        self.record(Call::RebuildStage(stage_idx));
+    }
+    fn set_amp_chain(&self, _stages: &[StageConfig]) {}
+    fn set_bypass(&self, _stage_idx: usize, _bypassed: bool) {}
+    fn add_stage(&self, idx: usize, _config: &StageConfig) {
+        self.record(Call::AddStage(idx));
+    }
+    fn remove_stage(&self, idx: usize) {
+        self.record(Call::RemoveStage(idx));
+    }
+    fn swap_stages(&self, _a: usize, _b: usize) {}
+    fn set_ir(&self, _path: &str) {}
+    fn set_ir_bypass(&self, _bypassed: bool) {}
+    fn set_ir_gain(&self, _gain: f32) {}
+    fn set_input_filter(&self, _filter: &InputFilterConfig) {}
+    fn set_pitch_shift(&self, _semitones: i32) {}
+    fn set_oversampling(&self, _factor: u32) {}
+    fn sample_rate(&self) -> u32 {
+        48_000
+    }
+    fn oversampling_factor(&self) -> u32 {
+        1
+    }
+    fn capabilities(&self) -> &Capabilities {
+        &self.capabilities
+    }
+    fn get_available_irs(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn get_peak_meter_info(&self) -> Option<ExternalEvent> {
+        None
+    }
+    fn nam_models_dir(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+    fn rescan_nam_models(&self) -> Result<usize, String> {
+        self.record(Call::Rescan);
+        Ok(0)
+    }
+}
+
+fn app(stages: Vec<StageConfig>) -> SharedApp<MockBackend> {
+    SharedApp {
+        backend: MockBackend {
+            calls: Mutex::new(Vec::new()),
+            capabilities: Capabilities::plugin(),
+        },
+        collapsed_stages: vec![false; stages.len()],
+        stages,
+        dirty_params: HashMap::new(),
+        active_tab: Tab::default(),
+        selected_stage_type: StageType::default(),
+        ir_cabinet_control: IrCabinetControl::default(),
+        pitch_shift_control: PitchShiftControl::new(0),
+        preset_handler: PresetHandler::new_from_presets(Vec::new()),
+        peak_meter_display: PeakMeterDisplay::default(),
+        hotkey_handler: HotkeyHandler::new(HotkeySettings::default()),
+        input_filter_config: InputFilterConfig::default(),
+        oversampling_factor: 1,
+        is_recording: false,
+        nam_browser: NamBrowser::default(),
+        theme: ColorTheme::default(),
+        show_settings: false,
+    }
+}
+
+fn standalone_app() -> SharedApp<MockBackend> {
+    let mut app = app(Vec::new());
+    app.backend.capabilities = Capabilities::standalone();
+    app
+}
+
+fn calls(app: &SharedApp<MockBackend>) -> Vec<Call> {
+    app.backend.calls.lock().unwrap().clone()
+}
+
+fn nam(model: Option<&str>) -> StageConfig {
+    StageConfig::Nam(NamConfig {
+        model_name: model.map(str::to_owned),
+        ..NamConfig::default()
+    })
+}
+
+fn stage(kind: StageType) -> StageConfig {
+    StageConfig::from(kind)
+}
+
+fn click(app: &mut SharedApp<MockBackend>, key: &str) {
+    app.update(Message::Nam(NamTabMessage::ModelClicked(key.to_owned())));
+}
+
+fn model_at(app: &SharedApp<MockBackend>, idx: usize) -> Option<&str> {
+    match &app.stages[idx] {
+        StageConfig::Nam(cfg) => cfg.model_name.as_deref(),
+        other => panic!("stage {idx} is {:?}, not NAM", other.stage_type()),
+    }
+}
+
+#[test]
+fn clicking_a_model_with_no_nam_stage_inserts_one_after_the_amp_stages() {
+    let mut app = app(vec![
+        stage(StageType::NoiseGate),
+        stage(StageType::Level),
+        stage(StageType::Delay),
+    ]);
+    app.collapsed_stages = vec![true, false, true];
+    click(&mut app, "Pack/model");
+    assert_eq!(app.stages.len(), 4);
+    assert_eq!(model_at(&app, 2), Some("Pack/model"));
+    assert_eq!(app.stages[3].stage_type(), StageType::Delay);
+    assert_eq!(app.collapsed_stages, [true, false, false, true]);
+    assert_eq!(calls(&app), [Call::AddStage(2)]);
+    assert_eq!(app.nam_browser.focused_stage(&app.stages), Some(2));
+}
+
+#[test]
+fn clicking_a_model_swaps_the_selected_stages_model() {
+    let mut app = app(vec![nam(None)]);
+    click(&mut app, "a");
+    assert_eq!(app.stages.len(), 1);
+    assert_eq!(model_at(&app, 0), Some("a"));
+    assert_eq!(calls(&app), [Call::RebuildStage(0)]);
+}
+
+#[test]
+fn collapse_all_ignores_nam_rows() {
+    let mut app = app(vec![stage(StageType::Level), nam(Some("a"))]);
+    app.collapsed_stages = vec![true, false];
+    app.update(Message::ToggleAllStagesCollapse);
+    assert!(
+        !app.collapsed_stages[0],
+        "the only real card was collapsed, so the toggle expands it"
+    );
+}
+
+#[test]
+fn clicking_the_loaded_model_does_nothing() {
+    let mut app = app(vec![nam(Some("a"))]);
+    click(&mut app, "a");
+    assert!(calls(&app).is_empty());
+}
+
+#[test]
+fn clicking_a_model_loads_into_the_selected_stage_when_there_are_two() {
+    let mut app = app(vec![nam(Some("a")), nam(Some("b"))]);
+    app.update(Message::Nam(NamTabMessage::StageFocused(1)));
+    click(&mut app, "c");
+    assert_eq!(model_at(&app, 0), Some("a"));
+    assert_eq!(model_at(&app, 1), Some("c"));
+}
+
+#[test]
+fn clicking_a_model_on_a_full_chain_with_no_nam_stage_does_nothing() {
+    let mut app = app(vec![stage(StageType::Level); DEFAULT_CHAIN_CAPACITY]);
+    click(&mut app, "a");
+    assert_eq!(app.stages.len(), DEFAULT_CHAIN_CAPACITY);
+    assert!(
+        app.stages
+            .iter()
+            .all(|s| s.stage_type() == StageType::Level)
+    );
+    assert!(calls(&app).is_empty());
+    assert_eq!(app.collapsed_stages.len(), DEFAULT_CHAIN_CAPACITY);
+    assert_eq!(app.nam_browser.focused_stage(&app.stages), None);
+}
+
+#[test]
+fn a_pending_slider_edit_is_sent_before_the_insert_shifts_indices() {
+    let mut app = app(vec![stage(StageType::Level), stage(StageType::Delay)]);
+    app.dirty_params.insert((1, "feedback"), 0.5);
+    click(&mut app, "a");
+    assert_eq!(
+        calls(&app),
+        [Call::SetParameter(1, "feedback"), Call::AddStage(1)]
+    );
+    assert!(app.dirty_params.is_empty());
+}
+
+#[test]
+fn removing_the_selected_nam_stage_selects_the_first_remaining_one() {
+    let mut app = app(vec![
+        nam(Some("a")),
+        stage(StageType::Level),
+        nam(Some("b")),
+    ]);
+    app.update(Message::Nam(NamTabMessage::StageFocused(2)));
+    app.update(Message::RemoveStage(2));
+    assert_eq!(app.nam_browser.focused_stage(&app.stages), Some(0));
+}
+
+#[test]
+fn removing_an_earlier_stage_keeps_the_same_nam_stage_selected() {
+    let mut app = app(vec![
+        stage(StageType::Level),
+        nam(Some("a")),
+        nam(Some("b")),
+    ]);
+    app.update(Message::Nam(NamTabMessage::StageFocused(2)));
+    app.update(Message::RemoveStage(0));
+    assert_eq!(app.nam_browser.focused_stage(&app.stages), Some(1));
+    assert_eq!(model_at(&app, 1), Some("b"));
+}
+
+#[test]
+fn moving_the_selected_nam_stage_keeps_it_selected() {
+    let mut app = app(vec![nam(Some("a")), nam(Some("b"))]);
+    app.update(Message::Nam(NamTabMessage::StageFocused(1)));
+    app.update(Message::MoveStageUp(1));
+    assert_eq!(app.nam_browser.focused_stage(&app.stages), Some(0));
+    assert_eq!(model_at(&app, 0), Some("b"));
+}
+
+#[test]
+fn the_stage_shown_when_the_nam_tab_opens_stays_shown_after_a_reorder() {
+    let mut app = app(vec![nam(Some("a")), nam(Some("b"))]);
+    app.update(Message::TabSelected(Tab::Nam));
+    app.update(Message::TabSelected(Tab::Amp));
+    app.update(Message::MoveStageUp(1));
+    let shown = app
+        .nam_browser
+        .focused_stage(&app.stages)
+        .expect("a NAM stage is selected");
+    assert_eq!(model_at(&app, shown), Some("a"));
+}
+
+#[test]
+fn moving_the_selected_nam_stage_down_keeps_it_selected() {
+    let mut app = app(vec![nam(Some("a")), nam(Some("b"))]);
+    app.update(Message::Nam(NamTabMessage::StageFocused(0)));
+    app.update(Message::MoveStageDown(0));
+    assert_eq!(app.nam_browser.focused_stage(&app.stages), Some(1));
+    assert_eq!(model_at(&app, 1), Some("a"));
+}
+
+#[test]
+fn loading_a_preset_selects_its_first_nam_stage() {
+    let mut app = app(vec![
+        stage(StageType::Level),
+        stage(StageType::Level),
+        nam(Some("a")),
+    ]);
+    app.update(Message::Nam(NamTabMessage::StageFocused(2)));
+    app.update(Message::SetStages(vec![
+        stage(StageType::Level),
+        nam(Some("c")),
+        nam(Some("d")),
+    ]));
+    assert_eq!(app.nam_browser.focused_stage(&app.stages), Some(1));
+}
+
+#[test]
+fn open_stage_selects_it_and_switches_to_the_nam_tab() {
+    let mut app = app(vec![nam(Some("a")), nam(Some("b"))]);
+    app.update(Message::Nam(NamTabMessage::OpenStage(1)));
+    assert_eq!(app.active_tab, Tab::Nam);
+    assert_eq!(app.nam_browser.focused_stage(&app.stages), Some(1));
+}
+
+#[test]
+fn rescan_works_with_no_nam_stage_and_rebuilds_the_live_ones() {
+    let mut empty = app(Vec::new());
+    empty.update(Message::Nam(NamTabMessage::Rescan));
+    assert_eq!(calls(&empty), [Call::Rescan]);
+
+    let mut two = app(vec![nam(Some("a")), stage(StageType::Level), nam(None)]);
+    two.update(Message::Nam(NamTabMessage::Rescan));
+    assert_eq!(
+        calls(&two),
+        [Call::Rescan, Call::RebuildStage(0), Call::RebuildStage(2)]
+    );
+}
+
+#[test]
+fn add_stage_still_adds_an_empty_nam_stage_from_the_amp_tab() {
+    let mut app = app(vec![stage(StageType::Level)]);
+    app.update(Message::StageTypeSelected(StageType::Nam));
+    app.update(Message::AddStage);
+    assert_eq!(model_at(&app, 1), None);
+    assert_eq!(calls(&app), [Call::AddStage(1)]);
+}
+
+fn chain_state(app: &SharedApp<MockBackend>, label: &str) -> minimap::BlockState {
+    app.chain_blocks()
+        .into_iter()
+        .find(|b| b.label == label)
+        .unwrap_or_else(|| panic!("no {label} block"))
+        .state
+}
+
+#[test]
+fn the_chain_warns_for_an_unloaded_model_and_follows_the_ir_state() {
+    use minimap::BlockState::{Bypassed, Open, Other, Warning};
+    let mut app = app(vec![nam(Some("RL-2a/No Such Model"))]);
+    assert_eq!(chain_state(&app, "NAM"), Warning);
+    // The cabinet control starts with no IR (the shell hands it the list).
+    assert_eq!(chain_state(&app, "CAB"), Warning);
+
+    let _ = app.update(Message::IrSelected("Some IR".into()));
+    assert_eq!(chain_state(&app, "CAB"), Other);
+    let _ = app.update(Message::TabSelected(Tab::Cabinet));
+    assert_eq!(chain_state(&app, "CAB"), Open);
+    let _ = app.update(Message::IrBypassed(true));
+    assert_eq!(chain_state(&app, "CAB"), Bypassed);
+}
+
+#[test]
+fn theme_changed_sets_the_theme_both_ways() {
+    let mut app = app(Vec::new());
+    assert_eq!(app.theme, ColorTheme::TokyoNight);
+    assert!(matches!(
+        app.update(Message::ThemeChanged(ColorTheme::Rail)),
+        UpdateResult::Handled(_)
+    ));
+    assert_eq!(app.theme, ColorTheme::Rail);
+    assert_eq!(theme::Palette::of(&app.iced_theme()), theme::RAIL);
+    app.update(Message::ThemeChanged(ColorTheme::TokyoNight));
+    assert_eq!(app.theme, ColorTheme::TokyoNight);
+    assert_eq!(theme::Palette::of(&app.iced_theme()), theme::TOKYO_NIGHT);
+}
+
+#[test]
+fn the_standalone_handles_theme_changed_too() {
+    let mut app = standalone_app();
+    assert!(matches!(
+        app.update(Message::ThemeChanged(ColorTheme::Rail)),
+        UpdateResult::Handled(_)
+    ));
+    assert_eq!(app.theme, ColorTheme::Rail);
+}
+
+#[test]
+fn the_settings_sheet_opens_and_closes() {
+    let mut app = app(Vec::new());
+    assert!(!app.show_settings);
+    app.update(Message::OpenSettingsSheet);
+    assert!(app.show_settings);
+    // Picking a theme leaves the sheet open; Close shuts it.
+    app.update(Message::ThemeChanged(ColorTheme::Rail));
+    assert!(app.show_settings);
+    app.update(Message::CloseSettingsSheet);
+    assert!(!app.show_settings);
+    assert_eq!(app.theme, ColorTheme::Rail);
+}
+
+#[test]
+fn the_gear_shows_only_without_a_settings_dialog() {
+    assert!(app(Vec::new()).settings_glyph().is_some());
+    let mut standalone = standalone_app();
+    assert!(standalone.settings_glyph().is_none());
+    // Nor can the sheet open there: the Settings dialog has the Theme row.
+    standalone.update(Message::OpenSettingsSheet);
+    assert!(!standalone.show_settings);
+}
+
+#[test]
+fn the_settings_sheet_blocks_hotkeys() {
+    use crate::hotkey::HotkeyMapping;
+    let mut app = app(Vec::new());
+    app.hotkey_handler = HotkeyHandler::new(HotkeySettings {
+        mappings: vec![HotkeyMapping::new("k".into(), Vec::new(), "Clean".into())],
+    });
+    let press = |app: &mut SharedApp<MockBackend>| match app.update(Message::KeyPressed(
+        keyboard::Key::Character("k".into()),
+        keyboard::Modifiers::empty(),
+    )) {
+        UpdateResult::Handled(task) => task.units(),
+        UpdateResult::Unhandled(msg) => panic!("{msg:?} unhandled"),
+    };
+    assert!(press(&mut app) > 0, "a mapped key fires with no sheet");
+    app.update(Message::OpenSettingsSheet);
+    assert_eq!(press(&mut app), 0, "the sheet must swallow the key");
+    app.update(Message::CloseSettingsSheet);
+    assert!(press(&mut app) > 0, "keys work again once it closes");
+}

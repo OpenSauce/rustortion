@@ -1,0 +1,250 @@
+use iced::widget::{button, column, row, rule, space, stack, text};
+use iced::{Alignment, Element, Length, Padding};
+
+use super::layout::{list, on_list_edge, view_tab_panel};
+use super::{SharedApp, tab_button_active, tab_button_inactive};
+use crate::backend::ParamBackend;
+use crate::components::input_filter_control;
+use crate::components::nam_browser::NamViewContext;
+use crate::components::pitch_shift_control::ENGINE_PICK_WIDTH;
+use crate::components::widgets::common::{
+    HEADER_LEAD, SPACING_NORMAL, StageViewState, TAB_BUTTON_PADDING, TEXT_SIZE_TAB, labeled_row,
+    section, styled_pick_list, text_button,
+};
+use crate::font::HEAD_FONT;
+use crate::messages::Message;
+use crate::stages::{StageCategory, StageConfig, StageType, view_stage_config};
+use crate::tabs::Tab;
+use crate::theme::{self, GLYPH_SIZE, ICON_CELL, ROW_GAP, SPACE_S, SPACE_XS, STAGE_GAP, TAB_GAP};
+use crate::tr;
+use rustortion_core::amp::chain::DEFAULT_CHAIN_CAPACITY;
+
+impl<B: ParamBackend> SharedApp<B> {
+    /// Tabs as 12 px SemiBold capitals over a 2 px underline, on a hairline (H-3, H-11, T-5).
+    pub(super) fn view_tab_bar(&self) -> Element<'_, Message> {
+        // Word line, gap, underline: 4 + 16 + 4 + 2 = the 26 px row (RL-2 T-5).
+        const TAB_LINE_HEIGHT: f32 = 16.0;
+        const TAB_ROW_HEIGHT: f32 =
+            TAB_BUTTON_PADDING[0] + TAB_LINE_HEIGHT + SPACE_XS + theme::TAB_UNDERLINE;
+        let tabs = [
+            (Tab::Io, tr!(tab_io)),
+            (Tab::Amp, tr!(tab_amp)),
+            (Tab::Nam, tr!(tab_nam)),
+            (Tab::Effects, tr!(tab_effects)),
+            (Tab::Cabinet, tr!(tab_cabinet)),
+        ];
+
+        let mut tab_row = row![];
+
+        for (tab, label) in tabs {
+            let is_active = self.active_tab == tab;
+            // F-3: a 2 px bar as wide as the word, accent under the open tab only (H-3).
+            let underline: Element<'_, Message> = if is_active {
+                rule::horizontal(theme::TAB_UNDERLINE)
+                    .style(theme::tab_underline)
+                    .into()
+            } else {
+                space().height(theme::TAB_UNDERLINE).into()
+            };
+            let word = column![
+                text(label)
+                    .size(TEXT_SIZE_TAB)
+                    .font(HEAD_FONT)
+                    .line_height(text::LineHeight::Absolute(TAB_LINE_HEIGHT.into())),
+                space().height(SPACE_XS),
+                underline,
+            ]
+            .width(Length::Shrink);
+            let btn = button(word)
+                .on_press(Message::TabSelected(tab))
+                // T-5: the gap to the next word is this word's padding, so it is in its hit area.
+                .padding(Padding {
+                    top: TAB_BUTTON_PADDING[0],
+                    right: TAB_GAP,
+                    bottom: 0.0,
+                    left: 0.0,
+                })
+                .style(if is_active {
+                    tab_button_active
+                } else {
+                    tab_button_inactive
+                });
+            tab_row = tab_row.push(btn);
+        }
+
+        // H-11: the full-width hairline under the row; the open tab's underline sits on it.
+        let hairline = column![
+            space().height(TAB_ROW_HEIGHT - theme::HAIRLINE),
+            rule::horizontal(theme::HAIRLINE).style(theme::hairline),
+        ];
+        // W-6: left-aligned on the column edge, like the labels and the chain.
+        stack![hairline, tab_row].width(Length::Fill).into()
+    }
+
+    pub(super) fn view_amp_tab(&self) -> Element<'_, Message> {
+        self.view_stage_tab(StageCategory::Amp)
+    }
+
+    pub(super) fn view_effects_tab(&self) -> Element<'_, Message> {
+        self.view_stage_tab(StageCategory::Effect)
+    }
+
+    fn view_stage_tab(&self, category: StageCategory) -> Element<'_, Message> {
+        let category_indices: Vec<usize> = self
+            .stages
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.category() == category)
+            .map(|(i, _)| i)
+            .collect();
+
+        let total_in_category = category_indices.len();
+
+        let collapse_toggle = self.view_collapse_toggle(category);
+
+        let mut stage_col = column![].width(Length::Fill).spacing(STAGE_GAP);
+        for (pos, &abs_idx) in category_indices.iter().enumerate() {
+            let is_collapsed = self.collapsed_stages.get(abs_idx).copied().unwrap_or(false);
+            let can_move_up = pos > 0;
+            let can_move_down = pos < total_in_category.saturating_sub(1);
+            let bypassed = self.stages[abs_idx].bypassed();
+            stage_col = stage_col.push(view_stage_config(
+                &self.stages[abs_idx],
+                abs_idx,
+                StageViewState {
+                    is_collapsed,
+                    can_move_up,
+                    can_move_down,
+                    bypassed,
+                    theme: self.theme,
+                },
+            ));
+        }
+
+        let add_bar = self.view_add_stage_bar(category);
+
+        let content = column![
+            on_list_edge(collapse_toggle),
+            list(stage_col),
+            on_list_edge(add_bar),
+        ]
+        .spacing(SPACE_XS);
+
+        view_tab_panel(content.into())
+    }
+
+    fn view_collapse_toggle(&self, category: StageCategory) -> Element<'_, Message> {
+        let category_has_stages = self
+            .stages
+            .iter()
+            .any(|s| s.category() == category && !matches!(s, StageConfig::Nam(_)));
+        let all_collapsed = category_has_stages
+            && self
+                .stages
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.category() == category && !matches!(s, StageConfig::Nam(_)))
+                .all(|(i, _)| self.collapsed_stages.get(i).copied().unwrap_or(false));
+
+        let (caret, label) = if all_collapsed {
+            ("\u{203a}", tr!(expand_all))
+        } else {
+            ("\u{2304}", tr!(collapse_all))
+        };
+
+        // On the header grid: the caret in the collapse cell, the words on the title edge.
+        let content = row![
+            text(caret)
+                .size(GLYPH_SIZE)
+                .style(theme::text_meta)
+                .width(ICON_CELL)
+                .align_x(Alignment::Center),
+            space().width(ICON_CELL + SPACE_S),
+            text(label),
+        ]
+        .align_y(Alignment::Center);
+        row![
+            space().width(HEADER_LEAD),
+            button(content)
+                .padding(Padding {
+                    top: SPACE_XS,
+                    right: SPACE_S,
+                    bottom: SPACE_XS,
+                    left: 0.0,
+                })
+                .style(theme::text_button)
+                .on_press(Message::ToggleAllStagesCollapse),
+        ]
+        .into()
+    }
+
+    fn view_add_stage_bar(&self, category: StageCategory) -> Element<'_, Message> {
+        let available_types = StageType::for_category(category);
+        let selected = if self.selected_stage_type.category() == category {
+            Some(self.selected_stage_type)
+        } else {
+            available_types.first().copied()
+        };
+
+        // Disable "Add Stage" once the chain hits its capacity cap.
+        let add_msg = (self.stages.len() < DEFAULT_CHAIN_CAPACITY).then_some(Message::AddStage);
+        row![
+            styled_pick_list(available_types, selected, Message::StageTypeSelected),
+            text_button(text(format!("+ {}", tr!(add_stage))), add_msg),
+        ]
+        .spacing(SPACING_NORMAL)
+        .align_y(Alignment::Center)
+        .into()
+    }
+
+    pub(super) fn view_nam_tab(&self) -> Element<'_, Message> {
+        let ctx = NamViewContext {
+            stages: &self.stages,
+            device_sample_rate: self.backend.sample_rate(),
+            oversampling: self.backend.oversampling_factor(),
+            models_dir: self.backend.nam_models_dir(),
+            ir_bypassed: self.ir_cabinet_control.is_bypassed(),
+            chain_full: self.stages.len() >= DEFAULT_CHAIN_CAPACITY,
+        };
+        view_tab_panel(on_list_edge(self.nam_browser.view(&ctx)))
+    }
+
+    pub(super) fn view_cabinet_tab(&self) -> Element<'_, Message> {
+        let content = list(self.ir_cabinet_control.view(self.theme));
+
+        view_tab_panel(content.into())
+    }
+
+    /// INPUT (I-1…I-4): "Input Filters", one row per filter, then "Engine".
+    pub(super) fn view_io_tab(&self) -> Element<'_, Message> {
+        let input_filters_section = section(
+            tr!(input_filters),
+            input_filter_control::view(&self.input_filter_config, self.theme),
+        );
+
+        let oversampling_row = labeled_row(
+            tr!(oversampling_factor),
+            row![
+                styled_pick_list(
+                    vec![1u32, 2, 4, 8, 16],
+                    Some(self.oversampling_factor),
+                    Message::OversamplingChanged,
+                )
+                .width(ENGINE_PICK_WIDTH),
+                text(format!("({}x)", self.oversampling_factor)).style(theme::text_meta),
+            ]
+            .spacing(SPACING_NORMAL)
+            .align_y(Alignment::Center),
+        );
+        let engine_section = section(
+            tr!(engine_section),
+            column![self.pitch_shift_control.view(), oversampling_row]
+                .spacing(ROW_GAP)
+                .into(),
+        );
+
+        let content = list(column![input_filters_section, engine_section].spacing(STAGE_GAP));
+
+        view_tab_panel(content.into())
+    }
+}
