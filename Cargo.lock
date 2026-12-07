@@ -3898,6 +3898,7 @@ dependencies = [
  "clap",
  "criterion",
  "crossbeam",
+ "dirs",
  "hound",
  "log",
  "nam-rs",

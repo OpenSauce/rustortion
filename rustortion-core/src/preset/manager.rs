@@ -426,7 +426,8 @@ fn write_temp_beside(target: &Path, bytes: &[u8]) -> Result<PathBuf, SaveError> 
     atomic::write_temp(dir, &stem[..cut], bytes).map_err(SaveError::WriteFailed)
 }
 
-fn parse_preset(bytes: &[u8]) -> Result<Preset> {
+/// The one load path: migrate old formats, then enforce stage order. Factory presets use it too.
+pub(crate) fn parse_preset(bytes: &[u8]) -> Result<Preset> {
     let mut preset: Preset = if let Ok(preset) = serde_json::from_slice(bytes) {
         preset
     } else {

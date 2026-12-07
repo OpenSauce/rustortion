@@ -1,12 +1,19 @@
 use serde::{Deserialize, Serialize};
 
 mod atomic;
+pub mod factory;
+pub mod library;
 pub mod manager;
 pub mod stage_config;
 
 use crate::amp::stages::common::finite_or;
 use crate::ir::cabinet::DEFAULT_IR_GAIN;
 
+pub use factory::{FACTORY_MANIFEST, LEGACY_FACTORY_ORDER, load_factory_presets};
+pub use library::{
+    LibraryError, PRESET_DIR_ENV, PresetEntry, PresetLibrary, PresetList, PresetRef, Source,
+    user_preset_dir, user_preset_dir_from,
+};
 pub use manager::{Manager, SaveError, SaveMode};
 pub use stage_config::{StageCategory, StageConfig, StageType};
 
@@ -166,23 +173,6 @@ mod tests {
   }
 }"#;
 
-    /// The files in `presets/` that ship with the app. User presets saved into the same
-    /// directory are deliberately not listed: tests only read, and only these.
-    const SHIPPED_PRESETS: [&str; 12] = [
-        "Bitey",
-        "Clean",
-        "Clean_Eb",
-        "Clean_Overdrive",
-        "Crunch",
-        "Djent",
-        "Djent_Eb",
-        "Funky_Bass",
-        "High_Gain",
-        "NAM_Starter",
-        "Petrucci",
-        "Sabbath",
-    ];
-
     #[test]
     fn legacy_file_loads_with_ir_enabled_absent() {
         let preset: Preset = serde_json::from_str(LEGACY_FILE).unwrap();
@@ -250,13 +240,12 @@ mod tests {
             "pitch_shift_semitones",
             "stages",
         ];
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../presets");
-        for stem in SHIPPED_PRESETS {
-            let content = std::fs::read_to_string(dir.join(format!("{stem}.json"))).unwrap();
-            let file: serde_json::Value = serde_json::from_str(&content).unwrap();
+        for file in FACTORY_MANIFEST {
+            let (stem, content) = (file.stem, file.json);
+            let file: serde_json::Value = serde_json::from_str(content).unwrap();
             assert!(file.get("ir_enabled").is_none(), "{stem} ships ir_enabled");
 
-            let preset: Preset = serde_json::from_str(&content).unwrap();
+            let preset: Preset = serde_json::from_str(content).unwrap();
             assert_eq!(preset.ir_enabled, None, "{stem}");
 
             let resaved = serde_json::to_value(&preset).unwrap();
