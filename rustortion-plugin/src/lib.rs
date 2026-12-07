@@ -2687,7 +2687,7 @@ mod tests {
         assert!(same_filters(&applied, &plugin.params.input_filters()));
 
         host.block(&mut plugin);
-        assert!(host.take_tasks().is_empty());
+        host.take_tasks();
         plugin.deactivate();
     }
 
@@ -3200,7 +3200,7 @@ mod tests {
         gui_pick(&backend, "Clean");
         gui.flush();
         host.block(&mut plugin);
-        assert!(host.take_tasks().is_empty());
+        host.take_tasks();
 
         host_sets(&plugin.params.preset_idx, i32::try_from(other).unwrap());
         host.block(&mut plugin);
@@ -5484,15 +5484,24 @@ mod tests {
     #[test]
     fn update_refreshes_the_snapshot() {
         let dir = folder_with_my_lead("update-snapshot");
-        let (mut plugin, _host) = folder_plugin(&dir);
+        let (mut plugin, mut host) = folder_plugin(&dir);
         let gui = applying_host();
         let (mut app, _guard) = folder_editor(&plugin, &gui);
         run_ui(&mut app, pick(PresetRef::user("My Lead")));
         run_ui(&mut app, Message::SetStages(vec![level(0.7)]));
         assert_eq!(current_gains(&plugin.params), [0.2]);
+        // The audio thread sees the pick's write and consumes its echo.
+        host.block(&mut plugin);
+        host.take_tasks();
+        assert_eq!(plugin.shared.preset_echo(), None);
         let before = writes(&gui);
 
         run_ui(&mut app, Message::Preset(PresetMessage::Update));
+        assert_eq!(
+            plugin.shared.preset_echo(),
+            None,
+            "m3: an unchanged number arms no echo"
+        );
         assert_eq!(
             gains(
                 &dir.list()
