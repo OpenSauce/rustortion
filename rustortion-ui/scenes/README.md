@@ -33,7 +33,12 @@ the slot's pixels change.
 first preset (‹ off), no preset, Save As empty and typed, the overwrite prompt (and a name cut at
 240 px), the delete prompt, recording under and past an hour, and the looks PS-SHARE adds, drawn
 through `PresetHandler::set_share_looks`: factory, a save in flight, changed and deleted elsewhere, a
-factory preset's copy and its refused name. `plugin-amp-900x700` is the plugin's bar before it can
+factory preset's copy and its refused name. `standalone-bar-rest-rail-800x600` is the bar on the
+preset as loaded, the reference the bar checks compare with. `standalone-bar-edited-{rail-,}800x600`
+are the edited mark (TB-8: ` *`, the `*` in the accent; `Update` and `Revert` on) in Rail and Tokyo
+Night, and `standalone-bar-edited-locked-rail-800x600` the locked look-alike while edited. Their one
+edit is the IR level, which the AMP tab does not show. Any scene that changes what a preset stores
+(a bypass, a stage, a filter) shows the mark too. `plugin-amp-900x700` is the plugin's bar before it can
 save (row A6). `scenes::zh_cn()` holds ZH_CN bar states that are never hashed (CJK needs a system
 font): render them by id with `--system-fonts --out-dir <dir>`.
 `standalone-amp-1700x800` shows the content column stopping at 1040 px and centring (330–1370).

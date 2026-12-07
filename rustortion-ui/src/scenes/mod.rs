@@ -540,6 +540,9 @@ pub fn all() -> Vec<Scene> {
 /// The preset bar's states (RL-3 §TB; rows of `states.png`, A1–A5 with the PS-SHARE looks).
 fn bar_scenes() -> Vec<Scene> {
     vec![
+        // The bar at rest on the scene preset as loaded: the reference the bar checks compare
+        // with (`standalone-amp-rail-800x600` bypasses two stages, so it shows as edited).
+        bar("standalone-bar-rest-rail-800x600", |_| {}),
         // Row 7: the first preset, so ‹ is off.
         bar("standalone-bar-first-rail-800x600", |app| {
             send_preset(app, PresetMessage::Select("Scene Clean".into()));
@@ -612,7 +615,23 @@ fn bar_scenes() -> Vec<Scene> {
             let why = i18n::fill(crate::tr!(save_factory_name), &[SCENE_PRESET]);
             app.status.report(StatusKind::Warning, why, None);
         }),
+        // Row 4 (TB-8): edited: ` *` after the name, only the `*` accent; Update and Revert on.
+        bar("standalone-bar-edited-rail-800x600", edit),
+        bar("standalone-bar-edited-800x600", edit).with_theme(ColorTheme::TokyoNight),
+        // TB-17 with TB-8: the locked look-alike while edited, its `*` disabled like the name.
+        bar("standalone-bar-edited-locked-rail-800x600", |app| {
+            edit(app);
+            send_gui(app, PresetGuiMessage::AskDelete(SCENE_PRESET.into()));
+        }),
     ]
+}
+
+/// The edited scenes' one change: the IR level, which the AMP tab does not show, so only the
+/// bar differs from the same scene unedited.
+pub const SCENE_EDITED_IR_GAIN: f32 = 0.5;
+
+fn edit(app: &mut SharedApp<SceneBackend>) {
+    let _ = app.update(Message::IrGainChanged(SCENE_EDITED_IR_GAIN));
 }
 
 /// ZH_CN bar states (Z-1, rows 24–28, A7). Not in [`all`]: CJK needs a system font and the
@@ -637,6 +656,7 @@ pub fn zh_cn() -> Vec<Scene> {
         zh("standalone-bar-zh-gone-rail-800x600", |app| {
             looks(app, |l| l.gone = true);
         }),
+        zh("standalone-bar-zh-edited-rail-800x600", edit),
         Scene::new(
             "plugin-amp-zh-900x700",
             Shell::Plugin,
@@ -1116,6 +1136,16 @@ mod tests {
             elapsed("standalone-bar-recording-hour-rail-800x600"),
             Some(3723)
         );
+        let edited = |id: &str| bar(id).shows_edited();
+        assert!(!edited("standalone-bar-rest-rail-800x600"));
+        assert!(
+            edited("standalone-amp-rail-800x600"),
+            "it bypasses two stages"
+        );
+        assert!(edited("standalone-bar-edited-rail-800x600"));
+        assert!(edited("standalone-bar-edited-800x600"));
+        let locked = bar("standalone-bar-edited-locked-rail-800x600");
+        assert!(locked.shows_edited() && locked.prompt().is_some());
         let looks = |id: &str| bar(id).share_looks();
         assert!(looks("standalone-bar-factory-rail-800x600").factory);
         assert!(looks("standalone-bar-busy-rail-800x600").busy);

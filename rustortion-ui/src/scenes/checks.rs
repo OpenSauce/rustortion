@@ -3,11 +3,13 @@
 
 use iced::keyboard::{self, Key};
 use iced::{Color, Event, Point, Size};
+use rustortion_core::ir::cabinet::DEFAULT_IR_GAIN;
 use rustortion_core::preset::InputFilterConfig;
 
 use super::by_id;
 use super::render::{
     Rendered, click_at, click_then, press_at, render, render_element, render_element_hovered,
+    render_element_pressed,
 };
 use crate::components::input_filter_control;
 use crate::components::preset_bar::ShareLooks;
@@ -642,7 +644,7 @@ fn the_share_looks_show_only_when_their_flag_is_set() {
     // Past `›`'s cell (228–252).
     let after_next = 253;
     for (id, x, colour) in [
-        ("standalone-amp-rail-800x600", 262, "text"),
+        ("standalone-bar-rest-rail-800x600", 262, "text"),
         ("standalone-bar-busy-rail-800x600", 262, "disabled"),
         ("standalone-bar-factory-rail-800x600", 260, "meta"),
         ("standalone-bar-gone-rail-800x600", 260, "warning"),
@@ -703,7 +705,7 @@ fn the_locked_list_is_the_live_list_s_box() {
     // and handle on the same pixels, only in the disabled colour.
     let p = ColorTheme::Rail.palette();
     let window = rgb(p.window);
-    let live = render(&by_id("standalone-amp-rail-800x600").expect("scene")).expect("render");
+    let live = render(&by_id("standalone-bar-rest-rail-800x600").expect("scene")).expect("render");
     let locked =
         render(&by_id("standalone-bar-delete-rail-800x600").expect("scene")).expect("render");
     let (live_box, live_ink) = list_boxes(&live, p.field, window);
@@ -722,7 +724,7 @@ fn the_locked_list_is_the_live_list_s_box() {
 #[test]
 fn nothing_in_the_bar_moves_when_recording_starts_or_passes_an_hour() {
     // TB-16: the Record box is as wide as its widest label; only its own pixels change.
-    let idle = render(&by_id("standalone-amp-rail-800x600").expect("scene")).expect("render");
+    let idle = render(&by_id("standalone-bar-rest-rail-800x600").expect("scene")).expect("render");
     let window = rgb(ColorTheme::Rail.palette().window);
     // The Record box: from the dot, less the box's padding, to 4 px before the ⚙ cell.
     let dot = first_ink(&idle, 682, window);
@@ -767,7 +769,7 @@ fn bar_click(id: &str, x: f32) -> Vec<Message> {
 #[test]
 fn prev_and_next_select_the_neighbours_and_stop_at_the_ends() {
     // TB-4: the scene list is Clean, Crunch (selected), Lead, Bass, in that order.
-    let rest = "standalone-amp-rail-800x600";
+    let rest = "standalone-bar-rest-rail-800x600";
     assert_eq!(
         preset_messages(&bar_click(rest, 32.0)),
         [r#"Preset(Select("Scene Clean"))"#]
@@ -790,9 +792,9 @@ fn disabled_words_never_act_but_give_their_hint() {
     // TB-5: Revert, ↩ and ↪ are off; on a factory preset so are Update and Delete, and
     // Save As... while a save is on its way.
     for (id, x) in [
-        ("standalone-amp-rail-800x600", 475.0),
-        ("standalone-amp-rail-800x600", 519.0),
-        ("standalone-amp-rail-800x600", 543.0),
+        ("standalone-bar-rest-rail-800x600", 475.0),
+        ("standalone-bar-rest-rail-800x600", 519.0),
+        ("standalone-bar-rest-rail-800x600", 543.0),
         ("standalone-bar-factory-rail-800x600", 420.0),
         ("standalone-bar-factory-rail-800x600", 480.0),
         ("standalone-bar-busy-rail-800x600", 290.0),
@@ -811,7 +813,7 @@ fn disabled_words_never_act_but_give_their_hint() {
         );
     };
     hinted(
-        "standalone-amp-rail-800x600",
+        "standalone-bar-rest-rail-800x600",
         475.0,
         crate::tr!(hint_nothing_to_revert),
     );
@@ -831,7 +833,7 @@ fn disabled_words_never_act_but_give_their_hint() {
 fn delete_asks_in_place_and_only_yes_answers_it() {
     // TB-15: the word asks; across the prompt's row only Yes leads to the delete.
     assert_eq!(
-        preset_messages(&bar_click("standalone-amp-rail-800x600", 420.0)),
+        preset_messages(&bar_click("standalone-bar-rest-rail-800x600", 420.0)),
         [r#"Preset(Gui(AskDelete("Scene Crunch")))"#]
     );
     let mut sent = Vec::new();
@@ -850,7 +852,7 @@ fn delete_asks_in_place_and_only_yes_answers_it() {
 #[test]
 fn the_gear_opens_each_host_s_settings() {
     // TB-6: Settings in the standalone, the sheet in the plugin.
-    let sent = bar_click("standalone-amp-rail-800x600", 775.0);
+    let sent = bar_click("standalone-bar-rest-rail-800x600", 775.0);
     assert!(
         sent.iter()
             .any(|m| matches!(m, Message::Settings(SettingsMessage::Open))),
@@ -926,4 +928,178 @@ fn a_long_name_shortens_inside_the_prompt_and_the_question_mark_shows() {
         "question is {} px, cut at 240",
         end + 1 - start
     );
+}
+
+// -- Edited mark (RL-3 TB-8, F-6a) ------------------------------------------------
+
+/// The list's middle, where the pointer rests or presses.
+const LIST_AT: Point = Point::new(136.0, BAR_Y);
+/// TB-7: the list's box across.
+const LIST_X: std::ops::Range<u32> = 46..226;
+/// Past `›`: from here on the words, whose enabled states change with the mark.
+const WORDS_X: u32 = 253;
+
+/// The edited scene's app, and the same app with the edit taken back: nothing but the mark,
+/// `Update` and `Revert` may differ between them.
+fn edited_twins(id: &str) -> (super::Scene, SceneApp, SceneApp) {
+    let scene = by_id(id).expect("scene");
+    let edited = scene.app();
+    let mut plain = scene.app();
+    let _ = plain.update(Message::IrGainChanged(DEFAULT_IR_GAIN));
+    assert!(
+        edited.is_edited() && edited.preset_handler.shows_edited(),
+        "{id}"
+    );
+    assert!(
+        !plain.is_edited() && !plain.preset_handler.shows_edited(),
+        "{id}"
+    );
+    (scene, edited, plain)
+}
+
+type SceneApp = crate::app::SharedApp<super::backend::SceneBackend>;
+
+#[derive(Debug, Clone, Copy)]
+enum ListState {
+    Active,
+    Hovered,
+    Opened,
+}
+
+fn render_list(scene: &super::Scene, app: &SceneApp, state: ListState) -> Rendered {
+    let theme = app.iced_theme();
+    let root = scene.root(app);
+    match state {
+        ListState::Active => render_element(root, scene.size, &theme),
+        ListState::Hovered => render_element_hovered(root, scene.size, &theme, LIST_AT),
+        ListState::Opened => render_element_pressed(root, scene.size, &theme, LIST_AT),
+    }
+    .expect("render")
+}
+
+/// Pixels that differ between `a` and `b`, the words aside.
+fn diffs_outside_words(a: &Rendered, b: &Rendered) -> Vec<(u32, u32)> {
+    (0..a.height)
+        .flat_map(|y| (0..a.width).map(move |x| (x, y)))
+        .filter(|&(x, y)| !(BAR_ROWS.contains(&y) && x >= WORDS_X))
+        .filter(|&(x, y)| pixel(a, x, y) != pixel(b, x, y))
+        .collect()
+}
+
+#[test]
+fn the_edited_mark_lies_over_the_plain_list_to_the_pixel() {
+    // F-6a: the ` *` overlay leaves the stock list's field, name and handle on the plain list's
+    // pixels, closed, hovered and open, in Rail and Tokyo Night. Only the mark's pixels change:
+    // just after the name, before the handle, in the accent (TB-8).
+    for id in [
+        "standalone-bar-edited-rail-800x600",
+        "standalone-bar-edited-800x600",
+    ] {
+        let (scene, edited, plain) = edited_twins(id);
+        let p = scene.theme.palette();
+        let closed = render_list(&scene, &plain, ListState::Active);
+        let ((x0, x1, y0, y1), _) = list_boxes(&closed, p.field, rgb(p.window));
+        assert_eq!((x0, x1 + 1), (LIST_X.start, LIST_X.end), "{id}: list box");
+        // The name's last inked column, inside the box and short of the handle's cell.
+        let name_end = (x0 + 1..x1 - 24)
+            .filter(|&x| (y0 + 1..y1).any(|y| pixel(&closed, x, y) != rgb(p.field)))
+            .max()
+            .expect("name ink");
+
+        for state in [ListState::Active, ListState::Hovered, ListState::Opened] {
+            let a = render_list(&scene, &plain, state);
+            let b = render_list(&scene, &edited, state);
+            let diffs = diffs_outside_words(&a, &b);
+            assert!(!diffs.is_empty(), "{id} {state:?}: no mark drawn");
+            for &(x, y) in &diffs {
+                assert!(
+                    (y0..=y1).contains(&y) && x > name_end && x < x1 - 12,
+                    "{id} {state:?}: ({x}, {y}) differs outside the mark"
+                );
+            }
+            let first = diffs.iter().map(|d| d.0).min().expect("diffs");
+            assert!(
+                (1..=8).contains(&(first - name_end)),
+                "{id} {state:?}: the mark starts {} px after the name",
+                first - name_end
+            );
+            let background = pixel(&a, x0 + 2, y0.midpoint(y1));
+            let ink = diffs
+                .iter()
+                .map(|&(x, y)| pixel(&b, x, y))
+                .max_by_key(|&c| colour_distance(c, background))
+                .expect("ink");
+            let colours = [
+                ("accent", p.accent),
+                ("title", p.title),
+                ("disabled", p.disabled),
+            ];
+            assert_eq!(nearest(ink, &colours), "accent", "{id} {state:?}: {ink:?}");
+        }
+
+        // Proof the open state is open: its menu draws below the bar.
+        let open = render_list(&scene, &plain, ListState::Opened);
+        let menu = (BAR_ROWS.end..BAR_ROWS.end + 60).any(|y| {
+            LIST_X
+                .clone()
+                .any(|x| pixel(&open, x, y) != pixel(&closed, x, y))
+        });
+        assert!(menu, "{id}: the pressed list did not open");
+    }
+}
+
+#[test]
+fn the_locked_list_shows_the_mark_in_the_disabled_colour() {
+    // TB-8 with TB-17: while a prompt is up the look-alike carries the ` *` in the disabled
+    // colour, after the same name on the same pixels; the prompt is the same in both.
+    let p = ColorTheme::Rail.palette();
+    let plain =
+        render(&by_id("standalone-bar-delete-rail-800x600").expect("scene")).expect("render");
+    let edited = render(&by_id("standalone-bar-edited-locked-rail-800x600").expect("scene"))
+        .expect("render");
+    let diffs: Vec<(u32, u32)> = (0..plain.height)
+        .flat_map(|y| (0..plain.width).map(move |x| (x, y)))
+        .filter(|&(x, y)| pixel(&plain, x, y) != pixel(&edited, x, y))
+        .collect();
+    assert!(!diffs.is_empty(), "no mark drawn");
+    for &(x, y) in &diffs {
+        assert!(
+            BAR_ROWS.contains(&y) && LIST_X.contains(&x),
+            "({x}, {y}) differs outside the list"
+        );
+    }
+    let ink = diffs
+        .iter()
+        .map(|&(x, y)| pixel(&edited, x, y))
+        .max_by_key(|&c| colour_distance(c, rgb(p.field)))
+        .expect("ink");
+    let colours = [
+        ("accent", p.accent),
+        ("disabled", p.disabled),
+        ("title", p.title),
+    ];
+    assert_eq!(nearest(ink, &colours), "disabled", "{ink:?}");
+}
+
+#[test]
+fn update_and_revert_act_once_edited() {
+    // TB-5 / TB-8: at rest both are off (the rest scene's checks above); edited, `Update`
+    // (about 340–385 at 800) sends Update and `Revert` sends Revert.
+    let id = "standalone-bar-edited-rail-800x600";
+    assert_eq!(
+        preset_messages(&bar_click(id, 475.0)),
+        ["Preset(Revert)"],
+        "Revert"
+    );
+    assert_eq!(
+        preset_messages(&bar_click(id, 360.0)),
+        ["Preset(Update)"],
+        "Update"
+    );
+    for x in [360.0, 475.0] {
+        assert!(
+            preset_messages(&bar_click("standalone-bar-rest-rail-800x600", x)).is_empty(),
+            "x {x}: acts at rest"
+        );
+    }
 }
