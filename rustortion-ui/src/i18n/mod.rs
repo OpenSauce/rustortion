@@ -627,7 +627,7 @@ pub static EN: Translations = Translations {
 
     // NAM tab: tooltips (TT-1)
     nam_input_gain_tip: "Level going into the model. Higher drives it harder; a capture responds to input level like the real amp.",
-    nam_output_gain_tip: "Level after the model, before the rest of the chain.",
+    nam_output_gain_tip: "Level of the model's output. The unprocessed signal that Mix blends in is not changed.",
     nam_mix_tip: "Blend of the model (100 %) with the unprocessed signal (0 %).",
     nam_normalize_tip: "Brings the model to −18 dBFS using the loudness stored in the model file, so models switch at a similar level. The change applied is shown beside it.",
     nam_ir_button_tip: "Turns the cabinet IR off or on for the whole chain — the same switch as on the Cabinet tab.",
@@ -910,7 +910,7 @@ pub static ZH_CN: Translations = Translations {
 
     // NAM tab: tooltips (TT-1)
     nam_input_gain_tip: "进入模型的电平。调高会推得更狠；采样会像真实音箱一样对输入电平作出反应。",
-    nam_output_gain_tip: "模型之后、链路其余部分之前的电平。",
+    nam_output_gain_tip: "模型输出的电平。通过混合比例混入的未处理信号不受影响。",
     nam_mix_tip: "模型（100%）与未处理信号（0%）的混合比例。",
     nam_normalize_tip: "根据模型文件中记录的响度，把模型调整到 −18 dBFS，使切换模型时音量相近。旁边显示实际应用的增益变化。",
     nam_ir_button_tip: "关闭或开启整条链路的箱体 IR——与箱体标签页上的开关相同。",
