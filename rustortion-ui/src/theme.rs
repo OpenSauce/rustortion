@@ -36,6 +36,8 @@ pub const TEXT_EDGE: f32 = GUTTER + RAIL_WIDTH + RAIL_GAP;
 pub const TITLE_EDGE: f32 = 74.0;
 /// Text edge to the start of a row's control (slider, pick list): 30 → 174.
 pub const LABEL_COLUMN: f32 = 144.0;
+/// The narrower label column of a pane beside a list (the NAM stage pane, N-7).
+pub const PANE_LABEL_COLUMN: f32 = 96.0;
 /// End of a slider to the right edge of its value: 697 → 773.
 pub const VALUE_COLUMN: f32 = 76.0;
 
