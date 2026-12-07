@@ -1,10 +1,10 @@
 use iced::widget::text::Wrapping;
-use iced::widget::{checkbox, column, row};
-use iced::{Alignment, Element};
+use iced::widget::{checkbox, column};
+use iced::Element;
 
 use rustortion_core::amp::stages::noise_gate::{NoiseGateConfig, MUTE_DB};
 use crate::components::status_slot::HintKey;
-use crate::components::widgets::common::{hint, labeled_slider, stage_card, SliderSpec, StageViewState, SPACING_TIGHT};
+use crate::components::widgets::common::{hint, labeled_row, labeled_slider, stage_card, SliderSpec, StageViewState, SPACING_TIGHT};
 use crate::messages::Message;
 use crate::theme::{self, ROW_HEIGHT};
 use crate::tr;
@@ -61,8 +61,8 @@ fn range_label(v: f32, mute: &str, db: &str) -> String {
     }
 }
 
-/// The Key row under Threshold (product.md: outside "More"), in the label column like the input
-/// filters. Its hint says what keying does to Threshold.
+/// The Key row under Threshold (product.md: outside "More"): an empty label cell, then the box at
+/// the slider's left edge. Its hint says what keying does to Threshold.
 fn key_row<'a>(idx: usize, keyed: bool) -> Element<'a, Message> {
     let toggle = checkbox(keyed)
         .label(tr!(gate_key_from_input))
@@ -72,13 +72,11 @@ fn key_row<'a>(idx: usize, keyed: bool) -> Element<'a, Message> {
         ))
         .text_wrapping(Wrapping::None)
         .style(theme::checkbox);
-    row![hint(
-        toggle,
-        HintKey::Indexed("gate_key_from_input", idx),
-        tr!(hint_gate_key_from_input),
-    )]
+    labeled_row(
+        "",
+        hint(toggle, HintKey::Indexed("gate_key_from_input", idx), tr!(hint_gate_key_from_input)),
+    )
     .height(ROW_HEIGHT)
-    .align_y(Alignment::Center)
     .into()
 }
 
@@ -205,8 +203,8 @@ mod tests {
     #[test]
     fn key_keys_are_translated() {
         assert_eq!(EN.gate_key_from_input, "Key from input");
-        assert_eq!(ZH_CN.gate_key_from_input, "由输入触发");
+        assert_eq!(ZH_CN.gate_key_from_input, "从输入检测");
         assert_eq!(EN.hint_gate_key_from_input, "Threshold is measured on the dry input");
-        assert_eq!(ZH_CN.hint_gate_key_from_input, "阈值以干输入信号测量");
+        assert_eq!(ZH_CN.hint_gate_key_from_input, "阈值按干输入信号测量");
     }
 }

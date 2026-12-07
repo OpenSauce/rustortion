@@ -1061,14 +1061,16 @@ mod tests {
     /// release ramp (−40 dB in 100 ms = 4800 samples), and switching it off rises by the attack.
     #[test]
     fn toggling_the_key_mid_note_gives_no_gain_step() {
+        // A static, not a local: 9600 floats is past clippy's stack-array limit.
+        static QUIET: [f32; 9600] = [0.0; 9600];
         let mut g = NoiseGateStage::new(-30.0, -40.0, 0.5, 10.0, 100.0, SR);
         let mut buf = vec![0.5_f32; 4800];
-        g.process_block_keyed(&mut buf, &vec![0.0; 4800]);
+        g.process_block_keyed(&mut buf, &QUIET[..4800]);
         assert_eq!(buf[4799], 0.5, "unkeyed gate should be open");
 
         g.set_parameter("key_from_input", 1.0).unwrap();
         let mut buf = vec![0.5_f32; 9600];
-        g.process_block_keyed(&mut buf, &vec![0.0; 9600]);
+        g.process_block_keyed(&mut buf, &QUIET);
         assert_eq!(buf[0], 0.5, "the toggle itself stepped");
         let r = 10f64.powf(-40.0 / 20.0 / 4800.0);
         for w in buf.windows(2) {
@@ -1080,7 +1082,7 @@ mod tests {
         // Closed at −40 dB, then off again with the loud input: the one-pole attack (τ 24 samples).
         g.set_parameter("key_from_input", 0.0).unwrap();
         let mut buf = vec![0.5_f32; 4800];
-        g.process_block_keyed(&mut buf, &vec![0.0; 4800]);
+        g.process_block_keyed(&mut buf, &QUIET[..4800]);
         let pole = (-1.0f64 / 24.0).exp();
         let mut prev = 0.005;
         for &x in &buf {
