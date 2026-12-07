@@ -1,4 +1,4 @@
-use iced::widget::{Button, button, row, space, text, text_input};
+use iced::widget::{Button, Id, button, operation, row, space, text, text_input};
 use iced::{Alignment, Element, Length, Task};
 
 use crate::components::peak_meter::header_label;
@@ -13,6 +13,8 @@ use crate::tr;
 const PRESET_LIST_WIDTH: f32 = 200.0;
 /// The save prompt's name field (D-9).
 const NAME_FIELD_WIDTH: f32 = 150.0;
+/// The name field, focused when Save As... opens it (D-9).
+const NAME_FIELD_ID: &str = "preset-name";
 
 /// A word button with no background at rest.
 fn word(label: &'static str) -> Button<'static, Message> {
@@ -48,6 +50,7 @@ impl PresetBar {
         match message {
             PresetGuiMessage::ShowSave => {
                 self.show_save_input(true);
+                return operation::focus(Id::new(NAME_FIELD_ID));
             }
             PresetGuiMessage::CancelSave => {
                 self.show_save_input(false);
@@ -138,6 +141,7 @@ impl PresetBar {
         } else if self.show_save_input {
             row![
                 text_input(tr!(preset_name_placeholder), &self.preset_name_input)
+                    .id(NAME_FIELD_ID)
                     .on_input(|p| PresetMessage::Gui(PresetGuiMessage::NameChanged(p)).into())
                     .style(theme::text_input)
                     .width(Length::Fixed(NAME_FIELD_WIDTH)),
@@ -171,5 +175,19 @@ impl PresetBar {
         .align_y(Alignment::Center)
         .width(Length::Fill)
         .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_as_opens_the_field_and_focuses_it() {
+        let mut bar = PresetBar::new();
+        let task = bar.handle(PresetGuiMessage::ShowSave);
+        assert!(bar.show_save_input);
+        assert_eq!(task.units(), 1, "the focus operation");
+        assert_eq!(bar.handle(PresetGuiMessage::CancelSave).units(), 0);
     }
 }
