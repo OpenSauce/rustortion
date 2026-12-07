@@ -142,9 +142,11 @@ pub(crate) struct SharedState {
     /// The embedded list every restore resolves against; [`factory::plugin_presets`]
     /// unless a test set another.
     embedded: OnceLock<&'static PluginPresets>,
-    /// The user preset folder host picks read. Unset (embedded only) in production until
-    /// the editor lists the folder too (PS-5b2); tests set it.
-    preset_dir: OnceLock<PathBuf>,
+    /// The user preset folder: host picks and the editor read it. Filled on first use from
+    /// `user_preset_dir()`; `None` (embedded only) without one, and by default in tests.
+    preset_dir: OnceLock<Option<PathBuf>>,
+    /// The editor's bootstrap threads and closed workers, joined by the last drop (C3).
+    preset_threads: Mutex<editor::PresetThreads>,
     sample_rate: AtomicU32,
     max_buffer_size: AtomicU32,
     /// Oversampling factor requested by the GUI (1, 2, 4, 8, 16).
@@ -187,6 +189,7 @@ impl Default for SharedState {
             ir_loader: Mutex::new(None),
             embedded: OnceLock::new(),
             preset_dir: OnceLock::new(),
+            preset_threads: Mutex::new(editor::PresetThreads::default()),
             sample_rate: AtomicU32::new(0),
             max_buffer_size: AtomicU32::new(0),
             requested_oversampling: AtomicU32::new(1),
@@ -201,6 +204,28 @@ impl Default for SharedState {
             stage_meters: StageMetersHandle::new(),
         }
     }
+}
+
+/// The last owner (plugin or editor) waits, bounded, for the preset threads, so a host
+/// unloading the library never unmaps code a seed or a save still runs (C3).
+impl Drop for SharedState {
+    fn drop(&mut self) {
+        self.preset_threads
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .join(editor::PRESET_THREAD_LIMIT);
+    }
+}
+
+#[cfg(not(test))]
+fn default_preset_dir() -> Option<PathBuf> {
+    rustortion_core::preset::user_preset_dir()
+}
+
+/// Tests never touch the real config folder; each sets its own.
+#[cfg(test)]
+const fn default_preset_dir() -> Option<PathBuf> {
+    None
 }
 
 impl SharedState {
@@ -226,12 +251,17 @@ impl SharedState {
         self.embedded.get_or_init(factory::plugin_presets)
     }
 
+    /// The user preset folder, if this process has one. Never first on the audio thread.
+    pub(crate) fn preset_dir(&self) -> Option<&Path> {
+        self.preset_dir.get_or_init(default_preset_dir).as_deref()
+    }
+
     /// What a host pick of `idx` loads: the folder as it is now (a scan, so never on the audio
     /// thread). Restores never call this. No folder, or no such dir: the embedded list.
     fn live_current_at(&self, idx: i32) -> Option<host_state::CurrentPreset> {
         let embedded = self.embedded();
         // Checked first so a pick never creates the folder (`open` would).
-        let Some(dir) = self.preset_dir.get().filter(|dir| dir.is_dir()) else {
+        let Some(dir) = self.preset_dir().filter(|dir| dir.is_dir()) else {
             return embedded.current_at(idx);
         };
         match rustortion_core::preset::PresetLibrary::open(dir) {
@@ -3111,7 +3141,7 @@ mod tests {
             plugin.shared.clone(),
         );
         let (picked, hosted) = (factory_idx("Crunch"), factory_idx("High Gain"));
-        backend.set_preset_index(picked);
+        gui_pick(&backend, "Crunch");
         gui.flush();
         assert_eq!(
             plugin.params.preset_idx.value(),
@@ -3139,7 +3169,10 @@ mod tests {
         let idx = factory_idx("Crunch");
         let preset = factory_presets().remove(idx);
         // What a pick does: select and write the index, then deliver the preset's stages.
-        let _ = app.update(Message::Preset(PresetMessage::Select(preset.name)));
+        let _ = editor::apply_ui(
+            &mut app,
+            Message::Preset(PresetMessage::Select(preset.name)),
+        );
         let _ = app.update(Message::SetStages(preset.stages));
         gui.flush();
         assert_eq!(
@@ -3163,8 +3196,8 @@ mod tests {
         );
         // Pick another, then back, inside one period: the audio thread never sees the other.
         let other = factory_idx("Crunch");
-        backend.set_preset_index(other);
-        backend.set_preset_index(base_idx());
+        gui_pick(&backend, "Crunch");
+        gui_pick(&backend, "Clean");
         gui.flush();
         host.block(&mut plugin);
         assert!(host.take_tasks().is_empty());
@@ -3185,7 +3218,10 @@ mod tests {
         host.take_tasks();
         let (picked, loaded) = (factory_idx("Crunch"), factory_idx("High Gain"));
         // A GUI write the host never applies leaves its echo armed.
-        gui_backend_on(&plugin, &Arc::new(TestHost::default())).set_preset_index(picked);
+        gui_pick(
+            &gui_backend_on(&plugin, &Arc::new(TestHost::default())),
+            "Crunch",
+        );
         host_load(&plugin.params, r#"[{"Level":{"gain":0.7}}]"#);
         host_sets(&plugin.params.preset_idx, i32::try_from(loaded).unwrap());
         host.block(&mut plugin);
@@ -3204,6 +3240,17 @@ mod tests {
             "{tasks:?}"
         );
         plugin.deactivate();
+    }
+
+    /// What the editor hook captures for a pick of shipped preset `name` from the embedded list.
+    fn gui_pick(backend: &backend::PluginBackend, name: &str) -> bool {
+        let idx = factory_idx(name);
+        let entry = &factory::plugin_presets().entries()[idx];
+        backend.capture_preset(
+            entry.preset_ref.clone(),
+            entry.preset.clone(),
+            Some(i32::try_from(idx).unwrap()),
+        )
     }
 
     fn gui_backend_on(plugin: &RustortionPlugin, host: &Arc<TestHost>) -> backend::PluginBackend {
@@ -4115,7 +4162,7 @@ mod tests {
         let (mut plugin, _host) = plugin_with_silent_chain();
         plugin.deactivate();
         // The write applies at once, as a flush while not processing does; then `SetStages`.
-        gui_backend(&plugin).set_preset_index(idx);
+        gui_pick(&gui_backend(&plugin), &factory_presets()[idx].name);
         assert_eq!(
             plugin.params.preset_idx.value(),
             i32::try_from(idx).unwrap()
@@ -4537,13 +4584,17 @@ mod tests {
                 ..TestHost::default()
             }),
         );
-        let _ = app.update(Message::Preset(PresetMessage::Gui(
-            PresetGuiMessage::ShowSave,
-        )));
+        let _ = editor::apply_ui(
+            &mut app,
+            Message::Preset(PresetMessage::Gui(PresetGuiMessage::ShowSave)),
+        );
         for name in ["M", "My", "My "] {
-            let _ = app.update(Message::Preset(PresetMessage::Gui(
-                PresetGuiMessage::NameChanged(name.to_owned()),
-            )));
+            let _ = editor::apply_ui(
+                &mut app,
+                Message::Preset(PresetMessage::Gui(PresetGuiMessage::NameChanged(
+                    name.to_owned(),
+                ))),
+            );
         }
         assert_eq!(snapshot_stages(), stages_json(&[level(0.3)]), "recaptured");
         assert_eq!(
@@ -4552,7 +4603,10 @@ mod tests {
         );
 
         // Another preset is captured, with its file's bytes and host index.
-        let _ = app.update(Message::Preset(PresetMessage::Select("Crunch".to_owned())));
+        let _ = editor::apply_ui(
+            &mut app,
+            Message::Preset(PresetMessage::Select("Crunch".to_owned())),
+        );
         assert_eq!(current_id(&plugin.params), Some(crunch_at_4()));
         assert_eq!(
             snapshot_stages(),
@@ -4594,8 +4648,9 @@ mod tests {
         plugin.deactivate();
     }
 
+    /// The embedded (interim) list is by name; a pick writes the manifest position.
     #[test]
-    fn a_gui_pick_maps_the_display_index_to_the_host_index() {
+    fn an_embedded_list_pick_writes_the_host_number() {
         let plugin = plugin_with_params(0, 0);
         // Host order Zed, Alpha, Mid; the editor lists them by name.
         let named = |name: &str| Preset {
@@ -4607,23 +4662,28 @@ mod tests {
             vec![named("Zed"), named("Alpha"), named("Mid")],
         );
         let gui = TestHost::deferring();
-        let backend = gui_backend_on(&plugin, &gui);
+        let mut app = editor_on(&plugin, &gui);
+        assert_eq!(
+            app.preset_handler.get_available_presets(),
+            ["Alpha", "Mid", "Zed"]
+        );
+        let select = |name: &str| Message::Preset(PresetMessage::Select(name.to_owned()));
 
-        backend.set_preset_index(0);
+        let _ = editor::apply_ui(&mut app, select("Mid"));
         let param = &plugin.params.preset_idx;
         let queued = gui.queued.lock().unwrap().clone();
         assert_eq!(queued.len(), 1);
-        assert_eq!(queued[0].1.to_bits(), param.preview_normalized(1).to_bits());
-        assert_eq!(plugin.shared.preset_echo(), Some(1));
-        assert!(backend.pending_writes(Instant::now()).preset_idx);
+        assert_eq!(queued[0].1.to_bits(), param.preview_normalized(2).to_bits());
+        assert_eq!(plugin.shared.preset_echo(), Some(2));
+        assert!(app.backend.pending_writes(Instant::now()).preset_idx);
         assert_eq!(
             current_id(&plugin.params),
-            Some((PresetRef::factory("Alpha"), 1))
+            Some((PresetRef::factory("Mid"), 2))
         );
         gui.flush();
-        assert_eq!(param.value(), 1);
+        assert_eq!(param.value(), 2);
 
-        backend.set_preset_index(2);
+        let _ = editor::apply_ui(&mut app, select("Zed"));
         gui.flush();
         assert_eq!(param.value(), 0);
         assert_eq!(
@@ -4640,7 +4700,7 @@ mod tests {
 
     /// Host picks on `shared` read `dir`.
     fn use_folder(shared: &SharedState, dir: &Path) {
-        assert!(shared.preset_dir.set(dir.to_path_buf()).is_ok());
+        assert!(shared.preset_dir.set(Some(dir.to_path_buf())).is_ok());
     }
 
     /// A folder seeded from the manifest.
@@ -5052,7 +5112,7 @@ mod tests {
         let backend = gui_backend_on(&plugin, &gui);
         host_load_state(&plugin.params, "null", Some(&edited("Clean", 1, 0.3, None)));
 
-        backend.set_preset_index(factory_idx("Crunch"));
+        gui_pick(&backend, "Crunch");
         assert_eq!(
             gui.writes.load(Ordering::Relaxed),
             0,
@@ -5070,29 +5130,871 @@ mod tests {
             plugin.params.chain_state.generation(),
             plugin.params.chain_state.revision(),
         );
-        backend.set_preset_index(factory_idx("Crunch"));
+        gui_pick(&backend, "Crunch");
         assert_eq!(gui.writes.load(Ordering::Relaxed), 1);
         assert_eq!(current_id(&plugin.params), Some(crunch_at_4()));
         plugin.deactivate();
     }
 
-    /// C6(e) for the embedded editor: the number a GUI pick writes is the one the engine reads.
+    /// C6(e): the number a GUI pick from the folder's list writes is the one the engine reads.
     #[test]
     fn editor_and_engine_host_numbers_agree() {
         let dir = folder_with_edited_crunch("numbers-gui-engine");
         dir.write("My_Lead", &level_preset("My Lead", 0.2));
+        dir.write("Zed", &level_preset("Zed", 0.3));
         let (mut plugin, _host) = folder_plugin(&dir);
-        let backend = gui_backend(&plugin);
-        let shown = plugin.shared.embedded().display_presets();
-        assert_eq!(shown.len(), 12);
-        for (display, preset) in shown.iter().enumerate() {
-            backend.set_preset_index(display);
+        let gui = applying_host();
+        let (mut app, _guard) = folder_editor(&plugin, &gui);
+        let names = app.preset_handler.get_available_presets().to_vec();
+        assert_eq!(names.len(), 14);
+        // Clean is selected; pick it last so every pick moves the selection.
+        let clean = "Clean".to_owned();
+        for name in names
+            .iter()
+            .filter(|n| **n != clean)
+            .chain(std::iter::once(&clean))
+        {
+            run_ui(&mut app, select(name));
             let number = plugin.params.preset_idx.value();
             let picked = plugin.shared.live_current_at(number).unwrap();
-            assert_eq!(picked.preset_ref.name, preset.name, "display {display}");
-            assert_eq!(picked.host_idx, number);
+            assert_eq!(
+                Some(&picked.preset_ref),
+                app.preset_handler.selected_ref(),
+                "{name} at {number}"
+            );
+            assert_eq!(
+                current_id(&plugin.params),
+                Some((picked.preset_ref, number))
+            );
         }
         plugin.deactivate();
+    }
+
+    // --- PS-5b2: the editor lists the folder ---
+
+    use editor::{ReadyResult, WorkerGuard, presets_ready, spawn_bootstrap};
+    use nice_plug_iced::iced::futures::channel::oneshot;
+    use rustortion_core::preset::seed;
+    use rustortion_ui::app::UpdateResult;
+    use rustortion_ui::components::status_slot::{BarState, Shown, StatusKind};
+    use std::sync::atomic::AtomicBool;
+
+    fn applying_host() -> Arc<TestHost> {
+        Arc::new(TestHost {
+            applies: true,
+            ..TestHost::default()
+        })
+    }
+
+    fn select(name: &str) -> Message {
+        Message::Preset(PresetMessage::Select(name.to_owned()))
+    }
+
+    fn pick(preset_ref: PresetRef) -> Message {
+        Message::Preset(PresetMessage::Pick(preset_ref))
+    }
+
+    /// `future`'s output, awaited on a helper thread; bounded so a hung worker fails the test.
+    fn wait_for<T: Send + 'static>(
+        future: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(nice_plug_iced::iced::futures::executor::block_on(future));
+        });
+        rx.recv_timeout(Duration::from_secs(20))
+            .expect("the future did not resolve in time")
+    }
+
+    fn ready(rx: oneshot::Receiver<ReadyResult>) -> ReadyResult {
+        wait_for(rx).expect("the bootstrap dropped its answer")
+    }
+
+    /// The messages `task` sends, as the editor's runtime would deliver them.
+    fn task_messages(task: nice_plug_iced::iced::Task<Message>) -> Vec<Message> {
+        use nice_plug_iced::iced::futures::StreamExt;
+        use nice_plug_iced::iced::runtime::{Action, task::into_stream};
+        let Some(stream) = into_stream(task) else {
+            return Vec::new();
+        };
+        wait_for(
+            stream
+                .filter_map(|action| async move {
+                    match action {
+                        Action::Output(message) => Some(message),
+                        _ => None,
+                    }
+                })
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// `message` through the editor hook, then every message its tasks send (bounded).
+    fn run_ui(app: &mut SharedApp<backend::PluginBackend>, message: Message) {
+        let mut queue = std::collections::VecDeque::from([message]);
+        for _ in 0..256 {
+            let Some(message) = queue.pop_front() else {
+                return;
+            };
+            if let UpdateResult::Handled(task) = editor::apply_ui(app, message) {
+                queue.extend(task_messages(task));
+            }
+        }
+        panic!("the editor's messages did not settle");
+    }
+
+    fn poll(app: &mut SharedApp<backend::PluginBackend>) {
+        run_ui(app, Message::Preset(PresetMessage::Poll));
+    }
+
+    /// The real seed, as `boot` runs it.
+    fn real_seed(dir: &Path) -> rustortion_core::preset::SeedReport {
+        seed(dir, FACTORY_MANIFEST)
+    }
+
+    /// An editor on `plugin` whose bootstrap has finished: the folder listed.
+    fn folder_editor(
+        plugin: &RustortionPlugin,
+        host: &Arc<TestHost>,
+    ) -> (SharedApp<backend::PluginBackend>, WorkerGuard) {
+        folder_editor_reporting(plugin, host, &AtomicBool::new(false))
+    }
+
+    fn folder_editor_reporting(
+        plugin: &RustortionPlugin,
+        host: &Arc<TestHost>,
+        failure_shown: &AtomicBool,
+    ) -> (SharedApp<backend::PluginBackend>, WorkerGuard) {
+        let mut app = editor_on(plugin, host);
+        let mut guard = WorkerGuard::default();
+        let answer = ready(spawn_bootstrap(&plugin.shared, real_seed));
+        presets_ready(&mut app, &mut guard, answer, failure_shown);
+        (app, guard)
+    }
+
+    /// A seeded folder plus the user preset "My Lead" (one Level of 0.2): host number 12.
+    fn folder_with_my_lead(name: &str) -> ScratchDir {
+        let dir = seeded_folder(name);
+        dir.write("My_Lead", &level_preset("My Lead", 0.2));
+        dir
+    }
+
+    fn writes(host: &TestHost) -> usize {
+        host.writes.load(Ordering::Relaxed)
+    }
+
+    fn status_line(app: &SharedApp<backend::PluginBackend>) -> Option<(StatusKind, String)> {
+        match app.status.shown(BarState::default())? {
+            Shown::Line { kind, text, .. } => Some((kind, text.to_owned())),
+            Shown::Hint(_) => None,
+        }
+    }
+
+    /// A folder made read-only for a test, restored on drop so it can be removed.
+    struct ReadOnly<'a>(&'a ScratchDir);
+
+    impl<'a> ReadOnly<'a> {
+        /// `None` when the folder can still be written (root): the test has nothing to show.
+        fn new(dir: &'a ScratchDir) -> Option<Self> {
+            use std::os::unix::fs::PermissionsExt;
+            let set = |mode| {
+                std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode))
+                    .unwrap();
+            };
+            set(0o500);
+            let probe = dir.path().join("probe");
+            if std::fs::write(&probe, b"").is_ok() {
+                let _ = std::fs::remove_file(probe);
+                set(0o755);
+                return None;
+            }
+            Some(Self(dir))
+        }
+    }
+
+    impl Drop for ReadOnly<'_> {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(self.0.path(), std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    #[test]
+    fn bootstrap_lists_the_folder_and_turns_management_on() {
+        let dir = folder_with_my_lead("bootstrap-lists");
+        let (mut plugin, _host) = folder_plugin(&dir);
+        let gui = Arc::new(TestHost::default());
+        let mut app = editor_on(&plugin, &gui);
+        // Until the folder is read: the embedded list, read-only, Clean shown.
+        assert!(!app.backend.capabilities().has_preset_management);
+        assert!(!app.preset_handler.polls());
+        assert_eq!(app.preset_handler.get_available_presets().len(), 12);
+        assert_eq!(app.preset_handler.selected_preset_name(), Some("Clean"));
+        let restored = current_id(&plugin.params);
+        assert_eq!(restored, Some((PresetRef::factory("Clean"), 1)));
+
+        let mut guard = WorkerGuard::default();
+        let answer = ready(spawn_bootstrap(&plugin.shared, real_seed));
+        presets_ready(&mut app, &mut guard, answer, &AtomicBool::new(false));
+        assert!(app.backend.capabilities().has_preset_management);
+        assert!(app.preset_handler.polls());
+        let names = app.preset_handler.get_available_presets();
+        assert_eq!(names.len(), 13);
+        assert!(names.iter().any(|n| n == "My Lead"));
+        assert_eq!(
+            app.preset_handler.selected_ref(),
+            Some(&PresetRef::user("Clean")),
+            "C5: the seeded file of the restored preset"
+        );
+        assert_eq!(status_line(&app), None);
+        assert_eq!(writes(&gui), 0, "the host was told something");
+        assert_eq!(current_id(&plugin.params), restored, "captured on open");
+        drop((app, guard));
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn seeding_runs_off_the_gui_and_audio_threads() {
+        let dir = ScratchDir::new("seed-thread");
+        let plugin = folder_instance(&dir, base_param());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let answer = ready(spawn_bootstrap(&plugin.shared, move |dir| {
+            let me = std::thread::current();
+            let _ = tx.send((me.id(), me.name().map(str::to_owned)));
+            real_seed(dir)
+        }));
+        let (id, name) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_ne!(id, std::thread::current().id());
+        assert_eq!(name.as_deref(), Some("preset-bootstrap"));
+        assert!(answer.is_ok_and(|r| r.seed_failure.is_none()));
+        assert!(dir.path().join(SEED_RECORD).exists());
+    }
+
+    #[test]
+    fn gui_pick_writes_the_host_number_and_captures() {
+        let dir = folder_with_my_lead("gui-pick-number");
+        let (mut plugin, _host) = folder_plugin(&dir);
+        let gui = applying_host();
+        let (mut app, _guard) = folder_editor(&plugin, &gui);
+
+        run_ui(&mut app, pick(PresetRef::user("My Lead")));
+        assert_eq!(plugin.params.preset_idx.value(), 12);
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::user("My Lead"), 12))
+        );
+        assert_eq!(current_gains(&plugin.params), [0.2]);
+
+        run_ui(&mut app, pick(PresetRef::user("Crunch")));
+        assert_eq!(plugin.params.preset_idx.value(), 4);
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::user("Crunch"), 4))
+        );
+        let current = plugin.params.chain_state.current().unwrap();
+        assert_eq!(
+            stages_json(&current.preset.stages),
+            stages_json(&factory_file("Crunch").stages)
+        );
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn polls_never_write_the_param_or_capture() {
+        let dir = folder_with_my_lead("polls-no-write");
+        let (mut plugin, mut host) = folder_plugin(&dir);
+        let gui = Arc::new(TestHost::default());
+        let (mut app, _guard) = folder_editor(&plugin, &gui);
+        let restored = current_id(&plugin.params);
+
+        dir.write("Zed", &level_preset("Zed", 0.3));
+        poll(&mut app);
+        assert!(
+            app.preset_handler
+                .get_available_presets()
+                .iter()
+                .any(|n| n == "Zed")
+        );
+        // The shown preset's file goes, then comes back edited.
+        dir.remove("Clean");
+        poll(&mut app);
+        assert!(app.preset_handler.share_looks().gone);
+        dir.write("Clean", &level_preset("Clean", 0.9));
+        poll(&mut app);
+        assert!(!app.preset_handler.share_looks().gone);
+        dir.remove("My_Lead");
+        poll(&mut app);
+        assert_eq!(current_id(&plugin.params), restored, "a poll captured");
+        assert_eq!(plugin.params.preset_idx.value(), base_param());
+
+        // A host pick of a deleted seeded preset shows its Factory ref; the file coming back
+        // re-points the selection (C5), which is no pick either.
+        dir.remove("Crunch");
+        poll(&mut app);
+        host_picks(&mut plugin, &mut host, 4);
+        editor::host_sync(&mut app, Instant::now());
+        assert_eq!(
+            app.preset_handler.selected_ref(),
+            Some(&PresetRef::factory("Crunch"))
+        );
+        dir.write("Crunch", &level_preset("Crunch", 0.25));
+        poll(&mut app);
+        assert_eq!(
+            app.preset_handler.selected_ref(),
+            Some(&PresetRef::user("Crunch"))
+        );
+        assert_eq!(
+            current_id(&plugin.params),
+            Some(crunch_at_4()),
+            "re-point captured"
+        );
+        assert_eq!(writes(&gui), 0, "a poll wrote to the host");
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn save_as_captures_and_marks_dirty() {
+        let dir = folder_with_my_lead("save-as");
+        let (mut plugin, _host) = folder_plugin(&dir);
+        let gui = applying_host();
+        let (mut app, _guard) = folder_editor(&plugin, &gui);
+        run_ui(&mut app, Message::SetStages(vec![level(0.6)]));
+        let before = writes(&gui);
+
+        run_ui(
+            &mut app,
+            Message::Preset(PresetMessage::Save("Alpha".to_owned())),
+        );
+        assert!(dir.path().join("Alpha.json").exists());
+        // User-only names A-Z from 12: Alpha, My Lead.
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::user("Alpha"), 12))
+        );
+        assert_eq!(current_gains(&plugin.params), [0.6]);
+        assert_eq!(plugin.params.preset_idx.value(), 12);
+        assert_eq!(
+            writes(&gui) - before,
+            1,
+            "one param write marks the project dirty"
+        );
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn update_refreshes_the_snapshot() {
+        let dir = folder_with_my_lead("update-snapshot");
+        let (mut plugin, mut host) = folder_plugin(&dir);
+        let gui = applying_host();
+        let (mut app, _guard) = folder_editor(&plugin, &gui);
+        run_ui(&mut app, pick(PresetRef::user("My Lead")));
+        run_ui(&mut app, Message::SetStages(vec![level(0.7)]));
+        assert_eq!(current_gains(&plugin.params), [0.2]);
+        // The audio thread sees the pick's write and consumes its echo.
+        host.block(&mut plugin);
+        host.take_tasks();
+        assert_eq!(plugin.shared.preset_echo(), None);
+        let before = writes(&gui);
+
+        run_ui(&mut app, Message::Preset(PresetMessage::Update));
+        assert_eq!(
+            plugin.shared.preset_echo(),
+            None,
+            "m3: an unchanged number arms no echo"
+        );
+        assert_eq!(
+            gains(
+                &dir.list()
+                    .entries()
+                    .iter()
+                    .find(|e| e.preset_ref == PresetRef::user("My Lead"))
+                    .unwrap()
+                    .preset
+            ),
+            [0.7]
+        );
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::user("My Lead"), 12))
+        );
+        assert_eq!(current_gains(&plugin.params), [0.7]);
+        assert_eq!(plugin.params.preset_idx.value(), 12);
+        assert_eq!(
+            writes(&gui) - before,
+            1,
+            "the same number, sent as the dirty nudge"
+        );
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn delete_selected_captures_the_next() {
+        let dir = folder_with_my_lead("delete-next");
+        let (mut plugin, _host) = folder_plugin(&dir);
+        let gui = applying_host();
+        let (mut app, _guard) = folder_editor(&plugin, &gui);
+        run_ui(&mut app, pick(PresetRef::user("My Lead")));
+
+        run_ui(
+            &mut app,
+            Message::Preset(PresetMessage::Delete("My Lead".to_owned())),
+        );
+        assert!(!dir.path().join("My_Lead.json").exists());
+        // A-Z: "My Lead" then "NAM Starter", manifest position 9.
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::user("NAM Starter"), 9))
+        );
+        assert_eq!(plugin.params.preset_idx.value(), 9);
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn two_instances_see_each_others_saves_via_the_poll() {
+        let dir = seeded_folder("two-instances");
+        let (mut a, _host_a) = folder_plugin(&dir);
+        let (mut b, _host_b) = folder_plugin(&dir);
+        let (gui_a, gui_b) = (applying_host(), Arc::new(TestHost::default()));
+        let (mut app_a, _guard_a) = folder_editor(&a, &gui_a);
+        let (mut app_b, _guard_b) = folder_editor(&b, &gui_b);
+        let listed = |app: &SharedApp<backend::PluginBackend>| {
+            app.preset_handler
+                .get_available_presets()
+                .iter()
+                .any(|n| n == "Shared")
+        };
+        let b_current = current_id(&b.params);
+
+        run_ui(
+            &mut app_a,
+            Message::Preset(PresetMessage::Save("Shared".to_owned())),
+        );
+        assert!(listed(&app_a));
+        assert!(!listed(&app_b));
+        poll(&mut app_b);
+        assert!(listed(&app_b), "B's poll did not bring A's save");
+        assert_eq!(writes(&gui_b), 0);
+        assert_eq!(current_id(&b.params), b_current);
+        a.deactivate();
+        b.deactivate();
+    }
+
+    #[test]
+    fn restored_deleted_preset_shows_deleted_and_keeps_playing() {
+        rustortion_ui::i18n::set_language(rustortion_ui::i18n::Language::English);
+        let dir = seeded_folder("restored-deleted");
+        let mut plugin = folder_instance(&dir, 12);
+        let snapshot = CurrentPreset {
+            preset_ref: PresetRef::user("My Lead"),
+            host_idx: 12,
+            preset: level_preset("My Lead", 0.2),
+        };
+        host_load_state(&plugin.params, "null", Some(&snapshot));
+        activate_at(&mut plugin, 512);
+        assert!((engine_gain(&mut plugin) - 0.2).abs() < 1e-6);
+
+        let gui = Arc::new(TestHost::default());
+        let mut app = editor_on(&plugin, &gui);
+        // The interim list adds the shown preset, so its name shows from the first frame.
+        assert_eq!(app.preset_handler.selected_preset_name(), Some("My Lead"));
+        assert_eq!(app.preset_handler.get_available_presets().len(), 13);
+
+        let mut guard = WorkerGuard::default();
+        let answer = ready(spawn_bootstrap(&plugin.shared, real_seed));
+        presets_ready(&mut app, &mut guard, answer, &AtomicBool::new(false));
+        assert_eq!(
+            app.preset_handler.selected_ref(),
+            Some(&PresetRef::user("My Lead"))
+        );
+        assert!(app.preset_handler.share_looks().gone);
+        poll(&mut app);
+        assert_eq!(
+            status_line(&app),
+            Some((
+                StatusKind::Warning,
+                "'My Lead' is no longer in the preset folder. The project's saved settings are loaded."
+                    .to_owned()
+            ))
+        );
+        assert_eq!(writes(&gui), 0);
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::user("My Lead"), 12))
+        );
+        assert!((engine_gain(&mut plugin) - 0.2).abs() < 1e-6);
+        drop((app, guard));
+        plugin.deactivate();
+    }
+
+    /// C7: Save As over the name of the shown, deleted preset leaves the ref as it was, and
+    /// still captures the written bytes.
+    #[test]
+    fn save_as_over_a_deleted_selection_captures() {
+        let dir = seeded_folder("save-over-deleted");
+        let mut plugin = folder_instance(&dir, 12);
+        let snapshot = CurrentPreset {
+            preset_ref: PresetRef::user("My Lead"),
+            host_idx: 12,
+            preset: level_preset("My Lead", 0.2),
+        };
+        host_load_state(&plugin.params, "null", Some(&snapshot));
+        activate_at(&mut plugin, 512);
+        let gui = applying_host();
+        let (mut app, _guard) = folder_editor(&plugin, &gui);
+        assert!(app.preset_handler.share_looks().gone);
+        run_ui(&mut app, Message::SetStages(vec![level(0.5)]));
+        let before = writes(&gui);
+
+        run_ui(
+            &mut app,
+            Message::Preset(PresetMessage::Save("My Lead".to_owned())),
+        );
+        assert!(!app.preset_handler.share_looks().gone);
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::user("My Lead"), 12))
+        );
+        assert_eq!(current_gains(&plugin.params), [0.5], "not captured");
+        assert_eq!(writes(&gui) - before, 1);
+        plugin.deactivate();
+    }
+
+    /// C5: an old project's `Factory` ref shows the seeded file of its name; nothing is captured.
+    #[test]
+    fn old_factory_ref_shows_the_seeded_user_preset_and_captures_nothing() {
+        let dir = seeded_folder("old-factory-ref");
+        let mut plugin = folder_instance(&dir, 4);
+        host_load_state(&plugin.params, "null", None);
+        activate_at(&mut plugin, 512);
+        assert_eq!(current_id(&plugin.params), Some(crunch_at_4()));
+
+        let gui = Arc::new(TestHost::default());
+        let (mut app, _guard) = folder_editor(&plugin, &gui);
+        assert_eq!(
+            app.preset_handler.selected_ref(),
+            Some(&PresetRef::user("Crunch"))
+        );
+        assert!(!app.preset_handler.share_looks().gone);
+        poll(&mut app);
+        editor::host_sync(&mut app, Instant::now());
+        assert_eq!(current_id(&plugin.params), Some(crunch_at_4()));
+        assert_eq!(writes(&gui), 0);
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn unwritable_folder_falls_back_read_only_with_one_status_line() {
+        rustortion_ui::i18n::set_language(rustortion_ui::i18n::Language::English);
+        let dir = ScratchDir::new("unwritable");
+        let Some(_read_only) = ReadOnly::new(&dir) else {
+            return;
+        };
+        let shown = AtomicBool::new(false);
+        let plugin = folder_instance(&dir, base_param());
+        let gui = Arc::new(TestHost::default());
+        let (app, _guard) = folder_editor_reporting(&plugin, &gui, &shown);
+        let (kind, text) = status_line(&app).expect("no status line");
+        assert_eq!(kind, StatusKind::Error);
+        assert!(
+            text.starts_with("Could not set up the preset folder: "),
+            "{text}"
+        );
+        // The read-only fallback: every shipped preset, listed from the embedded copies.
+        assert!(app.preset_handler.polls());
+        assert_eq!(app.preset_handler.get_available_presets().len(), 12);
+        assert_eq!(
+            app.preset_handler.selected_ref(),
+            Some(&PresetRef::factory("Clean"))
+        );
+
+        // Another instance's editor in the same process: no second line.
+        let other = folder_instance(&dir, base_param());
+        let (app, _guard) = folder_editor_reporting(&other, &gui, &shown);
+        assert_eq!(status_line(&app), None);
+    }
+
+    #[test]
+    fn no_config_dir_keeps_the_embedded_read_only_list() {
+        rustortion_ui::i18n::set_language(rustortion_ui::i18n::Language::English);
+        let (mut plugin, _host) = running_plugin();
+        let gui = Arc::new(TestHost::default());
+        let mut app = editor_on(&plugin, &gui);
+        let mut guard = WorkerGuard::default();
+        let answer = ready(spawn_bootstrap(&plugin.shared, |_| {
+            panic!("seeded with no folder")
+        }));
+        presets_ready(&mut app, &mut guard, answer, &AtomicBool::new(false));
+        assert!(!app.preset_handler.polls());
+        assert!(!app.backend.capabilities().has_preset_management);
+        assert_eq!(app.preset_handler.get_available_presets().len(), 12);
+        assert_eq!(
+            status_line(&app),
+            Some((
+                StatusKind::Error,
+                "Could not set up the preset folder: no configuration folder".to_owned()
+            ))
+        );
+        assert_eq!(writes(&gui), 0);
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn host_sync_follows_a_live_pick_by_ref() {
+        let dir = folder_with_my_lead("host-sync-live");
+        dir.remove("Crunch");
+        let (mut plugin, mut host) = folder_plugin(&dir);
+        let gui = Arc::new(TestHost::default());
+        let (mut app, _guard) = folder_editor(&plugin, &gui);
+
+        host_picks(&mut plugin, &mut host, 12);
+        editor::host_sync(&mut app, Instant::now());
+        assert_eq!(
+            app.preset_handler.selected_ref(),
+            Some(&PresetRef::user("My Lead"))
+        );
+        assert_eq!(stages_json(&app.stages), stages_json(&[level(0.2)]));
+
+        // Q8: a manifest number whose seeded file is gone plays the embedded copy, shown deleted.
+        host_picks(&mut plugin, &mut host, 4);
+        editor::host_sync(&mut app, Instant::now());
+        assert_eq!(
+            app.preset_handler.selected_ref(),
+            Some(&PresetRef::factory("Crunch"))
+        );
+        assert!(app.preset_handler.share_looks().gone);
+        assert_embedded_crunch(&mut plugin);
+        assert_eq!(writes(&gui), 0);
+        plugin.deactivate();
+    }
+
+    /// C1: undo and redo move the selection with no Preset message; the capture follows.
+    #[test]
+    fn undo_of_a_pick_recaptures_the_earlier_preset() {
+        let dir = folder_with_my_lead("undo-pick");
+        let (mut plugin, _host) = folder_plugin(&dir);
+        let gui = applying_host();
+        let (mut app, _guard) = folder_editor(&plugin, &gui);
+        run_ui(&mut app, pick(PresetRef::user("My Lead")));
+        assert_eq!(plugin.params.preset_idx.value(), 12);
+
+        run_ui(&mut app, Message::Undo);
+        assert_eq!(
+            app.preset_handler.selected_ref(),
+            Some(&PresetRef::user("Clean"))
+        );
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::user("Clean"), 1))
+        );
+        assert_eq!(plugin.params.preset_idx.value(), 1);
+
+        run_ui(&mut app, Message::Redo);
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::user("My Lead"), 12))
+        );
+        assert_eq!(plugin.params.preset_idx.value(), 12);
+        plugin.deactivate();
+    }
+
+    /// C1: interim steps hold the embedded list's refs, so the folder's list starts a new history.
+    #[test]
+    fn presets_ready_clears_the_interim_history() {
+        let dir = folder_with_my_lead("interim-history");
+        let (mut plugin, _host) = folder_plugin(&dir);
+        let gui = applying_host();
+        let mut app = editor_on(&plugin, &gui);
+        run_ui(&mut app, select("Crunch"));
+        assert_eq!(current_id(&plugin.params), Some(crunch_at_4()));
+        assert!(app.history.names().undo.is_some());
+
+        let mut guard = WorkerGuard::default();
+        let answer = ready(spawn_bootstrap(&plugin.shared, real_seed));
+        presets_ready(&mut app, &mut guard, answer, &AtomicBool::new(false));
+        assert!(app.history.names().undo.is_none());
+        // C8: the target is read now, so the interim pick shows.
+        assert_eq!(
+            app.preset_handler.selected_ref(),
+            Some(&PresetRef::user("Crunch"))
+        );
+        drop((app, guard));
+        plugin.deactivate();
+    }
+
+    /// C6(f): a user-only name ranked past 255 has no number: its pick records the held value
+    /// and writes no other.
+    #[test]
+    fn a_pick_past_the_param_range_writes_no_param() {
+        let dir = seeded_folder("past-range");
+        for i in 0..245 {
+            let name = format!("U{i:03}");
+            dir.write(&name, &level_preset(&name, 0.5));
+        }
+        let (mut plugin, _host) = folder_plugin(&dir);
+        let gui = TestHost::deferring();
+        let (mut app, _guard) = folder_editor(&plugin, &gui);
+        let param = &plugin.params.preset_idx;
+        let preset_writes = |gui: &TestHost| -> Vec<u32> {
+            gui.queued
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(p, _)| *p == param.as_ptr())
+                .map(|(_, v)| v.to_bits())
+                .collect()
+        };
+
+        run_ui(&mut app, pick(PresetRef::user("U244")));
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::user("U244"), base_param()))
+        );
+        let held = param.preview_normalized(base_param()).to_bits();
+        let sent = preset_writes(&gui);
+        assert!(
+            !sent.is_empty() && sent.iter().all(|&v| v == held),
+            "{sent:?}"
+        );
+        assert_eq!(plugin.shared.preset_echo(), None);
+
+        run_ui(&mut app, pick(PresetRef::user("U243")));
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::user("U243"), 255))
+        );
+        assert_eq!(plugin.shared.preset_echo(), Some(255));
+        assert!(preset_writes(&gui).contains(&param.preview_normalized(255).to_bits()));
+        plugin.deactivate();
+    }
+
+    /// C6(d): the editor closed before its list arrived: the bootstrap still finishes, and the
+    /// next open lists the folder.
+    #[test]
+    fn editor_closed_before_presets_ready() {
+        let dir = ScratchDir::new("closed-early");
+        let plugin = folder_instance(&dir, base_param());
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let answer = spawn_bootstrap(&plugin.shared, move |dir| {
+            let _ = wait.recv_timeout(Duration::from_secs(10));
+            real_seed(dir)
+        });
+        drop(answer);
+        release.send(()).unwrap();
+        assert!(plugin.shared.preset_threads().join(Duration::from_secs(20)));
+
+        let gui = Arc::new(TestHost::default());
+        let (app, _guard) = folder_editor(&plugin, &gui);
+        assert!(app.preset_handler.polls());
+        assert_eq!(app.preset_handler.get_available_presets().len(), 12);
+        assert_eq!(
+            app.preset_handler.selected_ref(),
+            Some(&PresetRef::user("Clean"))
+        );
+    }
+
+    /// C6(d): a pass that was not clean is run again at the next editor open.
+    #[test]
+    fn an_unclean_first_pass_is_retried_at_the_next_open() {
+        let dir = ScratchDir::new("retry-seed");
+        let plugin = folder_instance(&dir, base_param());
+        {
+            let Some(_read_only) = ReadOnly::new(&dir) else {
+                return;
+            };
+            let first = ready(spawn_bootstrap(&plugin.shared, real_seed));
+            assert!(first.is_ok_and(|r| r.seed_failure.is_some()));
+        }
+        let second = ready(spawn_bootstrap(&plugin.shared, real_seed));
+        assert!(second.is_ok_and(|r| r.seed_failure.is_none()));
+        assert!(dir.path().join(SEED_RECORD).exists());
+        assert!(dir.path().join("Crunch.json").exists());
+    }
+
+    /// C3: the last drop waits for a seed still running, bounded.
+    #[test]
+    fn dropping_the_plugin_waits_for_a_seed_in_progress() {
+        let dir = ScratchDir::new("drop-mid-seed");
+        let plugin = folder_instance(&dir, base_param());
+        let done = Arc::new(AtomicBool::new(false));
+        let finished = done.clone();
+        // A stand-in pass: the real one fsyncs, which a loaded machine can stretch past the limit.
+        drop(spawn_bootstrap(&plugin.shared, move |_| {
+            std::thread::sleep(Duration::from_millis(200));
+            finished.store(true, Ordering::SeqCst);
+            rustortion_core::preset::SeedReport::default()
+        }));
+        drop(plugin);
+        assert!(
+            done.load(Ordering::SeqCst),
+            "dropped before the seed finished"
+        );
+
+        // A thread that will not finish is waited on for the limit only.
+        let shared = Arc::new(SharedState::default());
+        assert!(
+            shared
+                .preset_dir
+                .set(Some(dir.path().to_path_buf()))
+                .is_ok()
+        );
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        drop(spawn_bootstrap(&shared, move |_| {
+            let _ = wait.recv();
+            rustortion_core::preset::SeedReport::default()
+        }));
+        let started = Instant::now();
+        assert!(!shared.preset_threads().join(Duration::from_millis(50)));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        release.send(()).unwrap();
+        assert!(shared.preset_threads().join(Duration::from_secs(20)));
+    }
+
+    /// K1: an answer delivered but never handled (the editor closed with `PresetsReady` still
+    /// queued) shuts its worker down and joins it as it drops.
+    #[test]
+    fn an_unhandled_ready_message_shuts_its_worker_down() {
+        let dir = seeded_folder("ready-unhandled");
+        let plugin = folder_instance(&dir, base_param());
+        let answer = ready(spawn_bootstrap(&plugin.shared, real_seed));
+        let probe = answer.as_ref().ok().and_then(|r| r.io().cloned()).unwrap();
+        drop(editor::ReadyMessage::new(answer));
+        assert!(
+            matches!(
+                wait_for(probe.poll()),
+                Err(rustortion_ui::handlers::preset_io::IoError::WorkerGone)
+            ),
+            "the worker outlived its answer"
+        );
+    }
+
+    /// C3: the editor's drop joins both threads. Its worker is shut down with a save in flight,
+    /// which is written first; the bootstrap thread is joined as before.
+    #[test]
+    fn the_editor_drop_joins_both_threads() {
+        let dir = seeded_folder("drop-mid-save");
+        let plugin = folder_instance(&dir, base_param());
+        let gui = Arc::new(TestHost::default());
+        let mut app = editor_on(&plugin, &gui);
+        let mut guard = WorkerGuard::default();
+        let answer = ready(spawn_bootstrap(&plugin.shared, real_seed));
+        let probe = answer.as_ref().ok().and_then(|r| r.io().cloned()).unwrap();
+        presets_ready(&mut app, &mut guard, answer, &AtomicBool::new(false));
+        // The request is queued at once; its reply is never read.
+        let _ = editor::apply_ui(
+            &mut app,
+            Message::Preset(PresetMessage::Save("Late".to_owned())),
+        );
+
+        drop((app, guard));
+        assert!(dir.path().join("Late.json").exists(), "the save was lost");
+        assert!(
+            matches!(
+                wait_for(probe.poll()),
+                Err(rustortion_ui::handlers::preset_io::IoError::WorkerGone)
+            ),
+            "the worker outlived the editor"
+        );
+        assert!(plugin.shared.preset_threads().join(Duration::from_secs(20)));
     }
 
     #[test]

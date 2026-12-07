@@ -405,6 +405,7 @@ pub struct Translations {
     pub status_preset_io_stopped: &'static str,
     pub status_saving: &'static str,
     pub status_deleted_elsewhere: &'static str,
+    pub status_gone_from_folder: &'static str,
     pub preset_copy_name: &'static str,
     pub status_read_only: &'static str,
     pub status_imported: &'static str,
@@ -763,6 +764,7 @@ pub static EN: Translations = Translations {
     status_preset_io_stopped: "Presets can no longer be saved or deleted. Restart Rustortion.",
     status_saving: "Saving...",
     status_deleted_elsewhere: "'{}' was deleted in another window. It is still loaded.",
+    status_gone_from_folder: "'{}' is no longer in the preset folder. The project's saved settings are loaded.",
     preset_copy_name: "{} copy",
     status_read_only: "'{}' is read-only: the preset folder could not be written.",
     status_imported: "Imported {} presets from {}",
@@ -1112,6 +1114,7 @@ pub static ZH_CN: Translations = Translations {
     status_preset_io_stopped: "预设已无法保存或删除，请重启 Rustortion。",
     status_saving: "正在保存...",
     status_deleted_elsewhere: "'{}' 已在另一个窗口中被删除，但仍处于载入状态。",
+    status_gone_from_folder: "预设文件夹中已没有 '{}'。已载入工程保存的设置。",
     preset_copy_name: "{} 副本",
     status_read_only: "'{}' 为只读：无法写入预设文件夹。",
     status_imported: "已导入 {} 个预设（来自 {}）",
@@ -1458,6 +1461,18 @@ mod tests {
         for (get, en, zh) in keys {
             assert_eq!((get(&EN), get(&ZH_CN)), (en, zh));
         }
+    }
+
+    /// PS-5b Q5: the plugin's line for a restored preset whose file is gone.
+    #[test]
+    fn gone_from_folder_key() {
+        assert_eq!(
+            (EN.status_gone_from_folder, ZH_CN.status_gone_from_folder),
+            (
+                "'{}' is no longer in the preset folder. The project's saved settings are loaded.",
+                "预设文件夹中已没有 '{}'。已载入工程保存的设置。",
+            )
+        );
     }
 
     #[test]

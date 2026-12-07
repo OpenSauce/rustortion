@@ -3,8 +3,8 @@
 
 use std::fmt;
 use std::future::Future;
-use std::sync::Arc;
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use iced::futures::channel::oneshot;
@@ -59,20 +59,42 @@ enum Request {
         preset_ref: PresetRef,
         reply: oneshot::Sender<Reply<()>>,
     },
+    /// Stop: everything queued before it runs, nothing after.
+    Shutdown,
     #[cfg(test)]
     Panic(oneshot::Sender<()>),
 }
 
 /// Handle to the worker. Clones share one thread, which runs requests in call order
-/// and ends when the last handle drops. GUI threads only: never call from the audio thread.
+/// and ends when the last handle drops or at [`PresetIo::shutdown`]. GUI threads only:
+/// never call from the audio thread.
 #[derive(Clone)]
 pub struct PresetIo {
     requests: mpsc::Sender<Request>,
+    thread: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
 impl PresetIo {
     pub fn spawn(library: PresetLibrary) -> Self {
-        Self::spawn_thread(library).0
+        let (io, thread) = Self::spawn_thread(library);
+        *io.thread.lock().unwrap_or_else(PoisonError::into_inner) = thread;
+        io
+    }
+
+    /// Stop the worker for every clone and wait for its thread to end. Requests already
+    /// queued (a save in flight) finish first; later ones resolve to `WorkerGone`.
+    pub fn shutdown(self) {
+        let _ = self.requests.send(Request::Shutdown);
+        let thread = self
+            .thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(thread) = thread
+            && thread.join().is_err()
+        {
+            error!("The preset I/O thread panicked");
+        }
     }
 
     fn spawn_thread(library: PresetLibrary) -> (Self, Option<JoinHandle<()>>) {
@@ -84,7 +106,11 @@ impl PresetIo {
         let thread = thread
             .inspect_err(|e| error!("Failed to start the preset I/O thread: {e}"))
             .ok();
-        (Self { requests }, thread)
+        let io = Self {
+            requests,
+            thread: Arc::default(),
+        };
+        (io, thread)
     }
 
     /// Rescan the user folder unconditionally.
@@ -174,6 +200,8 @@ fn run(mut library: PresetLibrary, inbox: &mpsc::Receiver<Request>) {
                     result,
                 });
             }
+            // Requests behind it drop with the inbox, so their callers read `WorkerGone`.
+            Request::Shutdown => break,
             #[cfg(test)]
             Request::Panic(_reply) => panic!("injected preset I/O panic"),
         }
@@ -572,5 +600,48 @@ mod tests {
         assert_eq!(wait(clone.poll()).unwrap_err(), IoError::WorkerGone);
         let save = clone.save(preset("Late", 0), SaveMode::New, None);
         assert_eq!(wait(save).unwrap_err(), IoError::WorkerGone);
+    }
+
+    /// Saves queued before `shutdown` are all written and answered before it returns; the
+    /// thread is gone afterwards, so a clone's request reads `WorkerGone`.
+    #[test]
+    fn shutdown_waits_for_pending_saves_and_loses_nothing() {
+        let dir = TempDir::new();
+        let io = spawn(&dir);
+        let clone = io.clone();
+        let names: Vec<String> = (0..20).map(|i| format!("Pending{i:02}")).collect();
+        let saves: Vec<_> = names
+            .iter()
+            .map(|name| io.save(preset(name, 3), SaveMode::New, None))
+            .collect();
+
+        io.shutdown();
+        for name in &names {
+            assert!(
+                dir.path().join(format!("{name}.json")).exists(),
+                "{name} lost"
+            );
+        }
+        for save in saves {
+            wait(save).unwrap().result.unwrap();
+        }
+        assert_eq!(wait(clone.poll()).unwrap_err(), IoError::WorkerGone);
+    }
+
+    #[test]
+    fn shutdown_with_nothing_pending_returns_at_once() {
+        let dir = TempDir::new();
+        let io = spawn(&dir);
+        let clone = io.clone();
+        let started = Instant::now();
+        io.shutdown();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(wait(clone.scan()).unwrap_err(), IoError::WorkerGone);
+        // A second shutdown, from a clone, finds no thread and returns.
+        clone.shutdown();
     }
 }

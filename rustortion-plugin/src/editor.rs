@@ -1,10 +1,14 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use nice_plug::context::gui::GuiContext;
 use nice_plug::editor::ResizeHint;
 use nice_plug::editor::dpi::LogicalSize;
+use nice_plug_iced::iced::futures::channel::oneshot;
 use nice_plug_iced::iced::{self, PollSubNotifier, Subscription, Task, Theme};
 use nice_plug_iced::{
     IcedEditor, IcedEditorState, IcedNiceContext, IcedNiceSettings, PersistentState, application,
@@ -16,7 +20,10 @@ use crate::backend::{PluginBackend, gains_match};
 use crate::host_state::shown_ref;
 use crate::params::RustortionParams;
 
-use rustortion_core::preset::InputFilterConfig;
+use rustortion_core::preset::{
+    FACTORY_MANIFEST, InputFilterConfig, MigrationReport, Preset, PresetLibrary, PresetList,
+    PresetRef, SeedReport, Source,
+};
 use rustortion_ui::app::{SharedApp, UpdateResult};
 use rustortion_ui::backend::ParamBackend;
 use rustortion_ui::components::ir_cabinet_control::IrCabinetControl;
@@ -25,9 +32,10 @@ use rustortion_ui::components::peak_meter::PeakMeterDisplay;
 use rustortion_ui::components::pitch_shift_control::PitchShiftControl;
 use rustortion_ui::font::{EMBEDDED_FONT, EMBEDDED_FONT_BYTES, ICON_FONT_BYTES};
 use rustortion_ui::handlers::hotkey::HotkeyHandler;
-use rustortion_ui::handlers::preset::PresetHandler;
+use rustortion_ui::handlers::preset::{PresetHandler, report_preset_setup};
+use rustortion_ui::handlers::preset_io::PresetIo;
 use rustortion_ui::hotkey::HotkeySettings;
-use rustortion_ui::messages::Message;
+use rustortion_ui::messages::{Message, PresetMessage, StoreOp};
 use rustortion_ui::stages::StageType;
 use rustortion_ui::tabs::Tab;
 use rustortion_ui::theme::ColorTheme;
@@ -165,6 +173,8 @@ enum EditorMessage {
     WindowResized,
     /// The plugin may have changed what plays; see [`host_sync`].
     HostSync,
+    /// The bootstrap thread is done; see [`presets_ready`].
+    PresetsReady(ReadyMessage),
 }
 
 struct PluginApp {
@@ -172,6 +182,320 @@ struct PluginApp {
     params: Arc<RustortionParams>,
     ctx: IcedNiceContext,
     restore: Option<RestorePhase>,
+    presets: WorkerGuard,
+}
+
+// -- The preset folder: bootstrap, worker lifetime (PS-5b2) --------------------------
+
+/// How long the last drop of a plugin's shared state waits for a bootstrap still seeding
+/// (C3): the seed's lock wait plus its I/O.
+pub const PRESET_THREAD_LIMIT: Duration = Duration::from_secs(5);
+
+/// Why the folder list never arrived, for `status_seed_failed`.
+const NO_FOLDER: &str = "no configuration folder";
+const NO_BOOTSTRAP: &str = "the preset thread could not start";
+
+/// What the bootstrap thread hands the editor: its own worker and that worker's first list.
+/// The worker is guarded, so a `Ready` dropped on any path (the editor gone before or after
+/// delivery) shuts it down and joins it.
+pub struct Ready {
+    worker: WorkerGuard,
+    pub list: Arc<PresetList>,
+    /// The seed pass's `status_seed_failed` reason, if it has one.
+    pub seed_failure: Option<String>,
+}
+
+#[cfg(test)]
+impl Ready {
+    /// The worker, while this answer holds it (a test's probe).
+    pub const fn io(&self) -> Option<&PresetIo> {
+        self.worker.io.as_ref()
+    }
+}
+
+/// The bootstrap's answer; `Err` keeps the embedded read-only list.
+pub type ReadyResult = Result<Ready, String>;
+
+/// [`ReadyResult`] as a `Clone + Debug` message; taken once.
+#[derive(Clone)]
+pub struct ReadyMessage(Arc<Mutex<Option<ReadyResult>>>);
+
+impl std::fmt::Debug for ReadyMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReadyMessage")
+    }
+}
+
+impl ReadyMessage {
+    pub(crate) fn new(ready: ReadyResult) -> Self {
+        Self(Arc::new(Mutex::new(Some(ready))))
+    }
+
+    fn take(&self) -> Option<ReadyResult> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+}
+
+/// Bootstrap threads an editor started, joined by the last drop of the plugin's shared state.
+/// A bootstrap whose editor is gone shuts its worker down itself, so this joins both.
+#[derive(Default)]
+pub struct PresetThreads {
+    bootstraps: Vec<JoinHandle<()>>,
+}
+
+impl PresetThreads {
+    /// Join the bootstraps that have finished.
+    fn prune(&mut self) {
+        let (done, running): (Vec<_>, Vec<_>) = std::mem::take(&mut self.bootstraps)
+            .into_iter()
+            .partition(JoinHandle::is_finished);
+        self.bootstraps = running;
+        for handle in done {
+            if handle.join().is_err() {
+                log::warn!("The preset bootstrap thread panicked");
+            }
+        }
+    }
+
+    /// Wait up to `limit` for every thread to finish. True if all did.
+    pub fn join(&mut self, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        loop {
+            self.prune();
+            if self.bootstraps.is_empty() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                log::warn!("Preset threads still running after {limit:?}; left detached");
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+impl SharedState {
+    pub(crate) fn preset_threads(&self) -> std::sync::MutexGuard<'_, PresetThreads> {
+        self.preset_threads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The open editor's handle on its worker. Dropped with the editor, it shuts the worker
+/// down: a write in flight finishes, then the thread is joined (C3).
+#[derive(Default)]
+pub struct WorkerGuard {
+    io: Option<PresetIo>,
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        if let Some(io) = self.io.take() {
+            io.shutdown();
+        }
+    }
+}
+
+/// Seed the folder, open it and start its worker on a `preset-bootstrap` thread, never the
+/// GUI or audio thread; the answer arrives on the returned channel.
+pub fn spawn_bootstrap(
+    shared: &Arc<SharedState>,
+    seed: impl FnOnce(&Path) -> SeedReport + Send + 'static,
+) -> oneshot::Receiver<ReadyResult> {
+    let (tx, rx) = oneshot::channel();
+    let Some(dir) = shared.preset_dir().map(Path::to_path_buf) else {
+        let _ = tx.send(Err(NO_FOLDER.to_owned()));
+        return rx;
+    };
+    let spawned = std::thread::Builder::new()
+        .name("preset-bootstrap".into())
+        .spawn(move || {
+            // The editor is gone: the returned `Ready` shuts its worker down here, so joining
+            // this thread joins both.
+            let _ = tx.send(bootstrap(&dir, seed));
+        });
+    match spawned {
+        Ok(handle) => {
+            let mut threads = shared.preset_threads();
+            threads.prune();
+            threads.bootstraps.push(handle);
+        }
+        // The sender dropped with the closure, so the editor reads `Canceled`.
+        Err(e) => log::error!("Failed to start the preset bootstrap thread: {e}"),
+    }
+    rx
+}
+
+fn bootstrap(dir: &Path, seed: impl FnOnce(&Path) -> SeedReport) -> ReadyResult {
+    let report = seed(dir);
+    let library = PresetLibrary::open(dir).map_err(|e| format!("{e:#}"))?;
+    let list = library.list();
+    Ok(Ready {
+        worker: WorkerGuard {
+            io: Some(PresetIo::spawn(library)),
+        },
+        list,
+        seed_failure: report.failure().map(str::to_owned),
+    })
+}
+
+/// The bootstrap channel's answer; a thread that never started reads as `Canceled`.
+fn ready_result(answer: Result<ReadyResult, oneshot::Canceled>) -> ReadyResult {
+    answer.unwrap_or_else(|_| Err(NO_BOOTSTRAP.to_owned()))
+}
+
+/// Set once this process has shown `status_seed_failed` (m6).
+static SEED_FAILURE_SHOWN: AtomicBool = AtomicBool::new(false);
+
+/// The selected preset as the restore rules show it, from the persisted state now.
+fn shown_target(params: &RustortionParams, shared: &SharedState) -> Option<PresetRef> {
+    let (identity, chained) = params.chain_state.identity();
+    shown_ref(
+        identity.as_ref().map(|(r, i)| (r, *i)),
+        chained,
+        params.preset_idx.value(),
+        shared.embedded(),
+    )
+}
+
+/// Swap the interim list for the folder's: the worker's list, the restored preset shown
+/// (C8: read now), management on. Nothing goes to the engine or the host.
+pub fn presets_ready(
+    app: &mut SharedApp<PluginBackend>,
+    guard: &mut WorkerGuard,
+    ready: ReadyResult,
+    failure_shown: &AtomicBool,
+) {
+    let failure = match ready {
+        Ok(Ready {
+            worker,
+            list,
+            seed_failure,
+        }) => {
+            // The editor's guard takes the worker over; it shuts down when the editor closes.
+            *guard = worker;
+            let Some(io) = guard.io.clone() else {
+                return;
+            };
+            let params = app.backend.params().clone();
+            let target = shown_target(&params, app.backend.shared_state());
+            app.preset_handler = PresetHandler::shared(io, list, target.clone());
+            if let Some(target) = &target {
+                app.preset_handler.show_selected(target);
+            }
+            // C1: interim steps hold the embedded list's refs and baselines.
+            app.history.clear();
+            app.status.withdraw(rustortion_ui::history::UNDO_LINE);
+            app.backend.set_manages_presets(true);
+            app.refresh_edited();
+            seed_failure
+        }
+        Err(why) => Some(why),
+    };
+    if let Some(why) = failure
+        && !failure_shown.swap(true, Ordering::AcqRel)
+    {
+        report_preset_setup(&mut app.status, &MigrationReport::default(), Some(&why));
+    }
+}
+
+// -- Capture (PS-5b §2) ------------------------------------------------------------
+
+/// When a message's update may capture.
+enum Trigger {
+    Never,
+    /// A save that wrote this ref.
+    Saved(PresetRef),
+    /// Whenever the selection moves; `reply` marks a store reply, whose C5 re-point is not one.
+    Moves {
+        reply: bool,
+    },
+}
+
+impl Trigger {
+    fn of(message: &Message) -> Self {
+        let Message::Preset(msg) = message else {
+            return Self::Moves { reply: false };
+        };
+        match msg {
+            PresetMessage::Poll | PresetMessage::BusyTick => Self::Never,
+            PresetMessage::Stored(outcome) => match (&outcome.op, &outcome.result) {
+                (StoreOp::Poll, _) => Self::Never,
+                (StoreOp::Save { preset, .. }, Ok(_)) => {
+                    Self::Saved(PresetRef::user(preset.name.clone()))
+                }
+                _ => Self::Moves { reply: true },
+            },
+            _ => Self::Moves { reply: false },
+        }
+    }
+}
+
+/// A list reply moving a `Factory` selection to the user file of its name (C5).
+fn is_repoint(before: Option<&PresetRef>, after: Option<&PresetRef>) -> bool {
+    matches!((before, after), (Some(b), Some(a))
+        if b.source == Source::Factory && a.source == Source::User && a.name == b.name)
+}
+
+/// `app.update`, then a capture when the selection moved (a pick, delete-next, undo or redo)
+/// or a save wrote the selected preset. Polls, ticks and C5 re-points capture nothing.
+pub fn apply_ui(app: &mut SharedApp<PluginBackend>, message: Message) -> UpdateResult {
+    let trigger = Trigger::of(&message);
+    let before = app.preset_handler.selected_ref().cloned();
+    let result = app.update(message);
+    let after = app.preset_handler.selected_ref();
+    let moved = after != before.as_ref();
+    let capture = match trigger {
+        Trigger::Never => false,
+        Trigger::Saved(written) => after == Some(&written) || moved,
+        Trigger::Moves { reply } => moved && !(reply && is_repoint(before.as_ref(), after)),
+    };
+    if capture {
+        capture_selected(app);
+    }
+    result
+}
+
+/// Record the selected preset and write its host number (PS-5b §1). On the embedded
+/// read-only list a manifest name is its `Factory` entry at its manifest position.
+fn capture_selected(app: &SharedApp<PluginBackend>) {
+    let Some(selected) = app.preset_handler.selected_ref().cloned() else {
+        return;
+    };
+    let embedded = app.backend.shared_state().embedded();
+    let local = !app.backend.capabilities().has_preset_management;
+    let manifest = embedded
+        .entries()
+        .iter()
+        .find(|e| e.preset.name == selected.name);
+    let (preset_ref, preset, number) = match manifest {
+        Some(entry) if local => (
+            entry.preset_ref.clone(),
+            entry.preset.clone(),
+            embedded
+                .host_index(&entry.preset_ref)
+                .and_then(|i| i32::try_from(i).ok()),
+        ),
+        _ => {
+            // A selection the list lost (an undo to it): the rig is what it holds.
+            let preset = app
+                .preset_handler
+                .get_selected_preset()
+                .unwrap_or_else(|| Preset {
+                    name: selected.name.clone(),
+                    ..app.rig_preset()
+                });
+            let listed = app.preset_handler.get_available_presets();
+            let number = if local {
+                None
+            } else {
+                embedded.host_number(&selected.name, listed.iter().map(String::as_str))
+            };
+            (selected, preset, number)
+        }
+    };
+    app.backend.capture_preset(preset_ref, preset, number);
 }
 
 fn boot(
@@ -196,6 +520,10 @@ fn boot(
     let restore = Some(RestorePhase::new(boot_size, requested));
 
     let shared = startup(&params, &shared_state, ctx.nice_context.clone());
+    // One library and worker per open editor, so its poll sees other windows' saves.
+    let ready = spawn_bootstrap(&shared_state, |dir| {
+        rustortion_core::preset::seed(dir, FACTORY_MANIFEST)
+    });
 
     (
         PluginApp {
@@ -203,8 +531,11 @@ fn boot(
             params,
             ctx,
             restore,
+            presets: WorkerGuard::default(),
         },
-        Task::none(),
+        Task::perform(ready, |answer| {
+            EditorMessage::PresetsReady(ReadyMessage::new(ready_result(answer)))
+        }),
     )
 }
 
@@ -239,9 +570,7 @@ pub fn startup(
 
     let available_irs = backend.get_available_irs();
 
-    // The list `load_resources` uses too; built here if the editor opens first.
     let presets = shared_state.embedded();
-    let mut preset_handler = PresetHandler::new_from_presets(presets.display_presets());
 
     // Seeded from the params rather than `default()`: the NAM tab renders the IR
     // state as a coloured verdict about the signal chain, so a stale `false` here
@@ -259,9 +588,23 @@ pub fn startup(
     let preset_ir = shown.as_ref().and_then(|c| c.preset.ir_name.clone());
     ir_cabinet.set_selected_ir(params.saved_ir_or(preset_ir));
 
-    // Select the preset for display only; `Select` would load it again.
+    // Until the folder is read: the embedded list, read-only, plus the shown preset if it
+    // is not among them, so the right name shows from the first frame.
+    let mut interim = presets.display_presets();
+    if let Some(current) = shown
+        .as_ref()
+        .filter(|c| interim.iter().all(|p| p.name != c.preset_ref.name))
+    {
+        interim.push(Preset {
+            name: current.preset_ref.name.clone(),
+            ..current.preset.clone()
+        });
+        interim.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+    let mut preset_handler = PresetHandler::new_from_presets(interim);
+    // Selected for display only; a pick would load it again.
     if let Some(current) = &shown {
-        preset_handler.load_preset_by_name(&current.preset_ref.name);
+        preset_handler.show_selected(&current.preset_ref);
     }
 
     let revision = view.revision;
@@ -356,19 +699,11 @@ pub fn host_sync(app: &mut SharedApp<PluginBackend>, now: Instant) {
         app.ir_cabinet_control.set_bypassed(bypassed);
     }
     // Selected by identity, not by index. Read after `pending_writes` released the sync lock.
-    if !pending.preset_idx {
-        let (identity, chained) = params.chain_state.identity();
-        let target = shown_ref(
-            identity.as_ref().map(|(r, i)| (r, *i)),
-            chained,
-            params.preset_idx.value(),
-            shared.embedded(),
-        );
-        if let Some(target) = target
-            && app.preset_handler.selected_preset_name() != Some(target.name.as_str())
-        {
-            app.preset_handler.load_preset_by_name(&target.name);
-        }
+    // `show_selected` reaches an unlisted ref too (DELETED) and is a no-op when shown.
+    if !pending.preset_idx
+        && let Some(target) = shown_target(&params, &shared)
+    {
+        app.preset_handler.show_selected(&target);
     }
     // What the engine was last sent; nothing to follow while it is deactivated.
     if let Some(pitch) = shared.applied_pitch()
@@ -406,8 +741,19 @@ fn update(app: &mut PluginApp, message: EditorMessage) -> Task<EditorMessage> {
             }
             return Task::none();
         }
+        EditorMessage::PresetsReady(ready) => {
+            if let Some(ready) = ready.take() {
+                presets_ready(
+                    &mut app.shared,
+                    &mut app.presets,
+                    ready,
+                    &SEED_FAILURE_SHOWN,
+                );
+            }
+            return Task::none();
+        }
     };
-    let task = match app.shared.update(message) {
+    let task = match apply_ui(&mut app.shared, message) {
         UpdateResult::Handled(task) => task.map(EditorMessage::Ui),
         UpdateResult::Unhandled(_msg) => {
             // Standalone-only messages (Settings, Midi, Tuner, Recording)
