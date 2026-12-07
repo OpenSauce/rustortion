@@ -2,7 +2,7 @@ use iced::Element;
 use iced::widget::column;
 
 use crate::components::widgets::common::{
-    SPACING_TIGHT, StageViewState, labeled_slider, stage_card,
+    SPACING_TIGHT, SliderSpec, StageViewState, labeled_slider, stage_card,
 };
 use crate::messages::Message;
 use crate::tr;
@@ -40,32 +40,36 @@ pub const fn apply(cfg: &mut TremoloConfig, msg: TremoloMessage) -> Option<Param
 
 // --- View ---
 
+const D: TremoloConfig = TremoloConfig::DEFAULT;
+const RATE: SliderSpec = SliderSpec::new("/rate_hz", 0.1, 20.0, D.rate_hz, 0.01);
+const DEPTH: SliderSpec = SliderSpec::new("/depth", 0.0, 1.0, D.depth, 0.01);
+const SHAPE: SliderSpec = SliderSpec::new("/shape", 0.0, 1.0, D.shape, 0.01);
+/// Every slider the card draws.
+pub const SLIDERS: [SliderSpec; 3] = [RATE, DEPTH, SHAPE];
+
 pub fn view(idx: usize, cfg: &TremoloConfig, state: StageViewState) -> Element<'_, Message> {
     stage_card(tr!(stage_tremolo), idx, state, || {
         column![
             labeled_slider(
                 tr!(rate),
-                0.1..=20.0,
+                RATE,
                 cfg.rate_hz,
                 move |v| Message::Stage(idx, StageMessage::Tremolo(TremoloMessage::RateChanged(v))),
                 |v| format!("{v:.2} {}", tr!(hz)),
-                0.01
             ),
             labeled_slider(
                 tr!(depth),
-                0.0..=1.0,
+                DEPTH,
                 cfg.depth,
                 move |v| Message::Stage(idx, StageMessage::Tremolo(TremoloMessage::DepthChanged(v))),
                 |v| format!("{:.0}%", v * 100.0),
-                0.01
             ),
             labeled_slider(
                 tr!(shape),
-                0.0..=1.0,
+                SHAPE,
                 cfg.shape,
                 move |v| Message::Stage(idx, StageMessage::Tremolo(TremoloMessage::ShapeChanged(v))),
                 |v| format!("{:.0}%", v * 100.0),
-                0.01
             ),
         ]
         .spacing(SPACING_TIGHT)

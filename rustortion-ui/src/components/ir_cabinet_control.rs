@@ -2,10 +2,22 @@ use iced::widget::{column, text};
 use iced::{Alignment, Element};
 use rustortion_core::ir::cabinet::{DEFAULT_IR_GAIN, IR_GAIN_MAX_DB, IR_GAIN_MIN_DB};
 
-use crate::components::widgets::common::{labeled_picker, labeled_slider, rail_unit};
+use crate::components::widgets::common::{SliderSpec, labeled_picker, labeled_slider, rail_unit};
 use crate::messages::Message;
 use crate::theme::{self, ColorTheme, ROW_GAP, ROW_HEIGHT};
 use crate::tr;
+
+/// The Level slider, in dB; Ctrl/Cmd-click puts it at the shipped IR gain.
+fn gain_spec() -> SliderSpec {
+    let default_db = 20.0 * DEFAULT_IR_GAIN.log10();
+    SliderSpec::new(
+        "/ir_gain_db",
+        IR_GAIN_MIN_DB,
+        IR_GAIN_MAX_DB,
+        default_db,
+        0.5,
+    )
+}
 
 pub struct IrCabinetControl {
     available_irs: Vec<String>,
@@ -82,11 +94,10 @@ impl IrCabinetControl {
         let gain_db = (20.0 * self.gain.max(0.0).log10()).clamp(IR_GAIN_MIN_DB, IR_GAIN_MAX_DB);
         let gain_control = labeled_slider(
             tr!(level),
-            IR_GAIN_MIN_DB..=IR_GAIN_MAX_DB,
+            gain_spec(),
             gain_db,
             |db| Message::IrGainChanged(10.0_f32.powf(db / 20.0)),
             |db| format!("{db:+.1} dB"),
-            0.5,
         );
 
         let mut body = column![ir_selector, gain_control].spacing(ROW_GAP);
@@ -139,5 +150,13 @@ mod tests {
         assert!(matches!(sent, Message::IrBypassed(false)));
         apply(&mut control, &sent);
         assert!(!control.is_bypassed());
+    }
+
+    #[test]
+    fn level_resets_to_unity() {
+        // Unity gain is 0 dB on the Level slider.
+        let spec = gain_spec();
+        assert!(spec.default.abs() < 1e-6);
+        assert!(spec.range().contains(&spec.default));
     }
 }

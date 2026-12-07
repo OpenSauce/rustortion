@@ -2,7 +2,7 @@ use iced::widget::column;
 use iced::Element;
 
 use rustortion_core::amp::stages::compressor::CompressorConfig;
-use crate::components::widgets::common::{labeled_slider, stage_card, StageViewState, SPACING_TIGHT};
+use crate::components::widgets::common::{labeled_slider, stage_card, SliderSpec, StageViewState, SPACING_TIGHT};
 use crate::messages::Message;
 use crate::tr;
 
@@ -33,6 +33,15 @@ pub const fn apply(cfg: &mut CompressorConfig, msg: CompressorMessage) -> Option
 
 // --- View ---
 
+const D: CompressorConfig = CompressorConfig::DEFAULT;
+const THRESHOLD: SliderSpec = SliderSpec::new("/threshold_db", -60.0, 0.0, D.threshold_db, 1.0);
+const RATIO: SliderSpec = SliderSpec::new("/ratio", 1.0, 20.0, D.ratio, 0.1);
+const ATTACK: SliderSpec = SliderSpec::new("/attack_ms", 0.1, 100.0, D.attack_ms, 0.1);
+const RELEASE: SliderSpec = SliderSpec::new("/release_ms", 10.0, 1000.0, D.release_ms, 1.0);
+const MAKEUP: SliderSpec = SliderSpec::new("/makeup_db", -12.0, 24.0, D.makeup_db, 0.1);
+/// Every slider the card draws.
+pub const SLIDERS: [SliderSpec; 5] = [THRESHOLD, RATIO, ATTACK, RELEASE, MAKEUP];
+
 pub fn view(
     idx: usize,
     cfg: &CompressorConfig,
@@ -46,58 +55,53 @@ pub fn view(
             column![
                 labeled_slider(
                     tr!(threshold),
-                    -60.0..=0.0,
+                    THRESHOLD,
                     cfg.threshold_db,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::Compressor(CompressorMessage::ThresholdChanged(v))
                     ),
                     |v| format!("{v:.1} {}", tr!(db)),
-                    1.0
                 ),
                 labeled_slider(
                     tr!(ratio),
-                    1.0..=20.0,
+                    RATIO,
                     cfg.ratio,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::Compressor(CompressorMessage::RatioChanged(v))
                     ),
                     |v| format!("{v:.1}:1"),
-                    0.1
                 ),
                 labeled_slider(
                     tr!(attack),
-                    0.1..=100.0,
+                    ATTACK,
                     cfg.attack_ms,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::Compressor(CompressorMessage::AttackChanged(v))
                     ),
                     |v| format!("{v:.1} {}", tr!(ms)),
-                    0.1
                 ),
                 labeled_slider(
                     tr!(release),
-                    10.0..=1000.0,
+                    RELEASE,
                     cfg.release_ms,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::Compressor(CompressorMessage::ReleaseChanged(v))
                     ),
                     |v| format!("{v:.0} {}", tr!(ms)),
-                    1.0
                 ),
                 labeled_slider(
                     tr!(makeup),
-                    -12.0..=24.0,
+                    MAKEUP,
                     cfg.makeup_db,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::Compressor(CompressorMessage::MakeupChanged(v))
                     ),
                     |v| format!("{v:.1} {}", tr!(db)),
-                    0.1
                 ),
             ]
             .spacing(SPACING_TIGHT)

@@ -3,7 +3,7 @@ use iced::Element;
 use rustortion_core::amp::stages::nam::NamConfig;
 
 use crate::components::nam_browser::tree::leaf_label;
-use crate::components::widgets::common::{StageViewState, stage_link_row};
+use crate::components::widgets::common::{SliderSpec, StageViewState, stage_link_row};
 use crate::messages::{Message, NamTabMessage};
 use crate::tr;
 
@@ -48,6 +48,16 @@ pub fn apply(cfg: &mut NamConfig, msg: NamMessage) -> Option<ParamUpdate> {
 }
 
 // --- View ---
+
+const D: NamConfig = NamConfig::DEFAULT;
+/// The NAM tab pane's gain and mix sliders (`nam_browser/pane.rs`).
+pub const INPUT_GAIN: SliderSpec =
+    SliderSpec::new("/input_gain_db", -24.0, 24.0, D.input_gain_db, 0.1);
+pub const OUTPUT_GAIN: SliderSpec =
+    SliderSpec::new("/output_gain_db", -24.0, 24.0, D.output_gain_db, 0.1);
+pub const MIX: SliderSpec = SliderSpec::new("/mix", 0.0, 1.0, D.mix, 0.01);
+/// Every slider the pane draws.
+pub const SLIDERS: [SliderSpec; 3] = [INPUT_GAIN, OUTPUT_GAIN, MIX];
 
 /// "NAM 2 · leaf", or the no-model text when nothing is loaded.
 fn row_label(idx: usize, cfg: &NamConfig) -> String {

@@ -3,7 +3,7 @@ use iced::Element;
 
 use rustortion_core::amp::stages::tonestack::{ToneStackConfig, ToneStackModel};
 use crate::components::widgets::common::{
-    labeled_picker, labeled_slider, stage_card, StageViewState, SPACING_TIGHT,
+    labeled_picker, labeled_slider, stage_card, SliderSpec, StageViewState, SPACING_TIGHT,
 };
 use crate::messages::Message;
 use crate::tr;
@@ -42,6 +42,14 @@ const TONE_STACK_MODELS: [ToneStackModel; 4] = [
     ToneStackModel::Flat,
 ];
 
+const D: ToneStackConfig = ToneStackConfig::DEFAULT;
+const BASS: SliderSpec = SliderSpec::new("/bass", 0.0, 2.0, D.bass, 0.05);
+const MID: SliderSpec = SliderSpec::new("/mid", 0.0, 2.0, D.mid, 0.05);
+const TREBLE: SliderSpec = SliderSpec::new("/treble", 0.0, 2.0, D.treble, 0.05);
+const PRESENCE: SliderSpec = SliderSpec::new("/presence", 0.0, 2.0, D.presence, 0.05);
+/// Every slider the card draws.
+pub const SLIDERS: [SliderSpec; 4] = [BASS, MID, TREBLE, PRESENCE];
+
 pub fn view(
     idx: usize,
     cfg: &ToneStackConfig,
@@ -61,47 +69,43 @@ pub fn view(
                 }),
                 labeled_slider(
                     tr!(bass),
-                    0.0..=2.0,
+                    BASS,
                     cfg.bass,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::ToneStack(ToneStackMessage::BassChanged(v))
                     ),
                     |v| format!("{v:.2}"),
-                    0.05
                 ),
                 labeled_slider(
                     tr!(mid),
-                    0.0..=2.0,
+                    MID,
                     cfg.mid,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::ToneStack(ToneStackMessage::MidChanged(v))
                     ),
                     |v| format!("{v:.2}"),
-                    0.05
                 ),
                 labeled_slider(
                     tr!(treble),
-                    0.0..=2.0,
+                    TREBLE,
                     cfg.treble,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::ToneStack(ToneStackMessage::TrebleChanged(v))
                     ),
                     |v| format!("{v:.2}"),
-                    0.05
                 ),
                 labeled_slider(
                     tr!(presence),
-                    0.0..=2.0,
+                    PRESENCE,
                     cfg.presence,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::ToneStack(ToneStackMessage::PresenceChanged(v))
                     ),
                     |v| format!("{v:.2}"),
-                    0.05
                 ),
             ]
             .spacing(SPACING_TIGHT)

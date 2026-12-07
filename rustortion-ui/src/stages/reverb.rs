@@ -2,7 +2,7 @@ use iced::widget::column;
 use iced::Element;
 
 use rustortion_core::amp::stages::reverb::ReverbConfig;
-use crate::components::widgets::common::{labeled_slider, stage_card, StageViewState, SPACING_TIGHT};
+use crate::components::widgets::common::{labeled_slider, stage_card, SliderSpec, StageViewState, SPACING_TIGHT};
 use crate::messages::Message;
 use crate::tr;
 
@@ -29,6 +29,13 @@ pub const fn apply(cfg: &mut ReverbConfig, msg: ReverbMessage) -> Option<ParamUp
 
 // --- View ---
 
+const D: ReverbConfig = ReverbConfig::DEFAULT;
+const ROOM_SIZE: SliderSpec = SliderSpec::new("/room_size", 0.0, 1.0, D.room_size, 0.01);
+const DAMPING: SliderSpec = SliderSpec::new("/damping", 0.0, 1.0, D.damping, 0.01);
+const MIX: SliderSpec = SliderSpec::new("/mix", 0.0, 1.0, D.mix, 0.01);
+/// Every slider the card draws.
+pub const SLIDERS: [SliderSpec; 3] = [ROOM_SIZE, DAMPING, MIX];
+
 pub fn view(
     idx: usize,
     cfg: &ReverbConfig,
@@ -42,36 +49,33 @@ pub fn view(
             column![
                 labeled_slider(
                     tr!(room_size),
-                    0.0..=1.0,
+                    ROOM_SIZE,
                     cfg.room_size,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::Reverb(ReverbMessage::RoomSizeChanged(v))
                     ),
                     |v| format!("{:.0}%", v * 100.0),
-                    0.01
                 ),
                 labeled_slider(
                     tr!(damping),
-                    0.0..=1.0,
+                    DAMPING,
                     cfg.damping,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::Reverb(ReverbMessage::DampingChanged(v))
                     ),
                     |v| format!("{:.0}%", v * 100.0),
-                    0.01
                 ),
                 labeled_slider(
                     tr!(dry_wet),
-                    0.0..=1.0,
+                    MIX,
                     cfg.mix,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::Reverb(ReverbMessage::MixChanged(v))
                     ),
                     |v| format!("{:.0}%", v * 100.0),
-                    0.01
                 ),
             ]
             .spacing(SPACING_TIGHT)

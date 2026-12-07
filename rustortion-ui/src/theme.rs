@@ -563,11 +563,18 @@ pub fn text_input(theme: &Theme, status: widget::text_input::Status) -> widget::
 }
 
 /// 2 px rail and a 4 px tick: an accent fill, and the tick takes the accent while dragged (H-9).
+/// Hovered, the tick sits halfway between the title colour and the accent.
 pub fn slider(theme: &Theme, status: widget::slider::Status) -> widget::slider::Style {
     let p = Palette::of(theme);
     let handle = match status {
         widget::slider::Status::Dragged => p.accent,
-        _ => p.title,
+        widget::slider::Status::Hovered => Color {
+            r: f32::midpoint(p.title.r, p.accent.r),
+            g: f32::midpoint(p.title.g, p.accent.g),
+            b: f32::midpoint(p.title.b, p.accent.b),
+            a: 1.0,
+        },
+        widget::slider::Status::Active => p.title,
     };
     widget::slider::Style {
         rail: widget::slider::Rail {

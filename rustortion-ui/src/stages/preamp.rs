@@ -4,7 +4,7 @@ use iced::Element;
 use rustortion_core::amp::stages::clipper::ClipperType;
 use rustortion_core::amp::stages::preamp::PreampConfig;
 use crate::components::widgets::common::{
-    labeled_picker, labeled_slider, stage_card, StageViewState, SPACING_TIGHT,
+    labeled_picker, labeled_slider, stage_card, SliderSpec, StageViewState, SPACING_TIGHT,
 };
 use crate::messages::Message;
 use crate::tr;
@@ -41,6 +41,12 @@ const CLIPPER_TYPES: [ClipperType; 6] = [
     ClipperType::Triode,
 ];
 
+const D: PreampConfig = PreampConfig::DEFAULT;
+const GAIN: SliderSpec = SliderSpec::new("/gain", 0.0, 10.0, D.gain, 0.1);
+const BIAS: SliderSpec = SliderSpec::new("/bias", -1.0, 1.0, D.bias, 0.1);
+/// Every slider the card draws.
+pub const SLIDERS: [SliderSpec; 2] = [GAIN, BIAS];
+
 pub fn view(
     idx: usize,
     cfg: &PreampConfig,
@@ -53,19 +59,17 @@ pub fn view(
             }),
             labeled_slider(
                 tr!(gain),
-                0.0..=10.0,
+                GAIN,
                 cfg.gain,
                 move |v| Message::Stage(idx, StageMessage::Preamp(PreampMessage::GainChanged(v))),
                 |v| format!("{v:.1}"),
-                0.1
             ),
             labeled_slider(
                 tr!(bias),
-                -1.0..=1.0,
+                BIAS,
                 cfg.bias,
                 move |v| Message::Stage(idx, StageMessage::Preamp(PreampMessage::BiasChanged(v))),
                 |v| format!("{v:.2}"),
-                0.1
             ),
         ]
         .spacing(SPACING_TIGHT)

@@ -57,19 +57,47 @@ pub fn labeled_row<'a>(
     row![label_cell(label), control.into()].align_y(Alignment::Center)
 }
 
+/// A slider's range, step and Ctrl/Cmd-click default. `field` is the JSON pointer of the
+/// config field it edits, so a stage test can check `default` against the config's `Default`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SliderSpec {
+    pub field: &'static str,
+    pub min: f32,
+    pub max: f32,
+    pub default: f32,
+    pub step: f32,
+}
+
+impl SliderSpec {
+    pub const fn new(field: &'static str, min: f32, max: f32, default: f32, step: f32) -> Self {
+        Self {
+            field,
+            min,
+            max,
+            default,
+            step,
+        }
+    }
+
+    pub const fn range(&self) -> std::ops::RangeInclusive<f32> {
+        self.min..=self.max
+    }
+}
+
 /// A slider, then its value right-aligned in the value column: all of a row right of its label.
+/// Range and step come from `spec`; Ctrl/Cmd-click resets to `spec.default`.
 pub fn slider_with_value<'a, F: 'a + Fn(f32) -> Message>(
-    range: std::ops::RangeInclusive<f32>,
+    spec: SliderSpec,
     value: f32,
     on_change: F,
     shown: String,
-    step: f32,
 ) -> Element<'a, Message> {
     row![
-        slider(range, value, on_change)
+        slider(spec.range(), value, on_change)
             .width(Length::Fill)
             .height(SLIDER_HEIGHT)
-            .step(step)
+            .step(spec.step)
+            .default(spec.default)
             .style(theme::slider),
         text(shown)
             .width(VALUE_COLUMN)
@@ -86,15 +114,14 @@ pub fn slider_with_value<'a, F: 'a + Fn(f32) -> Message>(
 /// right-aligned to the right edge.
 pub fn labeled_slider<'a, F: 'a + Fn(f32) -> Message>(
     label: &'a str,
-    range: std::ops::RangeInclusive<f32>,
+    spec: SliderSpec,
     value: f32,
     on_change: F,
     format: impl Fn(f32) -> String + 'a,
-    step: f32,
 ) -> Element<'a, Message> {
     labeled_row(
         label,
-        slider_with_value(range, value, on_change, format(value), step),
+        slider_with_value(spec, value, on_change, format(value)),
     )
     .height(ROW_HEIGHT)
     .into()
@@ -108,21 +135,22 @@ fn fader(theme: &iced::Theme, status: slider::Status) -> slider::Style {
 }
 
 /// A vertical fader: band name above (11 px, label colour), value below (11 px, title colour).
+/// Range and step come from `spec`; Ctrl/Cmd-click resets to `spec.default`.
 pub fn labeled_vertical_slider<'a, F: 'a + Fn(f32) -> Message>(
     label: String,
-    range: std::ops::RangeInclusive<f32>,
+    spec: SliderSpec,
     value: f32,
     on_change: F,
     format: impl Fn(f32) -> String + 'a,
-    step: f32,
     height: f32,
 ) -> Element<'a, Message> {
     column![
         text(label).size(TYPE_META).style(theme::text_label),
-        vertical_slider(range, value, on_change)
+        vertical_slider(spec.range(), value, on_change)
             .height(height)
             .width(SLIDER_HEIGHT)
-            .step(step)
+            .step(spec.step)
+            .default(spec.default)
             .style(fader),
         text(format(value)).size(TYPE_META).style(theme::text_title),
     ]
@@ -635,6 +663,35 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slider_handle_shows_hover_between_rest_and_drag() {
+        // Halfway from the title colour to the accent, worked by hand from the palettes:
+        // Rail (#ecebe8 + #e8743b) / 2, Tokyo Night (#c0caf5 + #2ac3de) / 2.
+        for (kind, hover) in [
+            (ColorTheme::Rail, [234.0, 175.5, 145.5]),
+            (ColorTheme::TokyoNight, [117.0, 198.5, 233.5]),
+        ] {
+            let theme = kind.theme();
+            let handle = |status| match theme::slider(&theme, status).handle.background {
+                iced::Background::Color(c) => c,
+                other => panic!("{other:?}"),
+            };
+            let hovered = handle(slider::Status::Hovered);
+            for (got, want) in [hovered.r, hovered.g, hovered.b].into_iter().zip(hover) {
+                assert!(
+                    got.mul_add(255.0, -want).abs() < 0.01,
+                    "{kind:?}: {hovered:?}"
+                );
+            }
+            assert!(
+                (hovered.a - 1.0).abs() < f32::EPSILON,
+                "{kind:?} hover is opaque"
+            );
+            assert_ne!(hovered, handle(slider::Status::Active), "{kind:?}");
+            assert_ne!(hovered, handle(slider::Status::Dragged), "{kind:?}");
+        }
+    }
 
     #[test]
     fn header_glyphs_centre_where_the_mockup_draws_them() {

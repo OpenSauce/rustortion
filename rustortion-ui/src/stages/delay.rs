@@ -2,7 +2,7 @@ use iced::widget::column;
 use iced::Element;
 
 use rustortion_core::amp::stages::delay::DelayConfig;
-use crate::components::widgets::common::{labeled_slider, stage_card, StageViewState, SPACING_TIGHT};
+use crate::components::widgets::common::{labeled_slider, stage_card, SliderSpec, StageViewState, SPACING_TIGHT};
 use crate::messages::Message;
 use crate::tr;
 
@@ -29,6 +29,13 @@ pub const fn apply(cfg: &mut DelayConfig, msg: DelayMessage) -> Option<ParamUpda
 
 // --- View ---
 
+const D: DelayConfig = DelayConfig::DEFAULT;
+const DELAY: SliderSpec = SliderSpec::new("/delay_ms", 0.0, 2000.0, D.delay_ms, 1.0);
+const FEEDBACK: SliderSpec = SliderSpec::new("/feedback", 0.0, 0.95, D.feedback, 0.01);
+const MIX: SliderSpec = SliderSpec::new("/mix", 0.0, 1.0, D.mix, 0.01);
+/// Every slider the card draws.
+pub const SLIDERS: [SliderSpec; 3] = [DELAY, FEEDBACK, MIX];
+
 pub fn view(
     idx: usize,
     cfg: &DelayConfig,
@@ -42,36 +49,33 @@ pub fn view(
             column![
                 labeled_slider(
                     tr!(delay_time),
-                    0.0..=2000.0,
+                    DELAY,
                     cfg.delay_ms,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::Delay(DelayMessage::DelayTimeChanged(v))
                     ),
                     |v| format!("{v:.0} {}", tr!(ms)),
-                    1.0
                 ),
                 labeled_slider(
                     tr!(feedback),
-                    0.0..=0.95,
+                    FEEDBACK,
                     cfg.feedback,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::Delay(DelayMessage::FeedbackChanged(v))
                     ),
                     |v| format!("{v:.2}"),
-                    0.01
                 ),
                 labeled_slider(
                     tr!(dry_wet),
-                    0.0..=1.0,
+                    MIX,
                     cfg.mix,
                     move |v| Message::Stage(
                         idx,
                         StageMessage::Delay(DelayMessage::MixChanged(v))
                     ),
                     |v| format!("{:.0}%", v * 100.0),
-                    0.01
                 ),
             ]
             .spacing(SPACING_TIGHT)

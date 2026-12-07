@@ -13,9 +13,12 @@ use super::look::{Look, text_body};
 use super::selection::{PaneState, nam_stage_indices};
 use super::tree::leaf_label;
 use super::view::{LINE_HEIGHT, NamViewContext, format_khz, rate_differs};
-use crate::components::widgets::common::{HEADER_LEAD, TEXT_BUTTON_PADDING, icon_button, tip};
+use crate::components::widgets::common::{
+    HEADER_LEAD, SliderSpec, TEXT_BUTTON_PADDING, icon_button, tip,
+};
 use crate::font::{HEAD_FONT, Icon, icon};
 use crate::messages::{Message, NamTabMessage};
+use crate::stages::nam::{INPUT_GAIN, MIX, OUTPUT_GAIN};
 use crate::stages::{NamMessage, StageConfig, StageMessage};
 use crate::theme::{
     self, BODY_INSET, HEADER_HEIGHT, ICON_CELL, ICON_FONT_SIZE, PANE_LABEL_COLUMN, RAIL_GAP,
@@ -305,14 +308,14 @@ fn cab_line<'a>(info: Option<&ModelInfo>, ir_bypassed: bool, look: Look) -> Elem
 }
 
 /// `label` | slider | value on the pane's 96 px label column (N-7). Only the label carries
-/// `label_tip`, so the tooltip never covers a slider being dragged.
+/// `label_tip`, so the tooltip never covers a slider being dragged. Ctrl/Cmd-click resets
+/// to `spec.default`.
 fn pane_slider<'a>(
     (label, label_tip): (&'a str, &'a str),
-    range: std::ops::RangeInclusive<f32>,
+    spec: SliderSpec,
     value: f32,
     on_change: impl Fn(f32) -> Message + 'a,
     shown: String,
-    step: f32,
     look: Look,
 ) -> Element<'a, Message> {
     row![
@@ -324,10 +327,11 @@ fn pane_slider<'a>(
             label_tip,
             tooltip::Position::Top,
         ),
-        slider(range, value, on_change)
+        slider(spec.range(), value, on_change)
             .width(Length::Fill)
             .height(SLIDER_HEIGHT)
-            .step(step)
+            .step(spec.step)
+            .default(spec.default)
             .style(look.widget(theme::slider)),
         text(shown)
             .width(VALUE_COLUMN)
@@ -347,29 +351,26 @@ fn gain_sliders<'a>(idx: usize, cfg: &NamConfig, look: Look) -> Element<'a, Mess
         column![
             pane_slider(
                 (tr!(nam_input_gain), tr!(nam_input_gain_tip)),
-                -24.0..=24.0,
+                INPUT_GAIN,
                 cfg.input_gain_db,
                 move |v| nam(NamMessage::InputGainChanged(v)),
                 db(cfg.input_gain_db),
-                0.1,
                 look,
             ),
             pane_slider(
                 (tr!(nam_output_gain), tr!(nam_output_gain_tip)),
-                -24.0..=24.0,
+                OUTPUT_GAIN,
                 cfg.output_gain_db,
                 move |v| nam(NamMessage::OutputGainChanged(v)),
                 db(cfg.output_gain_db),
-                0.1,
                 look,
             ),
             pane_slider(
                 (tr!(nam_mix), tr!(nam_mix_tip)),
-                0.0..=1.0,
+                MIX,
                 cfg.mix,
                 move |v| nam(NamMessage::MixChanged(v)),
                 format!("{:.0}%", cfg.mix * 100.0),
-                0.01,
                 look,
             ),
         ]
