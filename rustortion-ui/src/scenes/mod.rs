@@ -1339,7 +1339,7 @@ mod tests {
     fn scene_app_applies_messages_and_shell_capabilities() {
         let nam = by_id("plugin-nam-900x700").expect("scene").app();
         assert_eq!(nam.active_tab, Tab::Nam);
-        assert!(!nam.backend.capabilities().has_peak_meter);
+        assert!(nam.backend.capabilities().has_peak_meter);
 
         let standalone = by_id("standalone-amp-800x600").expect("scene").app();
         assert_eq!(standalone.active_tab, Tab::Amp);
