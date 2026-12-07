@@ -1,23 +1,22 @@
 use std::collections::HashMap;
 
-use iced::widget::{
-    button, checkbox, column, container, row, rule, scrollable, slider, space, stack, text,
-};
+use iced::widget::{button, column, container, row, rule, scrollable, space, stack, text};
 use iced::{
     Alignment, Element, Length, Padding, Subscription, Task, keyboard, time, time::Duration,
 };
 
 use crate::backend::{ExternalEvent, ParamBackend};
+use crate::components::input_filter_control;
 use crate::components::ir_cabinet_control::IrCabinetControl;
 use crate::components::minimap;
 use crate::components::nam_browser::selection::ChainEdit;
 use crate::components::nam_browser::{NamBrowser, NamViewContext};
 use crate::components::peak_meter::PeakMeterDisplay;
-use crate::components::pitch_shift_control::PitchShiftControl;
+use crate::components::pitch_shift_control::{ENGINE_PICK_WIDTH, PitchShiftControl};
 use crate::components::settings_sheet;
 use crate::components::widgets::common::{
     HEADER_LEAD, SPACING_NORMAL, SPACING_TIGHT, StageViewState, TAB_BUTTON_PADDING, TEXT_SIZE_TAB,
-    section, styled_pick_list, text_button,
+    labeled_row, section, styled_pick_list, text_button,
 };
 use crate::font::HEAD_FONT;
 use crate::handlers::hotkey::HotkeyHandler;
@@ -30,8 +29,8 @@ use crate::stages::{
 };
 use crate::tabs::Tab;
 use crate::theme::{
-    self, ColorTheme, GLYPH_SIZE, GUTTER, ICON_CELL, LABEL_COLUMN, ROW_HEIGHT, SCROLLBAR_INSET,
-    SCROLLBAR_WIDTH, SLIDER_HEIGHT, SPACE_S, SPACE_XS, STAGE_GAP, VALUE_COLUMN,
+    self, ColorTheme, GLYPH_SIZE, GUTTER, ICON_CELL, ROW_GAP, SCROLLBAR_INSET, SCROLLBAR_WIDTH,
+    SPACE_S, SPACE_XS, STAGE_GAP,
 };
 pub use crate::theme::{tab_active as tab_button_active, tab_inactive as tab_button_inactive};
 use crate::tr;
@@ -74,11 +73,9 @@ pub struct SharedApp<B: ParamBackend> {
     pub show_settings: bool,
 }
 
-/// Rows outside a list stop this far short of the window's right padding, so they end on
-/// the same edge as the list, whose scrollbar sits in the gutter.
+/// Rows stop this far short of the window's right padding, so they end on the column's edge
+/// (780 at 800) with a list's scrollbar in the gutter beyond it.
 const RIGHT_OF_LIST: f32 = GUTTER - SCROLLBAR_INSET;
-/// List content to its scrollbar: the content ends on the value edge plus the glyph overhang.
-const LIST_TO_SCROLLBAR: f32 = RIGHT_OF_LIST - SCROLLBAR_WIDTH - theme::GLYPH_OVERHANG;
 
 /// `content` ending on the list's right edge (see [`RIGHT_OF_LIST`]).
 fn on_list_edge<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
@@ -91,10 +88,16 @@ fn on_list_edge<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Mes
         .into()
 }
 
-/// A tab's scrolling list: 4 px thumb in the gutter, no track.
+/// A tab's scrolling list: 4 px thumb in the gutter, no track. The scrollbar floats over the
+/// content's right padding: an embedded one takes its width only while shown, which moved
+/// the right edge by 6 px between lists that scroll and lists that fit (RL-1b M1).
 fn list<'a>(content: impl Into<Element<'a, Message>>) -> scrollable::Scrollable<'a, Message> {
-    scrollable(content)
-        .direction(theme::scrollbar(LIST_TO_SCROLLBAR))
+    scrollable(on_list_edge(content))
+        .direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new()
+                .width(SCROLLBAR_WIDTH)
+                .scroller_width(SCROLLBAR_WIDTH),
+        ))
         .style(theme::scrollable)
         .height(Length::Fill)
 }
@@ -734,105 +737,40 @@ impl<B: ParamBackend> SharedApp<B> {
     }
 
     fn view_cabinet_tab(&self) -> Element<'_, Message> {
-        let content = list(column![self.ir_cabinet_control.view()].width(Length::Fill));
+        let content = list(self.ir_cabinet_control.view(self.theme));
 
         view_tab_panel(content.into())
     }
 
+    /// INPUT (I-1…I-4): "Input Filters", one row per filter, then "Engine".
     fn view_io_tab(&self) -> Element<'_, Message> {
-        let hp_section = column![
-            checkbox(self.input_filter_config.hp_enabled)
-                .label(tr!(highpass))
-                .on_toggle(Message::InputFilterHighpassToggle)
-                .style(theme::checkbox),
-            row![
-                text(tr!(cutoff))
-                    .width(LABEL_COLUMN)
-                    .style(theme::text_label),
-                slider(
-                    0.0..=1000.0,
-                    self.input_filter_config.hp_cutoff,
-                    Message::InputFilterHighpassCutoff
-                )
-                .width(Length::Fill)
-                .height(SLIDER_HEIGHT)
-                .step(1.0_f32)
-                .style(theme::slider),
-                text(format!(
-                    "{:.0} {}",
-                    self.input_filter_config.hp_cutoff,
-                    tr!(hz)
-                ))
-                .width(VALUE_COLUMN)
-                .align_x(Alignment::End)
-                .style(theme::text_title),
-            ]
-            .height(ROW_HEIGHT)
-            .align_y(Alignment::Center),
-        ]
-        .spacing(SPACING_TIGHT);
-
-        let lp_section = column![
-            checkbox(self.input_filter_config.lp_enabled)
-                .label(tr!(lowpass))
-                .on_toggle(Message::InputFilterLowpassToggle)
-                .style(theme::checkbox),
-            row![
-                text(tr!(cutoff))
-                    .width(LABEL_COLUMN)
-                    .style(theme::text_label),
-                slider(
-                    1000.0..=20000.0,
-                    self.input_filter_config.lp_cutoff,
-                    Message::InputFilterLowpassCutoff
-                )
-                .width(Length::Fill)
-                .height(SLIDER_HEIGHT)
-                .step(1.0_f32)
-                .style(theme::slider),
-                text(format!(
-                    "{:.0} {}",
-                    self.input_filter_config.lp_cutoff,
-                    tr!(hz)
-                ))
-                .width(VALUE_COLUMN)
-                .align_x(Alignment::End)
-                .style(theme::text_title),
-            ]
-            .height(ROW_HEIGHT)
-            .align_y(Alignment::Center),
-        ]
-        .spacing(SPACING_TIGHT);
-
         let input_filters_section = section(
             tr!(input_filters),
-            column![hp_section, lp_section]
-                .spacing(SPACING_NORMAL)
-                .into(),
+            input_filter_control::view(&self.input_filter_config, self.theme),
         );
 
-        let pitch_section = section(tr!(pitch_shift), self.pitch_shift_control.view());
-
-        let oversampling_factors = vec![1u32, 2, 4, 8, 16];
-        let oversampling_section = section(
+        let oversampling_row = labeled_row(
             tr!(oversampling_factor),
             row![
                 styled_pick_list(
-                    oversampling_factors,
+                    vec![1u32, 2, 4, 8, 16],
                     Some(self.oversampling_factor),
                     Message::OversamplingChanged,
-                ),
-                text(format!("({}x)", self.oversampling_factor)),
+                )
+                .width(ENGINE_PICK_WIDTH),
+                text(format!("({}x)", self.oversampling_factor)).style(theme::text_meta),
             ]
             .spacing(SPACING_NORMAL)
-            .align_y(Alignment::Center)
-            .into(),
+            .align_y(Alignment::Center),
+        );
+        let engine_section = section(
+            tr!(engine_section),
+            column![self.pitch_shift_control.view(), oversampling_row]
+                .spacing(ROW_GAP)
+                .into(),
         );
 
-        let content = list(
-            column![input_filters_section, pitch_section, oversampling_section,]
-                .spacing(theme::SPACE_L),
-        );
+        let content = list(column![input_filters_section, engine_section].spacing(STAGE_GAP));
 
         view_tab_panel(content.into())
     }

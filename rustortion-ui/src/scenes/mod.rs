@@ -5,6 +5,8 @@
 //! See `rustortion-ui/scenes/README.md`.
 
 pub mod backend;
+#[cfg(test)]
+mod checks;
 pub mod hashes;
 pub mod render;
 
@@ -74,6 +76,8 @@ pub struct Scene {
     pub messages: fn() -> Vec<Message>,
     /// The palette the app is set to.
     pub theme: ColorTheme,
+    /// State no message can reach (no IR picked), applied before `messages`.
+    pub prepare: Option<fn(&mut SharedApp<SceneBackend>)>,
 }
 
 impl Scene {
@@ -90,6 +94,7 @@ impl Scene {
             scale: 1.0,
             messages,
             theme: ColorTheme::DEFAULT,
+            prepare: None,
         }
     }
 
@@ -100,6 +105,11 @@ impl Scene {
 
     /// The app this scene draws. A standalone app first takes one peak-meter poll, as its
     /// subscription would within 20 ms of opening.
+    const fn with_prepare(mut self, prepare: fn(&mut SharedApp<SceneBackend>)) -> Self {
+        self.prepare = Some(prepare);
+        self
+    }
+
     pub fn app(&self) -> SharedApp<SceneBackend> {
         i18n::set_language(Language::English);
         let backend = match self.shell {
@@ -110,6 +120,9 @@ impl Scene {
         app.theme = self.theme;
         if self.shell == Shell::Standalone {
             let _ = app.update(Message::PeakMeterUpdate);
+        }
+        if let Some(prepare) = self.prepare {
+            prepare(&mut app);
         }
         for message in (self.messages)() {
             let _ = app.update(message);
@@ -263,6 +276,101 @@ pub fn all() -> Vec<Scene> {
                 Message::Nam(NamTabMessage::FilterChanged("scene".into())),
             ]
         }),
+        // RL-2 I-2/I-3: Lowpass off (dim slider and value, full-contrast checkbox and name).
+        Scene::new(
+            "standalone-input-800x600",
+            Standalone,
+            (800.0, 600.0),
+            input_lowpass_off,
+        ),
+        Scene::new(
+            "standalone-input-rail-800x600",
+            Standalone,
+            (800.0, 600.0),
+            input_lowpass_off,
+        )
+        .with_theme(ColorTheme::Rail),
+        // RL-2 C-A: the cabinet as a rail unit; on, bypassed and with no IR (`states.png`).
+        Scene::new(
+            "standalone-cabinet-rail-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || tab(Tab::Cabinet),
+        )
+        .with_theme(ColorTheme::Rail),
+        Scene::new(
+            "standalone-cabinet-bypassed-rail-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || {
+                vec![
+                    Message::TabSelected(Tab::Cabinet),
+                    Message::IrBypassed(true),
+                ]
+            },
+        )
+        .with_theme(ColorTheme::Rail),
+        Scene::new(
+            "standalone-cabinet-noir-rail-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || tab(Tab::Cabinet),
+        )
+        .with_theme(ColorTheme::Rail)
+        .with_prepare(|app| app.ir_cabinet_control.set_selected_ir(None)),
+        // RL-2 S-8 (`effects-800x600.png`): Graphic EQ, Delay, then Reverb bypassed and collapsed.
+        Scene::new(
+            "standalone-effects-rail-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || {
+                vec![
+                    Message::TabSelected(Tab::Effects),
+                    Message::StageTypeSelected(StageType::Eq),
+                    Message::AddStage,
+                    Message::MoveStageUp(7),
+                    Message::MoveStageUp(6),
+                    Message::ToggleStageBypass(7),
+                    Message::ToggleStageCollapse(7),
+                ]
+            },
+        )
+        .with_theme(ColorTheme::Rail),
+        // RL-2 S-10 and S-11: Multiband Saturator and Compressor as stage 2, Noise Gate collapsed.
+        Scene::new(
+            "standalone-amp-multiband-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || amp_stage_second(StageType::MultibandSaturator),
+        ),
+        Scene::new(
+            "standalone-amp-compressor-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || amp_stage_second(StageType::Compressor),
+        ),
+    ]
+}
+
+fn input_lowpass_off() -> Vec<Message> {
+    vec![
+        Message::TabSelected(Tab::Io),
+        Message::InputFilterLowpassToggle(false),
+    ]
+}
+
+/// The AMP tab with a new `stage` moved up to position 2 (after the collapsed Noise Gate).
+fn amp_stage_second(stage: StageType) -> Vec<Message> {
+    // Added at the end of the amp stages (index 5), then moved up to index 1.
+    vec![
+        Message::TabSelected(Tab::Amp),
+        Message::StageTypeSelected(stage),
+        Message::AddStage,
+        Message::MoveStageUp(5),
+        Message::MoveStageUp(4),
+        Message::MoveStageUp(3),
+        Message::MoveStageUp(2),
+        Message::ToggleStageCollapse(0),
     ]
 }
 
@@ -408,7 +516,7 @@ mod tests {
             "standalone-nam-bypassed-800x600",
         ];
         for s in all() {
-            let expected = if RAIL_SCENES.contains(&s.id) {
+            let expected = if RAIL_SCENES.contains(&s.id) || s.id.contains("-rail-") {
                 ColorTheme::Rail
             } else {
                 ColorTheme::TokyoNight

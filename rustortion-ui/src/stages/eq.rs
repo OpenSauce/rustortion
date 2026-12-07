@@ -1,9 +1,8 @@
-use iced::widget::row;
-use iced::{Element, Length};
+use iced::Element;
 
 use rustortion_core::amp::stages::eq::{BAND_FREQS, EqConfig, MAX_GAIN_DB, MIN_GAIN_DB, NUM_BANDS};
 use crate::components::widgets::common::{
-    labeled_vertical_slider, stage_card, StageViewState, SPACING_WIDE,
+    fader_bank, labeled_vertical_slider, stage_card, StageViewState,
 };
 use crate::messages::Message;
 use crate::tr;
@@ -16,6 +15,9 @@ const BAND_NAMES: [&str; 16] = [
     "band_8", "band_9", "band_10", "band_11",
     "band_12", "band_13", "band_14", "band_15",
 ];
+
+/// S-8: each fader's travel.
+const FADER_HEIGHT: f32 = 150.0;
 
 // --- Message ---
 
@@ -73,9 +75,8 @@ pub fn view(
         idx,
         state,
         || {
-            let mut faders = row![].spacing(SPACING_WIDE);
-            for (band, &freq) in BAND_FREQS.iter().enumerate() {
-                faders = faders.push(labeled_vertical_slider(
+            fader_bank(BAND_FREQS.iter().enumerate().map(|(band, &freq)| {
+                labeled_vertical_slider(
                     format_freq(freq),
                     MIN_GAIN_DB..=MAX_GAIN_DB,
                     cfg.gains[band],
@@ -84,13 +85,9 @@ pub fn view(
                     },
                     |v| format!("{v:+.1}"),
                     0.1,
-                    150.0,
-                ));
-            }
-            iced::widget::container(faders)
-                .width(Length::Fill)
-                .center_x(Length::Fill)
-                .into()
+                    FADER_HEIGHT,
+                )
+            }))
         },
     )
 }

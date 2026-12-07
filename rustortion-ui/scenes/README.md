@@ -8,14 +8,17 @@ Headless renders of the shared GUI (`SharedApp::view`) from the scene library in
 
 A scene is fixed data (`SceneBackend`: four presets, a seven-stage chain with one NAM stage, five
 IRs, 48 kHz, a −12.5 dB meter reading), plugin or standalone capabilities, a logical size at scale
-1.0, and the messages sent through `update` before drawing (the tab). The NAM catalog comes from
-the tiny models in `src/scenes/nam/`. Every scene draws the default palette (Tokyo Night,
-`ColorTheme::DEFAULT`) except `standalone-amp-rail-800x600`, which draws the bypassed-amp state in
-the Rail charcoal/rust palette to show the switch (`crate::theme::ColorTheme`), and
-`standalone-nam-bypassed-800x600`, in Rail to compare with the RL-2 mockups. The other
-`*-nam-*` scenes are the NAM tab's states: model missing, rate mismatch, two NAM stages, and no
-NAM stage with filter text (`plugin-nam-none-900x700`).
+1.0, and the messages sent through `update` before drawing (the tab), plus an optional `prepare`
+step for state no message reaches (the cabinet with no IR). The NAM catalog comes from the tiny
+models in `src/scenes/nam/`. Every scene draws the default palette (Tokyo Night,
+`ColorTheme::DEFAULT`) except those with `-rail-` in their id and `standalone-nam-bypassed-800x600`,
+which draw the Rail charcoal/rust palette (`crate::theme::ColorTheme`), matching the RL-2 mockups
+they are compared with. The other `*-nam-*` scenes are the NAM tab's states: model missing, rate
+mismatch, two NAM stages, and no NAM stage with filter text (`plugin-nam-none-900x700`).
 `plugin-settings-900x700` is the plugin's NAM tab with the ⚙ settings sheet (the theme picker) open.
+
+`src/scenes/checks.rs` measures layout on renders (band edge against the tab hairline on lists that
+scroll and lists that fit; an off input filter's dimming and its slider still taking a press).
 
 List: `cargo run -p rustortion-ui --features render --bin render-scenes -- --list`
 

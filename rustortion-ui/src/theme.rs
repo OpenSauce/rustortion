@@ -63,8 +63,7 @@ pub const ICON_CELL: f32 = 22.0;
 pub const GLYPH_SIZE: f32 = 14.0;
 /// The shipped icon font's ⏻ and ⚙ are drawn small; 4 px over the body size evens them out.
 pub const ICON_FONT_SIZE: f32 = 17.0;
-/// How far a list's content runs past the band's right edge (RL-1's × overhang); stages and
-/// sections pad it back, so the band ends on the list edge (780 at 800 wide).
+/// RL-1's × overhang; only `section_container` (the NAM pane) still pads it back.
 pub const GLYPH_OVERHANG: f32 = SPACE_S;
 
 pub const SLIDER_RAIL: f32 = 2.0;
