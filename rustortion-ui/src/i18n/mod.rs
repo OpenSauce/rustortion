@@ -384,17 +384,13 @@ pub struct Translations {
     pub revert: &'static str,
     pub undo: &'static str,
     pub redo: &'static str,
-    pub factory: &'static str,
     pub preset_gone: &'static str,
     pub prev_preset: &'static str,
     pub next_preset: &'static str,
     pub delete_prompt: &'static str,
-    pub hint_factory_read_only: &'static str,
-    pub hint_factory_no_delete: &'static str,
     pub hint_nothing_to_save: &'static str,
     pub hint_nothing_to_revert: &'static str,
     pub hint_gone_no_delete: &'static str,
-    pub save_factory_name: &'static str,
     pub status_saved: &'static str,
     pub status_deleted: &'static str,
     pub status_save_failed: &'static str,
@@ -720,17 +716,13 @@ pub static EN: Translations = Translations {
     revert: "Revert",
     undo: "Undo",
     redo: "Redo",
-    factory: "Factory",
     preset_gone: "Deleted",
     prev_preset: "Previous preset",
     next_preset: "Next preset",
     delete_prompt: "Delete '{}'?",
-    hint_factory_read_only: "Factory presets are read-only. Save As... makes a copy.",
-    hint_factory_no_delete: "Factory presets cannot be deleted.",
     hint_nothing_to_save: "No changes to save.",
     hint_nothing_to_revert: "Nothing to revert.",
     hint_gone_no_delete: "The file is already gone.",
-    save_factory_name: "'{}' is a factory preset. Choose another name.",
     status_saved: "Saved '{}'",
     status_deleted: "Deleted '{}'",
     status_save_failed: "Could not save '{}': {}",
@@ -1047,17 +1039,13 @@ pub static ZH_CN: Translations = Translations {
     revert: "还原",
     undo: "撤销",
     redo: "重做",
-    factory: "出厂",
     preset_gone: "已删除",
     prev_preset: "上一个预设",
     next_preset: "下一个预设",
     delete_prompt: "删除 '{}'?",
-    hint_factory_read_only: "出厂预设为只读。\"另存为...\"可创建副本。",
-    hint_factory_no_delete: "出厂预设无法删除。",
     hint_nothing_to_save: "没有需要保存的更改。",
     hint_nothing_to_revert: "没有需要还原的更改。",
     hint_gone_no_delete: "文件已不存在。",
-    save_factory_name: "'{}' 是出厂预设，请换一个名称。",
     status_saved: "已保存 '{}'",
     status_deleted: "已删除 '{}'",
     status_save_failed: "无法保存 '{}'：{}",
@@ -1248,17 +1236,11 @@ mod tests {
 
     #[test]
     fn preset_bar_keys_match_rl3_section_l() {
-        let keys: [(Getter, &str, &str); 15] = [
+        let keys: [(Getter, &str, &str); 13] = [
             (|t| t.revert, "Revert", "还原"),
-            (|t| t.factory, "Factory", "出厂"),
             (|t| t.prev_preset, "Previous preset", "上一个预设"),
             (|t| t.next_preset, "Next preset", "下一个预设"),
             (|t| t.delete_prompt, "Delete '{}'?", "删除 '{}'?"),
-            (
-                |t| t.hint_factory_read_only,
-                "Factory presets are read-only. Save As... makes a copy.",
-                "出厂预设为只读。\"另存为...\"可创建副本。",
-            ),
             (
                 |t| t.hint_nothing_to_save,
                 "No changes to save.",
@@ -1316,8 +1298,8 @@ mod tests {
         }
     }
 
-    /// PS-4c: `Saving...` and the deleted-elsewhere line as §L has them; the Save As prefill on
-    /// a factory preset (TB-12 gives "<name> copy"; §L has no row for it).
+    /// PS-4c: `Saving...` and the deleted-elsewhere line as §L has them; the Save As prefill
+    /// (TB-12 gives "<name> copy"; §L has no row for it).
     #[test]
     fn shared_preset_look_keys() {
         let keys: [(Getter, &str, &str); 3] = [

@@ -35,7 +35,7 @@ use crate::components::preset_bar::{Recording, ShareLooks};
 use crate::components::status_slot::{HintKey, StatusAction, StatusKind, StatusSlot};
 use crate::font::EMBEDDED_FONT;
 use crate::handlers::hotkey::HotkeyHandler;
-use crate::handlers::preset::{PresetHandler, preset_load_messages};
+use crate::handlers::preset::PresetHandler;
 use crate::handlers::preset_io::PresetIo;
 use crate::hotkey::HotkeySettings;
 use crate::i18n::{self, Language};
@@ -93,8 +93,6 @@ pub struct Scene {
     pub scrolled_to_end: Option<&'static str>,
     /// The process-wide language `app` sets: English except the [`zh_cn`] scenes.
     pub language: Language,
-    /// Drawn with the left button held here (a pick list pressed this way is open).
-    pub pressed: Option<iced::Point>,
 }
 
 impl Scene {
@@ -115,13 +113,7 @@ impl Scene {
             overlay: None,
             scrolled_to_end: None,
             language: Language::English,
-            pressed: None,
         }
-    }
-
-    const fn pressed_at(mut self, at: iced::Point) -> Self {
-        self.pressed = Some(at);
-        self
     }
 
     const fn in_zh_cn(mut self) -> Self {
@@ -551,17 +543,10 @@ pub fn all() -> Vec<Scene> {
 }
 
 /// The bar over the shared library (PS-4c): the looks come from the store, not from
-/// `set_share_looks`. The player's presets are the four scene presets; the factory ones ship.
+/// `set_share_looks`. The four scene presets sit in the folder beside the shipped ones.
 fn shared_bar_scenes() -> Vec<Scene> {
     vec![
-        // TB-11, TB-13: a factory preset loaded; the open list has the player's presets, then
-        // the factory ones, each marked.
-        bar("standalone-bar-shared-factory-rail-800x600", |app| {
-            shared_store(app, Some(PresetRef::factory(SCENE_FACTORY_PRESET)));
-            load_selected(app);
-        })
-        .pressed_at(iced::Point::new(136.0, 32.0)),
-        // The last of the player's presets: no tag, and › steps on into the factory section.
+        // One A-Z list: `Scene Lead` sorts after every shipped name, so › is off; no tag.
         bar("standalone-bar-shared-user-rail-800x600", |app| {
             shared_store(app, Some(PresetRef::user("Scene Lead")));
         }),
@@ -587,25 +572,8 @@ fn shared_bar_scenes() -> Vec<Scene> {
             send_preset(app, PresetMessage::Update);
             send_preset(app, PresetMessage::BusyTick);
         }),
-        // TB-12: Save As on a factory preset, its own name typed over the copy's and refused.
-        bar(
-            "standalone-bar-shared-factory-refused-rail-800x600",
-            |app| {
-                shared_store(app, Some(PresetRef::factory(SCENE_FACTORY_PRESET)));
-                load_selected(app);
-                send_gui(app, PresetGuiMessage::ShowSave);
-                send_gui(
-                    app,
-                    PresetGuiMessage::NameChanged(SCENE_FACTORY_PRESET.into()),
-                );
-                send_preset(app, PresetMessage::Save(SCENE_FACTORY_PRESET.into()));
-            },
-        ),
     ]
 }
-
-/// The factory preset the shared scenes select (four analog stages, no IR).
-const SCENE_FACTORY_PRESET: &str = "Crunch";
 
 /// Puts `app` on the shared library over a fresh folder holding the scene presets, `selected`
 /// selected; the folder, for scenes that change it behind the store's back.
@@ -637,15 +605,7 @@ fn scene_preset_dir() -> PathBuf {
     dir
 }
 
-/// Loads the selected preset into the rig, as the load its selection sends would.
-fn load_selected(app: &mut SharedApp<SceneBackend>) {
-    let preset = app.preset_handler.get_selected_preset().expect("selected");
-    for message in preset_load_messages(preset) {
-        let _ = app.update(message);
-    }
-}
-
-/// The preset bar's states (RL-3 §TB; rows of `states.png`, A1–A5 with the PS-SHARE looks).
+/// The preset bar's states (RL-3 §TB; rows of `states.png`, A1–A3 with the PS-SHARE looks).
 fn bar_scenes() -> Vec<Scene> {
     vec![
         // The bar at rest on the scene preset as loaded: the reference the bar checks compare
@@ -659,7 +619,7 @@ fn bar_scenes() -> Vec<Scene> {
         bar("standalone-bar-empty-rail-800x600", |app| {
             app.preset_handler = PresetHandler::new_from_presets(Vec::new());
         }),
-        // Rows 9 and 10: the name field, empty then typed.
+        // Rows 9 and 10: the name field, opened on the selected preset's copy, then typed.
         bar("standalone-bar-save-rail-800x600", |app| {
             send_gui(app, PresetGuiMessage::ShowSave);
         }),
@@ -693,10 +653,6 @@ fn bar_scenes() -> Vec<Scene> {
         bar("standalone-bar-recording-hour-rail-800x600", |app| {
             record_for(app, 3723);
         }),
-        // Row 5: a factory preset (PS-SHARE look).
-        bar("standalone-bar-factory-rail-800x600", |app| {
-            looks(app, |l| l.factory = true);
-        }),
         // A1: a save in flight.
         bar("standalone-bar-busy-rail-800x600", |app| {
             looks(app, |l| l.busy = true);
@@ -711,17 +667,6 @@ fn bar_scenes() -> Vec<Scene> {
         // A3: the selected preset's file was deleted elsewhere.
         bar("standalone-bar-gone-rail-800x600", |app| {
             looks(app, |l| l.gone = true);
-        }),
-        // A4 and A5: Save As on a factory preset, then its own name refused.
-        bar("standalone-bar-factory-copy-rail-800x600", |app| {
-            looks(app, |l| l.factory = true);
-            type_name(app, "Scene Crunch copy");
-        }),
-        bar("standalone-bar-factory-refused-rail-800x600", |app| {
-            looks(app, |l| l.factory = true);
-            type_name(app, SCENE_PRESET);
-            let why = i18n::fill(crate::tr!(save_factory_name), &[SCENE_PRESET]);
-            app.status.report(StatusKind::Warning, why, None);
         }),
         // Row 4 (TB-8): edited: ` *` after the name, only the `*` accent; Update and Revert on.
         bar("standalone-bar-edited-rail-800x600", edit),
@@ -748,9 +693,6 @@ pub fn zh_cn() -> Vec<Scene> {
     let zh = |id, prepare| bar(id, prepare).in_zh_cn();
     vec![
         zh("standalone-bar-zh-rail-800x600", |_| {}),
-        zh("standalone-bar-zh-factory-rail-800x600", |app| {
-            looks(app, |l| l.factory = true);
-        }),
         zh("standalone-bar-zh-overwrite-rail-800x600", |app| {
             type_name(app, "Scene Lead");
             send_preset(app, PresetMessage::Save("Scene Lead".into()));
@@ -1255,7 +1197,6 @@ mod tests {
         let locked = bar("standalone-bar-edited-locked-rail-800x600");
         assert!(locked.shows_edited() && locked.prompt().is_some());
         let looks = |id: &str| bar(id).share_looks();
-        assert!(looks("standalone-bar-factory-rail-800x600").factory);
         assert!(looks("standalone-bar-busy-rail-800x600").busy);
         assert!(looks("standalone-bar-gone-rail-800x600").gone);
     }
@@ -1270,22 +1211,17 @@ mod tests {
             Some(Shown::Line { kind, text, .. }) => Some((kind, text.to_owned())),
             _ => None,
         };
-        let crunch = PresetRef::factory(SCENE_FACTORY_PRESET);
-
-        let factory = app("standalone-bar-shared-factory-rail-800x600");
-        let h = &factory.preset_handler;
-        assert_eq!(h.selected_ref(), Some(&crunch));
-        assert!(h.share_looks().factory && !h.shows_edited() && !factory.is_edited());
-        assert!(
-            by_id("standalone-bar-shared-factory-rail-800x600")
-                .and_then(|s| s.pressed)
-                .is_some()
-        );
 
         let user = app("standalone-bar-shared-user-rail-800x600");
         let h = &user.preset_handler;
         assert_eq!(h.share_looks(), ShareLooks::default());
-        assert_eq!(h.neighbours().1, Some(PresetRef::factory("Bitey")));
+        assert!(!h.shows_edited());
+        let crunch = Some(PresetRef::user(SCENE_PRESET));
+        assert_eq!(
+            h.neighbours(),
+            (crunch, None),
+            "one A-Z list, Scene Lead last"
+        );
 
         let gone = app("standalone-bar-shared-gone-rail-800x600");
         assert!(gone.preset_handler.share_looks().gone);
@@ -1306,18 +1242,6 @@ mod tests {
         assert_eq!(
             line(&saving),
             Some((StatusKind::Info, "Saving...".to_owned()))
-        );
-
-        let refused = app("standalone-bar-shared-factory-refused-rail-800x600");
-        let h = &refused.preset_handler;
-        assert!(h.is_save_input_visible() && h.prompt().is_none());
-        assert_eq!(h.save_name(), SCENE_FACTORY_PRESET);
-        assert_eq!(
-            line(&refused),
-            Some((
-                StatusKind::Warning,
-                format!("'{SCENE_FACTORY_PRESET}' is a factory preset. Choose another name.")
-            ))
         );
     }
 

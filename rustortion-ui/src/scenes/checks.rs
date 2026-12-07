@@ -630,7 +630,7 @@ fn first_ink(r: &Rendered, from: u32, window: [u8; 3]) -> u32 {
 
 #[test]
 fn the_share_looks_show_only_when_their_flag_is_set() {
-    // TB-5a, TB-11, TB-15a are drawn behind flags; with them false nothing of them shows:
+    // TB-5a, TB-15a are drawn behind flags; with them false nothing of them shows:
     // `Save As...` starts 4 px after `›` (text at 262) in the text colour.
     let p = ColorTheme::Rail.palette();
     let colours = [
@@ -646,7 +646,6 @@ fn the_share_looks_show_only_when_their_flag_is_set() {
     for (id, x, colour) in [
         ("standalone-bar-rest-rail-800x600", 262, "text"),
         ("standalone-bar-busy-rail-800x600", 262, "disabled"),
-        ("standalone-bar-factory-rail-800x600", 260, "meta"),
         ("standalone-bar-gone-rail-800x600", 260, "warning"),
     ] {
         let r = render(&by_id(id).expect("scene")).expect("render");
@@ -659,9 +658,7 @@ fn the_share_looks_show_only_when_their_flag_is_set() {
         assert_eq!(nearest(ink, &colours), colour, "{id}: {ink:?}");
     }
     for s in super::all() {
-        let looked = ["-factory", "-busy", "-gone"]
-            .iter()
-            .any(|k| s.id.contains(k));
+        let looked = ["-busy", "-gone"].iter().any(|k| s.id.contains(k));
         if !looked {
             assert_eq!(
                 s.app().preset_handler.share_looks(),
@@ -789,14 +786,13 @@ fn prev_and_next_select_the_neighbours_and_stop_at_the_ends() {
 
 #[test]
 fn disabled_words_never_act_but_give_their_hint() {
-    // TB-5: Revert, ↩ and ↪ are off; on a factory preset so are Update and Delete, and
-    // Save As... while a save is on its way.
+    // TB-5: Revert, ↩ and ↪ are off; Delete on a file deleted elsewhere, and Save As...
+    // while a save is on its way.
     for (id, x) in [
         ("standalone-bar-rest-rail-800x600", 475.0),
         ("standalone-bar-rest-rail-800x600", 519.0),
         ("standalone-bar-rest-rail-800x600", 543.0),
-        ("standalone-bar-factory-rail-800x600", 420.0),
-        ("standalone-bar-factory-rail-800x600", 480.0),
+        ("standalone-bar-gone-rail-800x600", 476.0),
         ("standalone-bar-busy-rail-800x600", 290.0),
     ] {
         let sent = bar_click(id, x);
@@ -818,14 +814,9 @@ fn disabled_words_never_act_but_give_their_hint() {
         crate::tr!(hint_nothing_to_revert),
     );
     hinted(
-        "standalone-bar-factory-rail-800x600",
-        420.0,
-        crate::tr!(hint_factory_read_only),
-    );
-    hinted(
-        "standalone-bar-factory-rail-800x600",
-        480.0,
-        crate::tr!(hint_factory_no_delete),
+        "standalone-bar-gone-rail-800x600",
+        476.0,
+        crate::tr!(hint_gone_no_delete),
     );
 }
 

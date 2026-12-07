@@ -133,14 +133,13 @@ pub fn render_with(scene: &Scene, fonts: FontSet) -> Result<Rendered, Error> {
         )));
     }
     let app = scene.app();
-    rasterise_with(
+    rasterise(
         scene.root(&app),
         scene.size,
         scene.scale,
         scene.default_font(),
         &app.iced_theme(),
         scene.scrolled_to_end,
-        scene.pressed.map(Pointer::Pressed),
     )
 }
 

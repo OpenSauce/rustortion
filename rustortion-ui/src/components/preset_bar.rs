@@ -20,9 +20,9 @@ use crate::theme::{
     TYPE_BODY, TYPE_META,
 };
 use crate::tr;
-use rustortion_core::preset::{PresetRef, Source};
+use rustortion_core::preset::PresetRef;
 
-/// TB-3: 180, so the Factory tag fits at 800.
+/// TB-3: 180 px.
 pub const PRESET_LIST_WIDTH: f32 = 180.0;
 /// TB-14 / F-4: the Save As field, fixed at every width.
 const NAME_FIELD_WIDTH: f32 = 200.0;
@@ -64,67 +64,31 @@ pub enum Prompt {
     Delete(String),
 }
 
-/// States the shared preset folder adds (PS-SHARE): drawn here, all false until PS-4 sets them.
+/// States the shared preset folder adds (PS-SHARE).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ShareLooks {
-    /// The selected preset is a factory preset (TB-11).
-    pub factory: bool,
     /// A save, update or delete is on its way to disk (TB-5a).
     pub busy: bool,
     /// The selected preset's file was deleted elsewhere (TB-15a).
     pub gone: bool,
 }
 
-/// A pick-list entry: the closed field shows the name, the open list marks factory presets
-/// (TB-13, F-6). Equal when they are the same preset, whatever they display.
-#[derive(Debug, Clone)]
+/// A pick-list entry: shows the name, carries the reference (m5).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PresetItem {
     pub preset_ref: PresetRef,
-    pub factory: bool,
-    closed: bool,
 }
 
 impl PresetItem {
-    pub const fn new(preset_ref: PresetRef, factory: bool) -> Self {
-        Self {
-            preset_ref,
-            factory,
-            closed: false,
-        }
-    }
-
-    /// The same preset as the closed field shows it.
-    pub const fn closed(mut self) -> Self {
-        self.closed = true;
-        self
-    }
-}
-
-impl PartialEq for PresetItem {
-    fn eq(&self, other: &Self) -> bool {
-        self.preset_ref == other.preset_ref
+    pub const fn new(preset_ref: PresetRef) -> Self {
+        Self { preset_ref }
     }
 }
 
 impl fmt::Display for PresetItem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = &self.preset_ref.name;
-        if self.factory && !self.closed {
-            write!(f, "{name} \u{b7} {}", tr!(factory))
-        } else {
-            f.write_str(name)
-        }
+        f.write_str(&self.preset_ref.name)
     }
-}
-
-/// The open list's entries in display order; every factory preset is marked (TB-13). A local
-/// store lists user refs only, so the plugin's list is unmarked.
-fn list_items(model: &BarModel) -> Vec<PresetItem> {
-    model
-        .presets
-        .iter()
-        .map(|r| PresetItem::new(r.clone(), r.source == Source::Factory))
-        .collect()
 }
 
 /// What the bar draws, from the handler's state.
@@ -146,14 +110,11 @@ pub struct BarModel {
 }
 
 impl BarModel {
-    /// `Update` writes the selected user preset while edited; a vanished one is written again
+    /// `Update` writes the selected preset while edited; a vanished one is written again
     /// whether or not (TB-5, TB-15a).
     const fn can_update(&self) -> bool {
         let l = self.looks;
-        self.manages_presets
-            && self.selected.is_some()
-            && !l.busy
-            && (l.gone || (!l.factory && self.edited))
+        self.manages_presets && self.selected.is_some() && !l.busy && (l.gone || self.edited)
     }
 
     /// `Revert` acts while the selected preset is edited, in both hosts (TB-5, TB-20).
@@ -163,29 +124,18 @@ impl BarModel {
 
     const fn can_delete(&self) -> bool {
         let l = self.looks;
-        self.manages_presets && self.selected.is_some() && !l.busy && !l.factory && !l.gone
+        self.manages_presets && self.selected.is_some() && !l.busy && !l.gone
     }
 
     /// Why `Update` is off, for its hint (TB-5).
     fn update_hint(&self) -> Option<&'static str> {
         let l = self.looks;
-        if l.gone {
-            None
-        } else if l.factory {
-            Some(tr!(hint_factory_read_only))
-        } else if self.selected.is_some() && !l.busy && !self.edited {
-            Some(tr!(hint_nothing_to_save))
-        } else {
-            None
-        }
+        (self.selected.is_some() && !l.gone && !l.busy && !self.edited)
+            .then(|| tr!(hint_nothing_to_save))
     }
 
     fn delete_hint(&self) -> Option<&'static str> {
-        if self.looks.gone {
-            Some(tr!(hint_gone_no_delete))
-        } else {
-            self.looks.factory.then(|| tr!(hint_factory_no_delete))
-        }
+        self.looks.gone.then(|| tr!(hint_gone_no_delete))
     }
 }
 
@@ -211,19 +161,14 @@ fn gap(width: f32) -> Element<'static, Message> {
     Space::new().width(width).into()
 }
 
-/// An 11 px capital tag after `›`: `FACTORY` (meta) or `DELETED` (warning) (TB-11, TB-15a).
-fn tag(label: &str, warning: bool) -> Element<'static, Message> {
-    let style = if warning {
-        theme::text_warning
-    } else {
-        theme::text_meta
-    };
+/// The 11 px capital `DELETED` tag after `›`, in the warning colour (TB-15a).
+fn tag(label: &str) -> Element<'static, Message> {
     row![
         gap(TAG_LEAD),
         text(label.to_uppercase())
             .size(TYPE_META)
             .wrapping(Wrapping::None)
-            .style(style),
+            .style(theme::text_warning),
     ]
     .align_y(Alignment::Center)
     .into()
@@ -476,11 +421,9 @@ impl PresetBar {
         let list: Element<'static, Message> = if locked {
             locked_list(selected_name, model.edited)
         } else {
-            let items = list_items(&model);
-            let selected = model
-                .selected
-                .clone()
-                .map(|r| PresetItem::new(r, model.looks.factory).closed());
+            let items: Vec<PresetItem> =
+                model.presets.iter().cloned().map(PresetItem::new).collect();
+            let selected = model.selected.clone().map(PresetItem::new);
             let list = styled_pick_list(items, selected, move |item: PresetItem| {
                 pick(item.preset_ref)
             })
@@ -509,9 +452,7 @@ impl PresetBar {
         let looks = model.looks;
         let mut out = row![].align_y(Alignment::Center);
         if looks.gone {
-            out = out.push(tag(tr!(preset_gone), true));
-        } else if looks.factory {
-            out = out.push(tag(tr!(factory), false));
+            out = out.push(tag(tr!(preset_gone)));
         }
 
         let mut words = row![].spacing(SPACE_XS).align_y(Alignment::Center);
@@ -826,58 +767,15 @@ mod tests {
         assert_eq!(recording.since(), t0);
     }
 
-    /// F-6: the open list marks factory presets; the closed field and equality do not care.
+    /// The list shows names alone (no marks); an item is its reference, so a user and a
+    /// shipped preset of one name stay apart (m5).
     #[test]
-    fn a_factory_item_is_marked_in_the_list_only() {
-        crate::i18n::set_language(crate::i18n::Language::English);
-        let item = PresetItem::new(PresetRef::factory("Clean"), true);
-        assert_eq!(item.to_string(), "Clean \u{b7} Factory");
-        assert_eq!(item.clone().closed().to_string(), "Clean");
-        assert_eq!(item.clone().closed(), item);
-        assert_eq!(
-            PresetItem::new(PresetRef::factory("Clean"), false),
-            item,
-            "the reference only"
-        );
-        assert_ne!(PresetItem::new(PresetRef::factory("Lead"), true), item);
-        assert_ne!(
-            PresetItem::new(PresetRef::user("Clean"), true),
-            item,
-            "a user preset of the same name (m5)"
-        );
-        assert_eq!(
-            PresetItem::new(PresetRef::user("Lead"), false).to_string(),
-            "Lead"
-        );
-    }
-
-    /// TB-13: every factory preset in the open list carries the mark, whichever is selected; a
-    /// list of user presets only (the plugin's) is unmarked, so its text does not change.
-    #[test]
-    fn factory_items_are_marked_in_the_open_list() {
-        crate::i18n::set_language(crate::i18n::Language::English);
-        let shared = BarModel {
-            presets: vec![
-                PresetRef::user("Clean"),
-                PresetRef::factory("Clean"),
-                PresetRef::factory("Lead"),
-            ],
-            selected: Some(PresetRef::user("Clean")),
-            by_ref: true,
-            ..BarModel::default()
-        };
-        let shown = |model: &BarModel| -> Vec<String> {
-            list_items(model).iter().map(ToString::to_string).collect()
-        };
-        assert_eq!(
-            shown(&shared),
-            ["Clean", "Clean \u{b7} Factory", "Lead \u{b7} Factory"]
-        );
-        let local = BarModel {
-            presets: vec![PresetRef::user("Clean"), PresetRef::user("Crunch")],
-            ..BarModel::default()
-        };
-        assert_eq!(shown(&local), ["Clean", "Crunch"]);
+    fn an_item_shows_its_name_and_compares_by_reference() {
+        let item = PresetItem::new(PresetRef::factory("Clean"));
+        assert_eq!(item.to_string(), "Clean");
+        assert_eq!(PresetItem::new(PresetRef::factory("Clean")), item);
+        assert_ne!(PresetItem::new(PresetRef::user("Clean")), item);
+        assert_eq!(PresetItem::new(PresetRef::user("Lead")).to_string(), "Lead");
     }
 
     /// TB-12: Save As opened on a name shows it in the field; the focus comes first, then the
@@ -928,19 +826,6 @@ mod tests {
         };
         assert!(plugin.can_revert() && !plugin.can_update());
 
-        let factory = BarModel {
-            looks: ShareLooks {
-                factory: true,
-                ..ShareLooks::default()
-            },
-            ..edited.clone()
-        };
-        assert!(!factory.can_update() && factory.can_revert(), "TB-11");
-        assert_eq!(
-            factory.update_hint(),
-            Some("Factory presets are read-only. Save As... makes a copy.")
-        );
-
         let none = BarModel {
             selected: None,
             ..edited
@@ -948,19 +833,12 @@ mod tests {
         assert!(!none.can_revert() && !none.can_update());
     }
 
-    /// TB-5, TB-5a, TB-11, TB-15a: which words act under each PS-SHARE state.
+    /// TB-5, TB-5a, TB-15a: which words act under each PS-SHARE state.
     #[test]
     fn the_share_states_turn_the_save_words_off() {
         let plain = model(ShareLooks::default());
         assert!(plain.can_update() && plain.can_delete());
         assert_eq!((plain.update_hint(), plain.delete_hint()), (None, None));
-
-        let factory = model(ShareLooks {
-            factory: true,
-            ..ShareLooks::default()
-        });
-        assert!(!factory.can_update() && !factory.can_delete());
-        assert!(factory.update_hint().is_some() && factory.delete_hint().is_some());
 
         let busy = model(ShareLooks {
             busy: true,

@@ -30,10 +30,10 @@ its Open Folder action, a clip warning and a save error; the recording and error
 the slot's edge. `src/scenes/checks.rs` checks against the same scene with an empty slot that only
 the slot's pixels change.
 `standalone-bar-*-rail-800x600` are the preset bar's states (RL-3 §TB, rows of `states.png`): the
-first preset (‹ off), no preset, Save As empty and typed, the overwrite prompt (and a name cut at
-240 px), the delete prompt, recording under and past an hour, and the looks PS-SHARE adds, drawn
-through `PresetHandler::set_share_looks`: factory, a save in flight, changed and deleted elsewhere, a
-factory preset's copy and its refused name. `standalone-bar-rest-rail-800x600` is the bar on the
+first preset (‹ off), no preset, Save As opened on the selected preset's copy (`Scene Crunch copy`)
+and typed, the overwrite prompt (and a name cut at 240 px), the delete prompt, recording under and
+past an hour, and the looks PS-SHARE adds, drawn through `PresetHandler::set_share_looks`: a save in
+flight, changed and deleted elsewhere. `standalone-bar-rest-rail-800x600` is the bar on the
 preset as loaded, the reference the bar checks compare with. `standalone-bar-edited-{rail-,}800x600`
 are the edited mark (TB-8: ` *`, the `*` in the accent; `Update` and `Revert` on) in Rail and Tokyo
 Night, and `standalone-bar-edited-locked-rail-800x600` the locked look-alike while edited. Their one
@@ -41,11 +41,9 @@ edit is the IR level, which the AMP tab does not show. Any scene that changes wh
 (a bypass, a stage, a filter) shows the mark too. `plugin-amp-900x700` is the plugin's bar before it can
 save (row A6). `standalone-bar-shared-*-rail-800x600` are the same looks over the shared library
 (PS-4c), computed by the store rather than forced: the four scene presets are written to a fresh folder
-under `target/scene-presets/` (cleared by the first scene of each run) beside the shipped factory presets.
-They show factory `Crunch` loaded with the list open (the player's presets, then each factory preset
-marked), the last user preset (`›` steps into the factory section), the selected file deleted elsewhere
-as a poll reads it, an Update in flight past the 1 s tick (`Saving...`), and Save As refusing a factory
-name. `scenes::zh_cn()` holds ZH_CN bar states that are never hashed (CJK needs a system
+under `target/scene-presets/` (cleared by the first scene of each run), listed in one A-Z list with the
+shipped presets. They show `Scene Lead`, last in that list (`›` off), the selected file deleted elsewhere
+as a poll reads it, and an Update in flight past the 1 s tick (`Saving...`). `scenes::zh_cn()` holds ZH_CN bar states that are never hashed (CJK needs a system
 font): render them by id with `--system-fonts --out-dir <dir>`.
 `standalone-amp-1700x800` shows the content column stopping at 1040 px and centring (330–1370).
 `standalone-amp-nam-tags-800x600` is the AMP tab with five NAM link rows, one per tag state (RL-3
