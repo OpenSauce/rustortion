@@ -2,8 +2,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use log::error;
 use rustortion_core::amp::chain::AmplifierChain;
-use rustortion_core::amp::stages::Stage;
 use rustortion_core::amp::stages::filter::{FilterStage, FilterType};
+use rustortion_core::amp::stages::{Stage, StageMeter};
 use rustortion_core::audio::engine::{TRIM_MAX_DB, TRIM_MIN_DB};
 use rustortion_core::audio::peak_meter::PeakMeterInfo;
 use rustortion_core::audio::samplers::Samplers;
@@ -200,6 +200,10 @@ impl ParamBackend for StandaloneBackend {
 
     fn get_input_peak_info(&self) -> Option<PeakMeterInfo> {
         Some(self.manager.input_meter().get_info())
+    }
+
+    fn take_stage_meters(&self, out: &mut [Option<StageMeter>]) -> Option<u32> {
+        self.manager.take_stage_meters(out)
     }
 
     fn get_peak_meter_info(&self) -> Option<ExternalEvent> {

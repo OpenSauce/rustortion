@@ -4,6 +4,7 @@ use nice_plug_iced::{IcedEditor, IcedEditorState};
 use rustortion_core::audio::engine::{
     Engine, EngineHandle, PreparedIr, newly_rejected, rejected_messages_warning,
 };
+use rustortion_core::audio::stage_meters::StageMetersHandle;
 use rustortion_core::ir::cabinet::{DEFAULT_IR_GAIN, DEFAULT_MAX_IR_MS};
 use rustortion_core::ir::loader::IrLoader;
 use rustortion_core::preset::InputFilterConfig;
@@ -168,6 +169,8 @@ pub(crate) struct SharedState {
     ir_requests: Mutex<IrRequests>,
     /// Background queue for IR decodes, handed over by `editor()`.
     task_executor: OnceLock<AsyncExecutor<RustortionPlugin>>,
+    /// Stage readings for the editor, one set per instance; every engine it builds publishes here.
+    stage_meters: StageMetersHandle,
 }
 
 impl Default for SharedState {
@@ -190,6 +193,7 @@ impl Default for SharedState {
             filter_task_pending: AtomicBool::new(false),
             ir_requests: Mutex::new(IrRequests::default()),
             task_executor: OnceLock::new(),
+            stage_meters: StageMetersHandle::new(),
         }
     }
 }
@@ -1255,7 +1259,8 @@ impl RustortionPlugin {
             Some(ir_cabinet),
             oversample_factor,
         ) {
-            Ok((engine, handle, rt_drop_rx)) => {
+            Ok((mut engine, handle, rt_drop_rx)) => {
+                engine.attach_stage_meters(self.shared.stage_meters.clone());
                 self.engine = Some(engine);
                 self.engine_handle = Some(handle.clone());
                 self.rt_drop_thread = Some(std::thread::spawn(move || {
@@ -1742,6 +1747,8 @@ impl Plugin for RustortionPlugin {
         self.remember_fifo();
         self.engine = None;
         self.engine_handle = None;
+        // A reopened editor must not show a reading from before the suspend.
+        self.shared.stage_meters.clear();
         // 3. Join rt_drop_thread
         if let Some(thread) = self.rt_drop_thread.take() {
             let _ = thread.join();
@@ -4664,5 +4671,80 @@ mod tests {
             chain.add_stage(stage.to_runtime(SR));
         }
         chain
+    }
+
+    // --- NG-3: stage meters ---
+
+    /// Swap a lone noise gate into the running engine and play one block through it.
+    fn play_a_gate(plugin: &mut RustortionPlugin, host: &mut Host) {
+        let gate = StageConfig::NoiseGate(
+            rustortion_core::amp::stages::noise_gate::NoiseGateConfig::DEFAULT,
+        );
+        plugin
+            .shared
+            .engine_handle()
+            .unwrap()
+            .set_amp_chain(backend_chain(&[gate]));
+        host.block(plugin);
+    }
+
+    fn take_gate_meter(shared: &SharedState) -> Option<rustortion_core::amp::stages::StageMeter> {
+        let mut out = [None; 2];
+        shared.stage_meters.take_into(&mut out);
+        assert_eq!(out[1], None, "only slot 0 holds a stage");
+        out[0]
+    }
+
+    /// Note test 14: each instance has its own slots.
+    #[test]
+    fn stage_meters_are_per_instance() {
+        let (mut a, mut host) = running_plugin();
+        let (b, _) = running_plugin();
+        play_a_gate(&mut a, &mut host);
+        assert_eq!(take_gate_meter(&b.shared), None, "B read A's gate");
+        assert!(
+            take_gate_meter(&a.shared).is_some(),
+            "A's engine publishes into A"
+        );
+        a.deactivate();
+        drop(b);
+    }
+
+    /// Note test 15: `activate` attaches the slots, `deactivate` empties them.
+    #[test]
+    fn deactivate_clears_the_stage_meters() {
+        let (mut plugin, mut host) = running_plugin();
+        play_a_gate(&mut plugin, &mut host);
+        assert!(
+            take_gate_meter(&plugin.shared).is_some(),
+            "activate attached"
+        );
+        host.block(&mut plugin);
+        plugin.deactivate();
+        assert_eq!(take_gate_meter(&plugin.shared), None);
+    }
+
+    /// Note test 16: the editor's read never waits on the engine mutex.
+    #[test]
+    fn the_stage_meter_read_ignores_a_held_engine_lock() {
+        let (mut plugin, mut host) = running_plugin();
+        play_a_gate(&mut plugin, &mut host);
+        let backend = gui_backend(&plugin);
+        let guard = plugin.shared.engine.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut out = [None; 2];
+            backend.take_stage_meters(&mut out);
+            let _ = tx.send(out[0]);
+        });
+        let read = rx.recv_timeout(Duration::from_secs(1));
+        drop(guard);
+        reader.join().unwrap();
+        assert!(
+            read.expect("the read blocked on the engine mutex")
+                .is_some(),
+            "the read missed the gate"
+        );
+        plugin.deactivate();
     }
 }

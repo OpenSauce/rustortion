@@ -8,13 +8,14 @@ use log::{error, info, warn};
 
 use crate::audio::jack::{NotificationHandler, ProcessHandler};
 use crate::settings::{AudioSettings, Settings};
-use rustortion_core::amp::stages::clipper;
+use rustortion_core::amp::stages::{StageMeter, clipper};
 use rustortion_core::audio::engine::Engine;
 use rustortion_core::audio::engine::EngineHandle;
 use rustortion_core::audio::engine::clamp_trim_db;
 use rustortion_core::audio::peak_meter::{PeakMeter, PeakMeterHandle};
 use rustortion_core::audio::rt_drop::RtDropHandle;
 use rustortion_core::audio::samplers::Samplers;
+use rustortion_core::audio::stage_meters::StageMetersHandle;
 use rustortion_core::ir::cabinet::{ConvolverType, DEFAULT_MAX_IR_MS, IrCabinet};
 use rustortion_core::ir::load_service::{self, IrLoadHandle};
 use rustortion_core::ir::loader::IrLoader;
@@ -29,6 +30,7 @@ pub struct Manager {
     engine_handle: EngineHandle,
     peak_meter_handle: PeakMeterHandle,
     input_meter_handle: PeakMeterHandle,
+    stage_meters: StageMetersHandle,
     xrun_count: Arc<AtomicU64>,
     available_irs: Vec<String>,
     ir_load_handle: Option<IrLoadHandle>,
@@ -96,9 +98,7 @@ impl Manager {
         // Before the engine moves to the audio thread, so the saved trims apply with no fade-in.
         let (input_trim_db, output_trim_db) = settings_trims_db(&settings);
         engine.set_trims_db(input_trim_db, output_trim_db);
-        let input_meter_handle = engine
-            .input_meter_handle()
-            .context("standalone engine has no input meter")?;
+        let (input_meter_handle, stage_meters) = engine_meters(&engine)?;
 
         let _rt_drop_thread = std::thread::Builder::new()
             .name("rt-drop-service".into())
@@ -127,6 +127,7 @@ impl Manager {
             engine_handle,
             peak_meter_handle,
             input_meter_handle,
+            stage_meters,
             xrun_count,
             available_irs,
             ir_load_handle,
@@ -174,6 +175,11 @@ impl Manager {
     /// Input level after the input trim (the tuner taps before it), before the input filters.
     pub const fn input_meter(&self) -> &PeakMeterHandle {
         &self.input_meter_handle
+    }
+
+    /// Take the stage readings into `out`; see [`StageMetersHandle::take_into`]. Destructive.
+    pub fn take_stage_meters(&self, out: &mut [Option<StageMeter>]) -> Option<u32> {
+        self.stage_meters.take_into(out)
     }
 
     pub fn xrun_count(&self) -> u64 {
@@ -312,6 +318,14 @@ const fn settings_trims_db(settings: &Settings) -> (f32, f32) {
     )
 }
 
+/// The meters the GUI reads, taken before the engine moves to the audio thread.
+fn engine_meters(engine: &Engine) -> Result<(PeakMeterHandle, StageMetersHandle)> {
+    let input = engine
+        .input_meter_handle()
+        .context("standalone engine has no input meter")?;
+    Ok((input, engine.stage_meters_handle()))
+}
+
 /// Build a fresh [`NamLoader`] from `dir` and re-populate the global NAM
 /// registry. Rebuilding the loader is the rescan idiom: `init_from_loader`
 /// clears and repopulates the registry. Returns the number of models loaded.
@@ -335,5 +349,54 @@ fn try_disconnect(client: &Client, port_name: &str) {
         client.disconnect(&port).unwrap_or_else(|e| {
             error!("Failed to disconnect {port_name}: {e}");
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustortion_core::amp::chain::AmplifierChain;
+    use rustortion_core::amp::stages::noise_gate::NoiseGateStage;
+
+    /// The handle `Manager::new` keeps, read after the engine has moved to another thread (as
+    /// under JACK) through the `take_into` the backend forwards.
+    #[test]
+    fn the_kept_handle_reads_the_gate_meter_the_moved_engine_publishes() {
+        const SR: usize = 48_000;
+        const BLOCK: usize = 256;
+        let (tuner, _) = Tuner::new(SR);
+        let (peak_meter, _) = PeakMeter::new(SR);
+        let (mut engine, handle) = Engine::new(
+            tuner,
+            Samplers::new(BLOCK, 1.0, SR).unwrap(),
+            None,
+            peak_meter,
+            Metronome::new(120.0, SR),
+            RtDropHandle::new().0,
+        )
+        .unwrap();
+        let (_, stage_meters) = engine_meters(&engine).unwrap();
+        let mut chain = AmplifierChain::new();
+        // thr −40 dB, range −20 dB: silence holds it closed at 10^(−20/20) = 0.1.
+        chain.add_stage(Box::new(NoiseGateStage::new(
+            -40.0, -20.0, 1.0, 10.0, 100.0, SR as f32,
+        )));
+        handle.set_amp_chain(chain);
+        std::thread::spawn(move || {
+            let input = vec![0.0; BLOCK];
+            let mut output = vec![0.0; BLOCK];
+            engine.process(&input, &mut output).unwrap();
+        })
+        .join()
+        .unwrap();
+
+        let mut out = [None; 2];
+        // One structural edit (the SetAmpChain) since the engine was built.
+        assert_eq!(stage_meters.take_into(&mut out), Some(1));
+        let gate = out[0].expect("the gate published");
+        assert!((gate.gain - 0.1).abs() < 1e-6, "gain {}", gate.gain);
+        assert_eq!(gate.level, 0.0);
+        assert!(!gate.open);
+        assert_eq!(out[1], None);
     }
 }
