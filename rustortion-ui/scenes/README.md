@@ -24,6 +24,11 @@ with a capture and a preset chosen or not, the Tuner 3 cents sharp. Settings, MI
 their state in the standalone, so `src/scenes/dialogs.rs` hands their views
 (`components::dialogs::{settings, midi, tuner}`) fixed data. CJK
 needs a system font, so there is no ZH_CN dialog scene.
+`standalone-status-*-rail-800x600` and `plugin-status-error-rail-900x700` are the AMP tab with the
+tab row's status slot showing each kind (RL-3 §SS): a hint, an info line, a save, a recording with
+its Open Folder action, a clip warning and a save error; the recording and error lines are cut at
+the slot's edge. `src/scenes/checks.rs` checks against the same scene with an empty slot that only
+the slot's pixels change.
 `standalone-amp-1700x800` shows the content column stopping at 1040 px and centring (330–1370).
 `standalone-chain-wrap-800x600` loads a 20-stage chain (24 footer blocks) so the chain wraps to a
 second line; it has bypassed stages (struck through), a NAM stage whose model is not in the registry (warning colour and "!")
