@@ -505,7 +505,7 @@ fn hovering_a_slider_puts_its_hint_in_the_slot() {
 
 #[test]
 fn the_slot_tooltip_holds_the_whole_cut_text() {
-    // SS-5: the line is cut at the slot's edge; resting the pointer on it shows all of it.
+    // SS-5: the line is cut at the slot's edge; resting the pointer on the text shows all of it.
     let full = "Could not save 'Dual Rectifier': Permission denied (os error 13)";
     let theme = ColorTheme::Rail;
     let p = theme.palette();
@@ -515,7 +515,7 @@ fn the_slot_tooltip_holds_the_whole_cut_text() {
         let mut slot = StatusSlot::default();
         slot.report(StatusKind::Error, text, None);
         let root = status_slot::view(&slot, BarState::default());
-        let r = render_element_hovered(root, size, &theme.theme(), Point::new(60.0, 12.0))
+        let r = render_element_hovered(root, size, &theme.theme(), Point::new(30.0, 12.0))
             .expect("render");
         (24..r.height)
             .filter(|&y| (0..r.width).any(|x| pixel(&r, x, y) == rgb(p.field)))
@@ -1116,4 +1116,143 @@ fn update_and_revert_act_once_edited() {
             "x {x}: acts at rest"
         );
     }
+}
+
+// -- RL-3d2 review fix round -------------------------------------------------------
+
+/// Inked column runs of `r`, split where more than 8 blank columns lie between them.
+fn ink_runs(r: &Rendered, window: [u8; 3]) -> Vec<(u32, u32)> {
+    let inked = |x: u32| (0..r.height).any(|y| pixel(r, x, y) != window);
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for x in (0..r.width).filter(|&x| inked(x)) {
+        match runs.last_mut() {
+            Some((_, end)) if x - *end <= 9 => *end = x,
+            _ => runs.push((x, x)),
+        }
+    }
+    runs
+}
+
+#[test]
+fn the_action_is_8_px_after_the_text_and_a_long_line_cuts_only_the_text() {
+    // SS-6: the action's box 8 px after the text's, its label 6 px into the box. SS-5: a line
+    // too long for the slot is cut and the action stays whole and live.
+    let theme = ColorTheme::Rail;
+    let window = rgb(theme.palette().window);
+    let size = Size::new(300.0, 24.0);
+    let line = |text: &str| {
+        let mut slot = StatusSlot::default();
+        let undo = status_slot::StatusAction::new("Undo", Message::Undo);
+        slot.report(StatusKind::Info, text, Some(undo));
+        slot
+    };
+    let runs_of = |slot: &StatusSlot| {
+        let root = status_slot::view(slot, BarState::default());
+        ink_runs(
+            &render_element(root, size, &theme.theme()).expect("render"),
+            window,
+        )
+    };
+
+    let short = line("Removed Tone Stack 2");
+    let runs = runs_of(&short);
+    assert_eq!(runs.len(), 2, "the text, then the action: {runs:?}");
+    let (text, undo) = (runs[0], runs[1]);
+    let gap = undo.0 - text.1 - 1;
+    // 8 + 6, give or take the glyphs' side bearings.
+    assert!(
+        (12..=16).contains(&gap),
+        "{gap} px from the text's ink to Undo's"
+    );
+
+    let long = line("Edits to 'A preset with a name far too long for this slot' are kept in Undo");
+    let runs = runs_of(&long);
+    let label = *runs.last().expect("ink");
+    assert_eq!(label.1 - label.0, undo.1 - undo.0, "Undo drawn whole");
+    assert!(label.1 < 299, "Undo inside the slot");
+    assert!(
+        runs.len() >= 2 && runs[runs.len() - 2].1 + 12 <= label.0,
+        "the cut text stops short of Undo: {runs:?}"
+    );
+    let at = Point::new((label.0 + label.1) as f32 / 2.0, 12.0);
+    let messages =
+        click_at(status_slot::view(&long, BarState::default()), size, at).expect("click");
+    assert!(
+        messages.iter().any(|m| matches!(m, Message::Undo)),
+        "{messages:?}"
+    );
+}
+
+/// The messages `task` ends in, its widget operations run against `root` with the field
+/// `focused` focused first.
+fn run_task(
+    root: iced::Element<'_, Message>,
+    size: Size,
+    focused: Option<&'static str>,
+    task: iced::Task<Message>,
+) -> Vec<Message> {
+    use iced::advanced::renderer::Headless;
+    use iced::advanced::widget::operation::{Outcome, focusable};
+    use iced::widget::Id;
+    use iced_test::runtime::user_interface::Cache;
+    use iced_test::runtime::{Action, UserInterface, task};
+
+    super::render::install_fonts(super::render::FontSet::Embedded).expect("fonts");
+    let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+        crate::font::EMBEDDED_FONT,
+        iced::Pixels(crate::theme::TYPE_BODY),
+        Some("tiny-skia"),
+    ))
+    .expect("headless renderer");
+    let mut ui = UserInterface::build(root, size, Cache::default(), &mut renderer);
+    if let Some(id) = focused {
+        ui.operate(&renderer, &mut focusable::focus(Id::new(id)));
+    }
+    let mut out = Vec::new();
+    let Some(stream) = task::into_stream(task) else {
+        return out;
+    };
+    for action in iced::futures::executor::block_on_stream(stream) {
+        match action {
+            Action::Output(message) => out.push(message),
+            Action::Widget(operation) => {
+                let mut next = Some(operation);
+                while let Some(mut current) = next.take() {
+                    ui.operate(&renderer, &mut current);
+                    if let Outcome::Chain(chained) = current.finish() {
+                        next = Some(chained);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[test]
+fn the_undo_keys_do_nothing_while_a_text_field_has_focus() {
+    // UN-1: iced's fields let Ctrl+Z through; while the NAM filter has focus the key is its.
+    super::install_nam_models().expect("models");
+    let undoes = |id: &str, focused: Option<&'static str>| {
+        let scene = by_id(id).expect("scene");
+        let app = scene.app();
+        let out = run_task(
+            scene.root(&app),
+            scene.size,
+            focused,
+            crate::app::unless_typing(Message::Undo),
+        );
+        out.iter().any(|m| matches!(m, Message::Undo))
+    };
+    let filter = crate::components::nam_browser::FILTER_ID;
+    assert!(
+        !undoes("standalone-nam-800x600", Some(filter)),
+        "typing in the filter"
+    );
+    assert!(undoes("standalone-nam-800x600", None), "no field focused");
+    assert!(
+        undoes("standalone-amp-800x600", None),
+        "no field in the window"
+    );
 }
