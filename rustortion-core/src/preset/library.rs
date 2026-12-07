@@ -151,7 +151,8 @@ pub struct PresetLibrary {
 
 impl PresetLibrary {
     /// Open with the user folder `user_dir` (created if missing). Reads no env or `dirs`.
-    /// A folder that cannot be created or read still opens, listing the fallback (C1);
+    /// A folder that cannot be created still opens with the fallback (C1); one that cannot
+    /// be read lists every embedded preset read-only until it can;
     /// only a factory preset that fails to parse (a broken build) is an error.
     pub fn open(user_dir: impl AsRef<Path>) -> anyhow::Result<Self> {
         let factory: Arc<[Preset]> = load_factory_presets()?.into();
@@ -172,8 +173,11 @@ impl PresetLibrary {
             scan_failed: false,
         };
         if let Err(e) = library.rescan() {
+            // No good list to keep: every embedded preset, read-only, so the app stays usable.
             warn!("{e}");
-            library.refresh_snapshot();
+            library.snapshot = Arc::new(PresetList {
+                entries: library.factory_entries(|_| true),
+            });
         }
         Ok(library)
     }
@@ -290,7 +294,8 @@ impl PresetLibrary {
     }
 
     /// The user presets, plus the fallback: shipped names neither recorded as seeded nor
-    /// on disk (C1). An unreadable record lists no fallback, as what was seeded is unknown.
+    /// on disk (C1). An unreadable record in a readable folder lists no fallback, as what was
+    /// seeded is unknown.
     fn refresh_snapshot(&mut self) {
         let user = self.user.get_presets().iter().map(|preset| PresetEntry {
             preset_ref: PresetRef::user(preset.name.clone()),
@@ -305,19 +310,26 @@ impl PresetLibrary {
             Recorded::Names(names) => !names.contains(name),
             Recorded::Unknown(_) => false,
         };
-        let fallback: Vec<PresetEntry> = self
+        let fallback = self.factory_entries(|name| unseeded(name) && !on_disk.contains(name));
+        entries.extend(fallback);
+        entries.sort_by(|a, b| a.preset_ref.name.cmp(&b.preset_ref.name));
+        self.snapshot = Arc::new(PresetList { entries });
+    }
+
+    /// Read-only entries for the embedded presets `keep` accepts, sorted by name.
+    fn factory_entries(&self, keep: impl Fn(&str) -> bool) -> Vec<PresetEntry> {
+        let mut entries: Vec<PresetEntry> = self
             .factory
             .iter()
-            .filter(|p| unseeded(&p.name) && !on_disk.contains(p.name.as_str()))
+            .filter(|p| keep(&p.name))
             .map(|preset| PresetEntry {
                 preset_ref: PresetRef::factory(preset.name.clone()),
                 preset: preset.clone(),
                 baseline: None,
             })
             .collect();
-        entries.extend(fallback);
         entries.sort_by(|a, b| a.preset_ref.name.cmp(&b.preset_ref.name));
-        self.snapshot = Arc::new(PresetList { entries });
+        entries
     }
 }
 
@@ -687,6 +699,42 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o755));
         }
+    }
+
+    /// PS-SEED ruling: a folder that cannot be read at open lists every embedded preset
+    /// read-only, so the app stays usable; nothing is written. Once readable, the real list.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_folder_opens_with_every_embedded_preset() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        write_user_file(dir.path(), "Mine", &preset("Mine", 2));
+        fs::write(
+            dir.path().join(crate::preset::seed::SEED_RECORD),
+            r#"{"version": 1, "names": ["Bitey"]}"#,
+        )
+        .unwrap();
+
+        let unlock = Unlock(dir.path());
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(dir.path()).is_ok() {
+            eprintln!("skipped: mode 000 does not block this user (root?)");
+            return;
+        }
+        let mut library = PresetLibrary::open(dir.path()).unwrap();
+        let expected: Vec<PresetRef> = FACTORY_NAMES.map(PresetRef::factory).to_vec();
+        assert_eq!(refs(&library.list()), expected);
+        assert_eq!(
+            library.resolve_name("Bitey"),
+            Some(PresetRef::factory("Bitey"))
+        );
+
+        drop(unlock);
+        assert!(library.rescan_if_changed().unwrap(), "recovery went unseen");
+        let list = library.list();
+        assert!(list.host_index(&PresetRef::user("Mine")).is_some());
+        assert!(list.host_index(&PresetRef::factory("Bitey")).is_none());
+        assert_eq!(list.len(), 12, "Mine and the 11 unrecorded shipped names");
     }
 
     /// Review C2: an unreadable folder must not wipe the user presets or fail on every poll.
