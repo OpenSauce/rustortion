@@ -5906,6 +5906,26 @@ mod tests {
         plugin.deactivate();
     }
 
+    /// UN-8: a reactivation alone keeps the history; a host pick made while deactivated,
+    /// applied at activation, empties it.
+    #[test]
+    fn a_host_pick_while_deactivated_empties_the_history() {
+        let (mut plugin, _host, mut app) = plugin_with_open_editor();
+        with_steps_on_both_sides(&mut app);
+        plugin.deactivate();
+        activate_at(&mut plugin, 512);
+        editor::host_sync(&mut app, Instant::now());
+        assert_eq!(app.history.len(), (1, 1), "a reactivation replaced nothing");
+
+        plugin.deactivate();
+        let (idx, _) = pitched_preset();
+        host_sets(&plugin.params.preset_idx, i32::try_from(idx).unwrap());
+        activate_at(&mut plugin, 512);
+        editor::host_sync(&mut app, Instant::now());
+        assert_eq!(app.history.len(), (0, 0));
+        plugin.deactivate();
+    }
+
     /// UN-8: a host state restore empties the history too, open or closed.
     #[test]
     fn a_host_state_restore_empties_the_history() {
