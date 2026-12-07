@@ -1257,3 +1257,40 @@ fn the_undo_keys_do_nothing_while_a_text_field_has_focus() {
         "no field in the window"
     );
 }
+
+// -- Signal row (RL-3g) -----------------------------------------------------------------------
+
+#[test]
+fn the_signal_row_is_the_last_row_and_grows_upward() {
+    // FR-1/FR-2: no row between the bar and the tabs, so the tab hairline is the tab row's last
+    // line (55–81). The OUT meter's 6 px bar sits 3 + (18 − 6) / 2 px below the row's top
+    // (SG-9): row 555–580 on one line, 519–580 on three (FR-4); nothing below the column.
+    for (id, row_top) in [
+        ("standalone-signal-row-rail-800x600", 555),
+        ("standalone-chain-wrap-800x600", 519),
+    ] {
+        let scene = by_id(id).expect("scene");
+        let p = scene.theme.palette();
+        let r = render(&scene).expect("render");
+        let edge = r.width - GUTTER as u32 - 1;
+        let hairline = (0..r.height)
+            .find(|&y| pixel(&r, edge, y) == rgb(p.line))
+            .expect("tab hairline");
+        assert_eq!(hairline, 80, "{id}: tab hairline");
+
+        let bar: Vec<u32> = (r.height / 2..r.height)
+            .filter(|&y| (0..r.width).any(|x| pixel(&r, x, y) == rgb(p.success)))
+            .collect();
+        assert_eq!(
+            (bar.first().copied(), bar.last().copied()),
+            (Some(row_top + 9), Some(row_top + 14)),
+            "{id}: meter bar rows"
+        );
+        let bottom = r.height - GUTTER as u32;
+        let window = rgb(p.window);
+        assert!(
+            (bottom..r.height).all(|y| (0..r.width).all(|x| pixel(&r, x, y) == window)),
+            "{id}: ink below the column's bottom edge"
+        );
+    }
+}

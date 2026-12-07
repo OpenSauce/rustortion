@@ -131,24 +131,26 @@ fn a_stage_word_hints_its_card_title_and_a_warning_word_does_not() {
     assert_eq!(cab.tooltip, Some(crate::tr!(no_ir_loaded)));
 }
 
-/// What the signal row's text widgets say, left to right, laid out at 800 px (`render` only:
-/// the layout needs the headless renderer).
+/// The signal row laid out at 800 px (`render` only: layout needs the headless renderer).
 #[cfg(feature = "render")]
-mod ends {
+mod row {
     use iced::advanced::renderer::Headless;
     use iced::advanced::widget::Operation;
     use iced::advanced::widget::operation::{Outcome, black_box};
-    use iced::{Renderer, Size};
+    use iced::{Rectangle, Renderer, Size};
     use iced_test::runtime::UserInterface;
     use iced_test::runtime::user_interface::Cache;
     use iced_test::selector::Selector;
 
     use super::*;
     use crate::i18n::{Language, Translations};
-    use crate::scenes::render::{FontSet, install_fonts};
+    use crate::scenes::render::{FontSet, install_fonts, press_at};
 
-    /// The left edge of the first text widget saying `content`, if one does.
-    fn x_of(root: Element<'_, Message>, content: &str) -> Option<f32> {
+    /// The row's width at 800 px: the window less its gutters.
+    const SIZE: Size = Size::new(760.0, 100.0);
+
+    /// Where the first text widget saying `content` is, if one does.
+    fn bounds_of(root: Element<'_, Message>, content: &str) -> Option<Rectangle> {
         install_fonts(FontSet::Embedded).unwrap();
         let mut renderer = iced::futures::executor::block_on(<Renderer as Headless>::new(
             crate::font::EMBEDDED_FONT,
@@ -156,16 +158,11 @@ mod ends {
             Some("tiny-skia"),
         ))
         .expect("headless tiny-skia renderer");
-        let mut ui = UserInterface::build(
-            root,
-            Size::new(760.0, 100.0),
-            Cache::default(),
-            &mut renderer,
-        );
+        let mut ui = UserInterface::build(root, SIZE, Cache::default(), &mut renderer);
         let mut find = Selector::find(content);
         ui.operate(&renderer, &mut black_box(&mut find));
         match find.finish() {
-            Outcome::Some(Some(text)) => Some(iced_test::selector::Bounded::bounds(&text).x),
+            Outcome::Some(Some(text)) => Some(iced_test::selector::Bounded::bounds(&text)),
             _ => None,
         }
     }
@@ -176,14 +173,46 @@ mod ends {
         for lang in [Language::English, Language::ZhCn] {
             let t = Translations::for_language(lang);
             let app = standalone_app();
-            let row = || app.signal_row_in(t);
-            let at_in = x_of(row(), t.meter_in).unwrap_or_else(|| panic!("{lang:?}: no IN"));
-            let at_out = x_of(row(), t.meter_out).unwrap_or_else(|| panic!("{lang:?}: no OUT"));
-            let at_word = x_of(row(), "HP/LP").expect("the filter word");
+            let x_of = |content: &str| {
+                bounds_of(app.signal_row_in(t), content)
+                    .unwrap_or_else(|| panic!("{lang:?}: no {content}"))
+                    .x
+            };
+            let (at_in, at_word, at_out) = (x_of(t.meter_in), x_of("HP/LP"), x_of(t.meter_out));
             assert!(
                 at_in < at_word && at_word < at_out,
                 "{lang:?}: {at_in} {at_word} {at_out}"
             );
+        }
+    }
+
+    #[test]
+    fn the_pointer_on_a_word_hints_it_and_on_a_warning_or_an_end_does_not() {
+        // SG-17: the words are HP/LP, NG, Pre and CAB! (no IR, so a tooltip instead).
+        crate::i18n::set_language(Language::English);
+        let t = Translations::for_language(Language::English);
+        let app = app(vec![stage(StageType::NoiseGate), stage(StageType::Preamp)]);
+        let hints_at = |content: &str| -> Vec<(HintKey, String)> {
+            let at = bounds_of(app.signal_row_in(t), content)
+                .unwrap_or_else(|| panic!("no {content}"))
+                .center();
+            press_at(app.signal_row_in(t), SIZE, at)
+                .expect("press")
+                .into_iter()
+                .filter_map(|m| match m {
+                    Message::Status(StatusMessage::Hint { key, text }) => {
+                        Some((key, text.into_owned()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            hints_at("Pre"),
+            [(HintKey::Indexed("chain_word", 2), "Preamp 2".to_owned())]
+        );
+        for silent in ["CAB!", t.meter_in, t.meter_out] {
+            assert!(hints_at(silent).is_empty(), "{silent}");
         }
     }
 }
