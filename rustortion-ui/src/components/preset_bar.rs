@@ -1,39 +1,239 @@
-use iced::widget::{Button, Id, button, operation, row, space, text, text_input};
-use iced::{Alignment, Element, Length, Task};
+//! The preset bar (RL-3 §TB): ‹ list › · the save words · ↩ ↪, with Save As, the overwrite
+//! and the delete prompts drawn in place of the words. The shell's tail follows it.
 
-use crate::components::peak_meter::header_label;
+use std::fmt;
+
+use iced::time::{Duration, Instant};
+use iced::widget::text::Wrapping;
+use iced::widget::{Id, Space, button, container, operation, row, stack, text, text_input};
+use iced::{Alignment, Color, Element, Length, Task, Theme};
+
+use crate::components::status_slot::HintKey;
 use crate::components::widgets::common::{
-    SPACING_NORMAL, SPACING_TIGHT, TEXT_BUTTON_PADDING, styled_pick_list,
+    TEXT_BUTTON_PADDING, hint, styled_pick_list, target_button,
 };
+use crate::font::{EMBEDDED_FONT, HEAD_FONT};
+use crate::i18n::fill;
 use crate::messages::{Message, PresetGuiMessage, PresetMessage};
-use crate::theme;
+use crate::theme::{
+    self, FIELD_HEIGHT, GLYPH_SIZE, Palette, RADIUS, SPACE_M, SPACE_S, SPACE_XS, SPACE_XXS,
+    TYPE_BODY, TYPE_META,
+};
 use crate::tr;
 
-/// As wide as the meter above it (T-1).
-const PRESET_LIST_WIDTH: f32 = 200.0;
-/// The save prompt's name field (D-9).
-const NAME_FIELD_WIDTH: f32 = 150.0;
-/// The name field, focused when Save As... opens it (D-9).
+/// TB-3: 180, so the Factory tag fits at 800.
+pub const PRESET_LIST_WIDTH: f32 = 180.0;
+/// TB-14 / F-4: the Save As field, fixed at every width.
+const NAME_FIELD_WIDTH: f32 = 200.0;
+/// The name field, focused when Save As... opens it (IX-4).
 const NAME_FIELD_ID: &str = "preset-name";
+/// TB-15: the question is one line, cut at this width.
+const QUESTION_MAX: f32 = 240.0;
+/// Gaps after `›` (TB-2, TB-14, TB-15): to the words' boxes, the tag, the field, the question.
+const WORDS_LEAD: f32 = SPACE_XS;
+const TAG_LEAD: f32 = 8.0;
+const FIELD_LEAD: f32 = SPACE_M;
+const PROMPT_LEAD: f32 = 16.0;
+/// Between `Revert`'s box and `↩` (TB-2).
+const HISTORY_LEAD: f32 = SPACE_S;
+/// The pick list's vertical padding, so a 13 px line makes a 22 px field.
+const FIELD_PAD_Y: f32 = (FIELD_HEIGHT - TYPE_BODY * 1.3) / 2.0;
+/// The chevrons the app already draws (TB-4), and the history glyphs (F-17).
+const PREV_GLYPH: &str = "\u{2039}";
+const NEXT_GLYPH: &str = "\u{203a}";
+const UNDO_GLYPH: &str = "\u{21a9}";
+const REDO_GLYPH: &str = "\u{21aa}";
+/// The pick list's handle (`styled_pick_list`).
+const HANDLE_GLYPH: &str = "\u{2304}";
+const RECORD_MARK: &str = "\u{25cf}";
+const STOP_MARK: &str = "\u{25a0}";
+/// The widest elapsed time the Record button makes room for (TB-16).
+const WIDEST_TIME: &str = "0:00:00";
 
-/// A word button with no background at rest.
-fn word(label: &'static str) -> Button<'static, Message> {
-    button(text(label))
-        .padding(TEXT_BUTTON_PADDING)
-        .style(theme::text_button)
+/// A question asked in place of the words (TB-15).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Prompt {
+    /// Save over this name.
+    Overwrite(String),
+    /// Delete this preset.
+    Delete(String),
 }
 
+/// States the shared preset folder adds (PS-SHARE): drawn here, all false until PS-4 sets them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct ShareLooks {
+    /// The selected preset is a factory preset (TB-11).
+    pub factory: bool,
+    /// A save, update or delete is on its way to disk (TB-5a).
+    pub busy: bool,
+    /// The selected preset's file was deleted elsewhere (TB-15a).
+    pub gone: bool,
+}
+
+/// A pick-list entry: the closed field shows the name, the open list marks factory presets
+/// (TB-13, F-6). Equal when they name the same preset, whatever they display.
+#[derive(Debug, Clone)]
+pub struct PresetItem {
+    pub name: String,
+    pub factory: bool,
+    closed: bool,
+}
+
+impl PresetItem {
+    pub const fn new(name: String, factory: bool) -> Self {
+        Self {
+            name,
+            factory,
+            closed: false,
+        }
+    }
+
+    /// The same preset as the closed field shows it.
+    pub const fn closed(mut self) -> Self {
+        self.closed = true;
+        self
+    }
+}
+
+impl PartialEq for PresetItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.factory == other.factory
+    }
+}
+
+impl fmt::Display for PresetItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.factory && !self.closed {
+            write!(f, "{} \u{b7} {}", self.name, tr!(factory))
+        } else {
+            f.write_str(&self.name)
+        }
+    }
+}
+
+/// What the bar draws, from the handler's state.
+#[derive(Debug, Clone, Default)]
+pub struct BarModel {
+    pub presets: Vec<String>,
+    pub selected: Option<String>,
+    /// The neighbours `‹` and `›` select; `None` disables them (TB-4).
+    pub prev: Option<String>,
+    pub next: Option<String>,
+    /// Without storage the three save words are absent (TB-20, row A6).
+    pub manages_presets: bool,
+    pub looks: ShareLooks,
+}
+
+impl BarModel {
+    /// `Update` writes the selected user preset; a vanished one is written again (TB-15a).
+    /// Edited is RL-3d1's, so until then a user preset can always be updated.
+    const fn can_update(&self) -> bool {
+        let l = self.looks;
+        self.manages_presets && self.selected.is_some() && !l.busy && (!l.factory || l.gone)
+    }
+
+    const fn can_delete(&self) -> bool {
+        let l = self.looks;
+        self.manages_presets && self.selected.is_some() && !l.busy && !l.factory && !l.gone
+    }
+
+    /// Why `Update` is off, for its hint (TB-5).
+    fn update_hint(&self) -> Option<&'static str> {
+        (self.looks.factory && !self.looks.gone).then(|| tr!(hint_factory_read_only))
+    }
+
+    fn delete_hint(&self) -> Option<&'static str> {
+        if self.looks.gone {
+            Some(tr!(hint_gone_no_delete))
+        } else {
+            self.looks.factory.then(|| tr!(hint_factory_no_delete))
+        }
+    }
+}
+
+/// A word button; when it is off it still says why in the status slot (TB-5, F-8).
+fn word(
+    label: &'static str,
+    message: Option<Message>,
+    style: fn(&Theme, button::Status) -> button::Style,
+    off_hint: Option<(&'static str, &'static str)>,
+) -> Element<'static, Message> {
+    let enabled = message.is_some();
+    let word = button(text(label).wrapping(Wrapping::None))
+        .padding(TEXT_BUTTON_PADDING)
+        .style(style)
+        .on_press_maybe(message);
+    match off_hint {
+        Some((key, label)) if !enabled => hint(word, HintKey::Named(key), label),
+        _ => word.into(),
+    }
+}
+
+fn gap(width: f32) -> Element<'static, Message> {
+    Space::new().width(width).into()
+}
+
+/// An 11 px capital tag after `›`: `FACTORY` (meta) or `DELETED` (warning) (TB-11, TB-15a).
+fn tag(label: &str, warning: bool) -> Element<'static, Message> {
+    let style = if warning {
+        theme::text_warning
+    } else {
+        theme::text_meta
+    };
+    row![
+        gap(TAG_LEAD),
+        text(label.to_uppercase())
+            .size(TYPE_META)
+            .wrapping(Wrapping::None)
+            .style(style),
+    ]
+    .align_y(Alignment::Center)
+    .into()
+}
+
+/// The pick list while a prompt is up: the same box, disabled colours, no hover, no menu
+/// (TB-17, F-5: `pick_list` has no disabled state).
+pub fn locked_list(value: Option<&str>) -> Element<'static, Message> {
+    let shown = value.map_or_else(|| tr!(select_preset).to_owned(), str::to_owned);
+    let font = if value.is_some() {
+        HEAD_FONT
+    } else {
+        EMBEDDED_FONT
+    };
+    container(
+        row![
+            text(shown)
+                .size(TYPE_BODY)
+                .font(font)
+                .wrapping(Wrapping::None)
+                .style(theme::text_disabled),
+            Space::new().width(Length::Fill),
+            text(HANDLE_GLYPH)
+                .size(GLYPH_SIZE)
+                .font(EMBEDDED_FONT)
+                .style(theme::text_disabled),
+        ]
+        .align_y(Alignment::Center),
+    )
+    .width(PRESET_LIST_WIDTH)
+    .height(FIELD_HEIGHT)
+    .padding([FIELD_PAD_Y, SPACE_M])
+    .align_y(Alignment::Center)
+    .clip(true)
+    .style(|t: &Theme| {
+        container::Style::default()
+            .background(Palette::of(t).field)
+            .border(iced::Border::default().rounded(RADIUS))
+    })
+    .into()
+}
+
+#[derive(Debug, Default)]
 pub struct PresetBar {
     preset_name_input: String,
     show_save_input: bool,
-    show_overwrite_confirmation: bool,
-    overwrite_target: String,
-}
-
-impl Default for PresetBar {
-    fn default() -> Self {
-        Self::new()
-    }
+    prompt: Option<Prompt>,
 }
 
 impl PresetBar {
@@ -41,8 +241,7 @@ impl PresetBar {
         Self {
             preset_name_input: String::new(),
             show_save_input: false,
-            show_overwrite_confirmation: false,
-            overwrite_target: String::new(),
+            prompt: None,
         }
     }
 
@@ -58,13 +257,26 @@ impl PresetBar {
             PresetGuiMessage::NameChanged(name) => {
                 self.set_new_preset_name(name);
             }
-            PresetGuiMessage::ConfirmOverwrite => {
-                let name = std::mem::take(&mut self.overwrite_target);
-                self.hide_overwrite_confirmation();
-                return Task::done(Message::Preset(PresetMessage::SaveConfirmed(name)));
+            PresetGuiMessage::AskDelete(name) => {
+                if self.prompt.is_none() && !self.show_save_input {
+                    self.prompt = Some(Prompt::Delete(name));
+                }
             }
+            PresetGuiMessage::ConfirmOverwrite => {
+                return match self.prompt.take() {
+                    Some(Prompt::Overwrite(name)) => {
+                        Task::done(PresetMessage::SaveConfirmed(name).into())
+                    }
+                    Some(Prompt::Delete(name)) => Task::done(PresetMessage::Delete(name).into()),
+                    None => Task::none(),
+                };
+            }
+            // TB-15: after Overwrite's No the name field is back, focused, with the typed name.
             PresetGuiMessage::CancelOverwrite => {
-                self.hide_overwrite_confirmation();
+                let overwrite = matches!(self.prompt.take(), Some(Prompt::Overwrite(_)));
+                if overwrite && self.show_save_input {
+                    return operation::focus(Id::new(NAME_FIELD_ID));
+                }
             }
         }
 
@@ -79,23 +291,25 @@ impl PresetBar {
         self.show_save_input = show;
         if !show {
             self.preset_name_input.clear();
-            self.show_overwrite_confirmation = false;
-            self.overwrite_target.clear();
+            self.prompt = None;
         }
     }
 
     pub fn show_overwrite_confirmation(&mut self, preset_name: String) {
-        self.show_overwrite_confirmation = true;
-        self.overwrite_target = preset_name;
+        self.prompt = Some(Prompt::Overwrite(preset_name));
     }
 
-    /// Is the overwrite prompt currently up? Hosts block key events while a
-    /// dialog is open, and this one is modal in every way that matters.
-    pub const fn is_overwrite_confirmation_visible(&self) -> bool {
-        self.show_overwrite_confirmation
+    /// The question up now, if any.
+    pub const fn prompt(&self) -> Option<&Prompt> {
+        self.prompt.as_ref()
     }
 
-    /// Is the Save As name field open (the overwrite prompt may be over it)?
+    /// Is a prompt (overwrite or delete) up? Selection is locked while it is (TB-17).
+    pub const fn has_prompt(&self) -> bool {
+        self.prompt.is_some()
+    }
+
+    /// Is the Save As name field open (a prompt may be over it)?
     pub const fn is_save_input_visible(&self) -> bool {
         self.show_save_input
     }
@@ -106,86 +320,266 @@ impl PresetBar {
     }
 
     pub fn hide_overwrite_confirmation(&mut self) {
-        self.show_overwrite_confirmation = false;
-        self.overwrite_target.clear();
+        self.prompt = None;
     }
 
-    /// The preset row; the save and overwrite prompts are states of it (D-9).
-    pub fn view(
-        &self,
-        selected_preset: Option<String>,
-        available_presets: Vec<String>,
-        read_only: bool,
-    ) -> Element<'static, Message> {
-        // T-1: the pick list starts on 74, like the meter above it.
-        let preset_selector = row![
-            header_label(tr!(preset)),
-            styled_pick_list(available_presets, selected_preset.clone(), |p| {
-                PresetMessage::Select(p).into()
-            })
-            .font(crate::font::HEAD_FONT)
-            .width(Length::Fixed(PRESET_LIST_WIDTH)),
-        ]
-        .align_y(Alignment::Center);
+    /// The bar's left group: ‹ list ›, then the words, the name field or a prompt (TB-2).
+    pub fn view(&self, model: BarModel) -> Element<'static, Message> {
+        let locked = self.prompt.is_some();
+        let select = |target: Option<String>| {
+            target
+                .filter(|_| !locked)
+                .map(|name| Message::from(PresetMessage::Select(name)))
+        };
+        let prev = hint(
+            target_button(PREV_GLYPH, select(model.prev.clone()), theme::icon_button),
+            HintKey::Named("prev_preset"),
+            tr!(prev_preset),
+        );
+        let next = hint(
+            target_button(NEXT_GLYPH, select(model.next.clone()), theme::icon_button),
+            HintKey::Named("next_preset"),
+            tr!(next_preset),
+        );
 
-        // T-4: the plugin's row is the pick list alone (the shell adds its ⚙).
-        if read_only {
-            return row![preset_selector, space::horizontal()]
-                .align_y(Alignment::Center)
-                .into();
-        }
-
-        let controls = if self.show_overwrite_confirmation {
-            row![
-                text(format!(
-                    "{} '{}'?",
-                    tr!(overwrite_preset),
-                    self.overwrite_target
-                )),
-                word(tr!(yes))
-                    .on_press(PresetMessage::Gui(PresetGuiMessage::ConfirmOverwrite).into())
-                    .style(theme::danger_button),
-                word(tr!(no))
-                    .on_press(PresetMessage::Gui(PresetGuiMessage::CancelOverwrite).into()),
-            ]
-        } else if self.show_save_input {
-            row![
-                text_input(tr!(preset_name_placeholder), &self.preset_name_input)
-                    .id(NAME_FIELD_ID)
-                    .on_input(|p| PresetMessage::Gui(PresetGuiMessage::NameChanged(p)).into())
-                    .on_submit(self.save_message())
-                    .style(theme::text_input)
-                    .width(Length::Fixed(NAME_FIELD_WIDTH)),
-                word(tr!(save))
-                    .on_press(self.save_message())
-                    .style(theme::confirm_button),
-                word(tr!(cancel)).on_press(PresetMessage::Gui(PresetGuiMessage::CancelSave).into()),
-            ]
+        let list: Element<'static, Message> = if locked {
+            locked_list(model.selected.as_deref())
         } else {
-            let mut controls = row![
-                word(tr!(save_as)).on_press(PresetMessage::Gui(PresetGuiMessage::ShowSave).into()),
-            ];
-            if let Some(ref preset_name) = selected_preset {
-                controls = controls
-                    .push(word(tr!(update)).on_press(PresetMessage::Update.into()))
-                    .push(
-                        word(tr!(delete))
-                            .on_press(PresetMessage::Delete(preset_name.clone()).into())
-                            .style(theme::danger_button),
-                    );
-            }
-            controls
+            let factory =
+                |name: &str| model.looks.factory && model.selected.as_deref() == Some(name);
+            let items: Vec<PresetItem> = model
+                .presets
+                .iter()
+                .map(|name| PresetItem::new(name.clone(), factory(name)))
+                .collect();
+            let selected = model
+                .selected
+                .clone()
+                .map(|name| PresetItem::new(name, model.looks.factory).closed());
+            styled_pick_list(items, selected, |item: PresetItem| {
+                PresetMessage::Select(item.name).into()
+            })
+            .placeholder(tr!(select_preset))
+            .font(HEAD_FONT)
+            .width(PRESET_LIST_WIDTH)
+            .into()
         };
 
-        row![
-            preset_selector,
-            space::horizontal(),
-            controls.spacing(SPACING_TIGHT).align_y(Alignment::Center),
+        let mid = match &self.prompt {
+            Some(prompt) => Self::view_prompt(prompt),
+            None if self.show_save_input => self.view_save_field(),
+            None => Self::view_words(&model),
+        };
+
+        row![prev, gap(SPACE_XXS), list, gap(SPACE_XXS), next, mid]
+            .align_y(Alignment::Center)
+            .into()
+    }
+
+    /// At rest: [tag] · Save As... Update Delete Revert · ↩ ↪ (TB-2, TB-5; A6 without storage).
+    fn view_words(model: &BarModel) -> Element<'static, Message> {
+        let looks = model.looks;
+        let mut out = row![].align_y(Alignment::Center);
+        if looks.gone {
+            out = out.push(tag(tr!(preset_gone), true));
+        } else if looks.factory {
+            out = out.push(tag(tr!(factory), false));
+        }
+
+        let mut words = row![].spacing(SPACE_XS).align_y(Alignment::Center);
+        if model.manages_presets {
+            let save_as =
+                (!looks.busy).then(|| PresetMessage::Gui(PresetGuiMessage::ShowSave).into());
+            let update = model.can_update().then(|| PresetMessage::Update.into());
+            let delete = model
+                .selected
+                .clone()
+                .filter(|_| model.can_delete())
+                .map(|name| PresetMessage::Gui(PresetGuiMessage::AskDelete(name)).into());
+            words = words
+                .push(word(tr!(save_as), save_as, theme::text_button, None))
+                .push(word(
+                    tr!(update),
+                    update,
+                    theme::confirm_button,
+                    model.update_hint().map(|h| ("update", h)),
+                ))
+                .push(word(
+                    tr!(delete),
+                    delete,
+                    theme::danger_button,
+                    model.delete_hint().map(|h| ("delete", h)),
+                ));
+        }
+        // Revert and the history glyphs are drawn off until RL-3d1 / RL-3d2 wire them.
+        words = words.push(word(
+            tr!(revert),
+            None,
+            theme::text_button,
+            Some(("revert", tr!(hint_nothing_to_revert))),
+        ));
+        let history = row![
+            target_button(UNDO_GLYPH, None, theme::icon_button),
+            target_button(REDO_GLYPH, None, theme::icon_button),
+        ];
+
+        out.push(gap(WORDS_LEAD))
+            .push(words)
+            .push(gap(HISTORY_LEAD))
+            .push(history)
+            .into()
+    }
+
+    /// Save As: the name field, `Save`, `Cancel` (TB-14).
+    fn view_save_field(&self) -> Element<'static, Message> {
+        let field = text_input(tr!(preset_name_placeholder), &self.preset_name_input)
+            .id(NAME_FIELD_ID)
+            .on_input(|p| PresetMessage::Gui(PresetGuiMessage::NameChanged(p)).into())
+            .on_submit(self.save_message())
+            .size(TYPE_BODY)
+            .padding([FIELD_PAD_Y, SPACE_M])
+            .style(theme::text_input)
+            .width(NAME_FIELD_WIDTH);
+        let words = row![
+            word(
+                tr!(save),
+                Some(self.save_message()),
+                theme::confirm_button,
+                None
+            ),
+            word(
+                tr!(cancel),
+                Some(PresetMessage::Gui(PresetGuiMessage::CancelSave).into()),
+                theme::text_button,
+                None,
+            ),
         ]
-        .spacing(SPACING_NORMAL)
+        .spacing(SPACE_XS);
+        row![gap(FIELD_LEAD), field, gap(SPACE_XS), words]
+            .align_y(Alignment::Center)
+            .into()
+    }
+
+    /// `Overwrite '<name>'?` or `Delete '<name>'?`, cut at 240 px, then `Yes` `No` (TB-15).
+    fn view_prompt(prompt: &Prompt) -> Element<'static, Message> {
+        let question = match prompt {
+            Prompt::Overwrite(name) => format!("{} '{name}'?", tr!(overwrite_preset)),
+            Prompt::Delete(name) => fill(tr!(delete_prompt), &[name]),
+        };
+        let question = container(text(question).wrapping(Wrapping::None))
+            .max_width(QUESTION_MAX)
+            .clip(true);
+        let answer = |message: PresetGuiMessage| Some(PresetMessage::Gui(message).into());
+        let words = row![
+            word(
+                tr!(yes),
+                answer(PresetGuiMessage::ConfirmOverwrite),
+                theme::danger_button,
+                None
+            ),
+            word(
+                tr!(no),
+                answer(PresetGuiMessage::CancelOverwrite),
+                theme::text_button,
+                None
+            ),
+        ]
+        .spacing(SPACE_XS);
+        row![gap(PROMPT_LEAD), question, gap(SPACE_XS), words]
+            .align_y(Alignment::Center)
+            .into()
+    }
+}
+
+/// A recording in progress: when it started and how long it has run as of the last tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Recording {
+    since: Instant,
+    elapsed: Duration,
+}
+
+impl Recording {
+    pub const fn started(at: Instant) -> Self {
+        Self {
+            since: at,
+            elapsed: Duration::ZERO,
+        }
+    }
+
+    /// Bring the shown time up to `now` (the 1 s tick, F-12).
+    pub fn tick(&mut self, now: Instant) {
+        self.elapsed = now.saturating_duration_since(self.since);
+    }
+
+    pub const fn since(&self) -> Instant {
+        self.since
+    }
+
+    pub const fn elapsed(&self) -> Duration {
+        self.elapsed
+    }
+}
+
+/// `0:42`, `12:07`, `1:02:03`: whole seconds, hours only past the hour (TB-16).
+pub fn elapsed_label(elapsed: Duration) -> String {
+    let secs = elapsed.as_secs();
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+/// `● Record`, or `■ 0:42` in red while recording; as wide as `■ 0:00:00`, so nothing moves
+/// (TB-16, F-7).
+pub fn record_button(recording: Option<Recording>) -> Element<'static, Message> {
+    fn label(
+        mark: &'static str,
+        word: String,
+        red_word: bool,
+        hidden: bool,
+    ) -> Element<'static, Message> {
+        let colour = move |t: &Theme, red: bool| text::Style {
+            color: if hidden {
+                Some(Color::TRANSPARENT)
+            } else if red {
+                Some(Palette::of(t).danger)
+            } else {
+                None
+            },
+        };
+        row![
+            text(mark).style(move |t| colour(t, true)),
+            text(word)
+                .wrapping(Wrapping::None)
+                .style(move |t| colour(t, red_word)),
+        ]
+        .spacing(SPACE_S)
         .align_y(Alignment::Center)
-        .width(Length::Fill)
         .into()
+    }
+
+    let shown = recording.map_or_else(
+        || label(RECORD_MARK, tr!(record_button).to_owned(), false, false),
+        |r| label(STOP_MARK, elapsed_label(r.elapsed()), true, false),
+    );
+    // An iced stack takes its first layer's size, so the hidden `■ 0:00:00` goes first: it is
+    // wider than `● Record` in EN and ZH (the bar checks hold the box still).
+    let content = stack![label(STOP_MARK, WIDEST_TIME.to_owned(), true, true), shown];
+    let message = if recording.is_some() {
+        Message::StopRecording
+    } else {
+        Message::StartRecording
+    };
+    let button = button(content)
+        .padding(TEXT_BUTTON_PADDING)
+        .style(theme::text_button)
+        .on_press(message);
+    if recording.is_some() {
+        hint(button, HintKey::Named("record"), tr!(stop_recording))
+    } else {
+        button.into()
     }
 }
 
@@ -224,6 +618,119 @@ mod tests {
         assert!(bar.preset_name_input.is_empty());
     }
 
+    /// TB-15: Overwrite's No hides only the prompt; the field and the typed name stay, focused.
+    #[test]
+    fn overwrite_no_brings_the_name_field_back() {
+        let mut bar = PresetBar::new();
+        let _ = bar.handle(PresetGuiMessage::ShowSave);
+        let _ = bar.handle(PresetGuiMessage::NameChanged("Lead".into()));
+        bar.show_overwrite_confirmation("Lead".into());
+        let task = bar.handle(PresetGuiMessage::CancelOverwrite);
+        assert!(!bar.has_prompt());
+        assert!(bar.is_save_input_visible());
+        assert_eq!(bar.preset_name_input, "Lead");
+        assert_eq!(task.units(), 1, "the field is focused again");
+    }
+
+    /// TB-15: the Delete word only asks; Yes is what sends the delete, No sends nothing.
+    #[test]
+    fn delete_asks_and_only_yes_deletes() {
+        let mut bar = PresetBar::new();
+        let asked = bar.handle(PresetGuiMessage::AskDelete("Lead".into()));
+        assert_eq!(asked.units(), 0, "asking deletes nothing");
+        assert_eq!(bar.prompt(), Some(&Prompt::Delete("Lead".into())));
+
+        assert_eq!(bar.handle(PresetGuiMessage::CancelOverwrite).units(), 0);
+        assert!(!bar.has_prompt());
+        assert!(!bar.is_save_input_visible(), "No returns the bar to rest");
+
+        let _ = bar.handle(PresetGuiMessage::AskDelete("Lead".into()));
+        assert_eq!(bar.handle(PresetGuiMessage::ConfirmOverwrite).units(), 1);
+        assert!(!bar.has_prompt());
+    }
+
+    #[test]
+    fn elapsed_time_counts_whole_seconds_and_hours_past_the_hour() {
+        let label = |s| elapsed_label(Duration::from_secs(s));
+        assert_eq!(label(0), "0:00");
+        assert_eq!(label(42), "0:42");
+        assert_eq!(label(727), "12:07");
+        assert_eq!(label(3723), "1:02:03");
+        assert_eq!(elapsed_label(Duration::from_millis(42_999)), "0:42");
+    }
+
+    /// TB-16: the shown time comes from the start instant, as of the last tick.
+    #[test]
+    fn a_recording_shows_the_time_since_its_start() {
+        let t0 = Instant::now();
+        let mut recording = Recording::started(t0);
+        assert_eq!(elapsed_label(recording.elapsed()), "0:00");
+        recording.tick(t0 + Duration::from_secs(42));
+        assert_eq!(elapsed_label(recording.elapsed()), "0:42");
+        assert_eq!(recording.since(), t0);
+    }
+
+    /// F-6: the open list marks factory presets; the closed field and equality do not care.
+    #[test]
+    fn a_factory_item_is_marked_in_the_list_only() {
+        crate::i18n::set_language(crate::i18n::Language::English);
+        let item = PresetItem::new("Clean".into(), true);
+        assert_eq!(item.to_string(), "Clean \u{b7} Factory");
+        assert_eq!(item.clone().closed().to_string(), "Clean");
+        assert_eq!(item.clone().closed(), item);
+        assert_ne!(PresetItem::new("Clean".into(), false), item);
+        assert_eq!(PresetItem::new("Lead".into(), false).to_string(), "Lead");
+    }
+
+    fn model(looks: ShareLooks) -> BarModel {
+        BarModel {
+            presets: vec!["Clean".into(), "Lead".into()],
+            selected: Some("Clean".into()),
+            prev: None,
+            next: Some("Lead".into()),
+            manages_presets: true,
+            looks,
+        }
+    }
+
+    /// TB-5, TB-5a, TB-11, TB-15a: which words act under each PS-SHARE state.
+    #[test]
+    fn the_share_states_turn_the_save_words_off() {
+        let plain = model(ShareLooks::default());
+        assert!(plain.can_update() && plain.can_delete());
+        assert_eq!((plain.update_hint(), plain.delete_hint()), (None, None));
+
+        let factory = model(ShareLooks {
+            factory: true,
+            ..ShareLooks::default()
+        });
+        assert!(!factory.can_update() && !factory.can_delete());
+        assert!(factory.update_hint().is_some() && factory.delete_hint().is_some());
+
+        let busy = model(ShareLooks {
+            busy: true,
+            ..ShareLooks::default()
+        });
+        assert!(!busy.can_update() && !busy.can_delete());
+
+        let gone = model(ShareLooks {
+            gone: true,
+            ..ShareLooks::default()
+        });
+        assert!(gone.can_update() && !gone.can_delete());
+
+        let none = BarModel {
+            selected: None,
+            ..plain.clone()
+        };
+        assert!(!none.can_update() && !none.can_delete());
+        let plugin = BarModel {
+            manages_presets: false,
+            ..plain
+        };
+        assert!(!plugin.can_update() && !plugin.can_delete());
+    }
+
     /// Drives the real widget tree: Enter in the focused name field, and Esc's capture.
     #[cfg(feature = "render")]
     mod keys {
@@ -249,7 +756,12 @@ mod tests {
                 Some("tiny-skia"),
             ))
             .expect("headless tiny-skia renderer");
-            let root = bar.view(Some("Clean".into()), vec!["Clean".into()], false);
+            let root = bar.view(BarModel {
+                presets: vec!["Clean".into()],
+                selected: Some("Clean".into()),
+                manages_presets: true,
+                ..BarModel::default()
+            });
             let mut ui = UserInterface::build(
                 root,
                 Size::new(900.0, 40.0),

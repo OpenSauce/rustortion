@@ -9,8 +9,8 @@ mod tests;
 
 use std::collections::HashMap;
 
-use iced::widget::{column, row};
-use iced::{Alignment, Element, Subscription, Task, keyboard, time, time::Duration};
+use iced::widget::column;
+use iced::{Element, Subscription, Task, keyboard, time, time::Duration};
 
 use crate::backend::{ExternalEvent, ParamBackend};
 use crate::components::ir_cabinet_control::IrCabinetControl;
@@ -18,16 +18,21 @@ use crate::components::nam_browser::NamBrowser;
 use crate::components::nam_browser::selection::ChainEdit;
 use crate::components::peak_meter::PeakMeterDisplay;
 use crate::components::pitch_shift_control::PitchShiftControl;
+use crate::components::preset_bar::Recording;
 use crate::components::settings_sheet;
-use crate::components::status_slot::{self, StatusSlot};
+use crate::components::status_slot::{self, StatusKind, StatusSlot};
 use crate::components::widgets::common::SPACING_NORMAL;
 use crate::handlers::hotkey::HotkeyHandler;
 use crate::handlers::preset::PresetHandler;
+use crate::i18n::fill;
 use crate::messages::{Message, PresetMessage, StatusMessage};
-use crate::stages::{ParamUpdate, StageCategory, StageConfig, StageType, apply_stage_config};
+use crate::stages::{
+    ParamUpdate, StageCategory, StageConfig, StageType, apply_stage_config, stage_type_label,
+};
 use crate::tabs::Tab;
-use crate::theme::{ColorTheme, TOP_ROW_HEIGHT};
+use crate::theme::ColorTheme;
 pub use crate::theme::{tab_active as tab_button_active, tab_inactive as tab_button_inactive};
+use crate::tr;
 pub use layout::view_tab_panel;
 use layout::{content_column, on_list_edge, on_word_edge};
 use rustortion_core::preset::InputFilterConfig;
@@ -58,8 +63,8 @@ pub struct SharedApp<B: ParamBackend> {
     pub hotkey_handler: HotkeyHandler,
     pub input_filter_config: InputFilterConfig,
     pub oversampling_factor: u32,
-    /// Whether recording is active — set by standalone, displayed in header.
-    pub is_recording: bool,
+    /// The recording in progress, from its start instant; the standalone sets it (TB-16).
+    pub recording: Option<Recording>,
     pub nam_browser: NamBrowser,
     /// The palette the GUI draws with; each shell persists it.
     pub theme: ColorTheme,
@@ -119,6 +124,11 @@ impl<B: ParamBackend> SharedApp<B> {
             Message::RemoveStage(idx) => {
                 if idx < self.stages.len() {
                     self.flush_dirty_params();
+                    // AM-6; its Undo action comes with the history (RL-3d2).
+                    let removed = stage_type_label(&self.stages[idx].stage_type());
+                    let label = format!("{removed} {}", idx + 1);
+                    let line = fill(tr!(status_removed), &[&label]);
+                    self.status.report(StatusKind::Info, line, None);
                     self.stages.remove(idx);
                     self.collapsed_stages.remove(idx);
                     self.nam_browser.chain_edited(ChainEdit::Removed(idx));
@@ -254,7 +264,12 @@ impl<B: ParamBackend> SharedApp<B> {
                 self.show_settings = !self.backend.capabilities().has_settings_dialog;
             }
             Message::CloseSettingsSheet => self.show_settings = false,
-            Message::Status(msg) => self.status.update(msg, self.bar_state()),
+            Message::Status(msg) => {
+                if let (StatusMessage::Tick(now), Some(recording)) = (&msg, &mut self.recording) {
+                    recording.tick(*now);
+                }
+                self.status.update(msg, self.bar_state());
+            }
             Message::Preset(msg) => {
                 let selecting = match &msg {
                     PresetMessage::Select(name) => Some(name.clone()),
@@ -262,6 +277,7 @@ impl<B: ParamBackend> SharedApp<B> {
                 };
                 let task = self.preset_handler.handle(
                     msg,
+                    &mut self.status,
                     self.stages.clone(),
                     self.ir_cabinet_control.get_selected_ir(),
                     self.ir_cabinet_control.get_gain(),
@@ -313,27 +329,13 @@ impl<B: ParamBackend> SharedApp<B> {
         };
         let footer = self.view_footer();
 
-        let caps = self.backend.capabilities();
-        let mut preset_row = row![self.preset_handler.view(!caps.has_preset_management)]
-            .height(TOP_ROW_HEIGHT)
-            .align_y(Alignment::Center);
-        if let Some(glyph) = self.settings_glyph() {
-            preset_row = preset_row.push(glyph);
-        }
-
-        // The plugin has no meter row (T-4), so its preset row starts on the top gutter.
-        let has_header = caps.has_peak_meter
-            || caps.has_midi_config
-            || caps.has_tuner
-            || caps.has_settings_dialog
-            || caps.has_recorder;
-        let mut main = column![].spacing(SPACING_NORMAL);
-        if has_header {
-            main = main.push(on_word_edge(self.view_header()));
+        // Row 1 is the preset bar in both hosts (TB-1); the ⚙ ends on the edge, its cell's
+        // padding past it (TB-6). Row 2 holds the OUT meter where the engine meters (K-1).
+        let mut main = column![on_word_edge(self.view_header())].spacing(SPACING_NORMAL);
+        if let Some(meter_row) = self.view_meter_row() {
+            main = main.push(on_list_edge(meter_row));
         }
         let main = main
-            // The last word, or the ⚙ glyph, ends on the edge; its cell padding runs past it.
-            .push(on_word_edge(preset_row))
             .push(on_list_edge(tab_bar))
             .push(tab_content)
             .push(on_list_edge(footer));
@@ -363,8 +365,8 @@ impl<B: ParamBackend> SharedApp<B> {
 
         let keyboard_sub = iced::event::listen_with(key_message);
 
-        // F-12: only while a timed status line is live.
-        let status_sub = if self.status.needs_tick() {
+        // F-12: only while a timed status line or a recording is live.
+        let status_sub = if self.status.needs_tick() || self.recording.is_some() {
             time::every(status_slot::TICK).map(|now| Message::Status(StatusMessage::Tick(now)))
         } else {
             Subscription::none()

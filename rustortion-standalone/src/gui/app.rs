@@ -4,17 +4,17 @@ use anyhow::{Context, Result};
 use iced::keyboard::Key;
 use iced::keyboard::key::Named;
 use iced::widget::container;
-use iced::{Element, Length, Subscription, Task, Theme, time, time::Duration};
+use iced::{Element, Length, Subscription, Task, Theme, time, time::Duration, time::Instant};
 use log::{debug, error, warn};
 
 use crate::audio::manager::Manager;
 use crate::backend::StandaloneBackend;
-use crate::gui::components::dialogs::settings::SheetContext;
+use crate::gui::components::dialogs::settings::{JackStatus, SheetContext};
 use crate::gui::handlers::midi::MidiHandler;
-use crate::gui::handlers::settings::{LiveHost, SettingsHandler};
+use crate::gui::handlers::settings::{LiveHost, SettingsHandler, SettingsHost};
 use crate::gui::handlers::tuner::TunerHandler;
 use crate::midi::start_midi_manager;
-use crate::settings::{Settings, TrimDebounce};
+use crate::settings::{AudioSettings, Settings, TrimDebounce};
 use rustortion_core::audio::engine::{newly_rejected, rejected_messages_warning};
 use rustortion_ui::app::{SharedApp, UpdateResult};
 use rustortion_ui::backend::ParamBackend;
@@ -23,6 +23,8 @@ use rustortion_ui::components::ir_cabinet_control::IrCabinetControl;
 use rustortion_ui::components::nam_browser::NamBrowser;
 use rustortion_ui::components::peak_meter::PeakMeterDisplay;
 use rustortion_ui::components::pitch_shift_control::PitchShiftControl;
+use rustortion_ui::components::preset_bar::{Recording, elapsed_label};
+use rustortion_ui::components::status_slot::{StatusAction, StatusKind, StatusSlot};
 use rustortion_ui::handlers::hotkey::HotkeyHandler;
 use rustortion_ui::handlers::preset::PresetHandler;
 use rustortion_ui::i18n;
@@ -32,6 +34,7 @@ use rustortion_ui::messages::{
 };
 use rustortion_ui::stages::StageType;
 use rustortion_ui::theme::ColorTheme;
+use rustortion_ui::tr;
 
 const TUNER_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const MIDI_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -165,7 +168,7 @@ impl AmplifierApp {
             hotkey_handler,
             input_filter_config,
             oversampling_factor,
-            is_recording: false,
+            recording: None,
             nam_browser: NamBrowser::default(),
             theme: settings.color_theme,
             show_settings: false,
@@ -389,28 +392,28 @@ impl AmplifierApp {
                     .buffer_size()
                     .max(crate::audio::jack::ProcessHandler::MAX_BUFFER_FRAMES);
                 let recording_dir = &self.settings.recording_dir;
-                if let Err(e) = self.shared.backend.manager().engine().start_recording(
+                let started = self.shared.backend.manager().engine().start_recording(
                     sample_rate,
                     recording_dir,
                     max_block_samples,
-                ) {
-                    error!("Failed to start recording: {e}");
-                } else {
-                    self.shared.is_recording = true;
-                    debug!("Recording started");
-                }
+                );
+                recording_started(&mut self.shared, started, Instant::now());
             }
             Message::StopRecording => {
                 self.shared.backend.manager().engine().stop_recording();
-                self.shared.is_recording = false;
-                debug!("Recording stopped");
+                recording_stopped(
+                    &mut self.shared,
+                    &self.settings.recording_dir,
+                    Instant::now(),
+                );
             }
             Message::Settings(msg) => {
-                return self.settings_handler.handle(
-                    msg,
-                    &mut self.settings,
-                    &mut LiveHost(self.shared.backend.manager_mut()),
-                );
+                let mut host = Rescans::new(LiveHost(self.shared.backend.manager_mut()));
+                let task = self
+                    .settings_handler
+                    .handle(msg, &mut self.settings, &mut host);
+                report_rescan(&mut self.shared.status, host.result);
+                return task;
             }
             Message::Tuner(msg) => {
                 return self
@@ -694,6 +697,84 @@ const fn needs_collapse_persist(message: &Message) -> bool {
     )
 }
 
+/// A start attempt: the recording runs from `now`, or the slot shows why it did not (TB-16).
+fn recording_started<B: ParamBackend>(
+    shared: &mut SharedApp<B>,
+    started: anyhow::Result<()>,
+    now: Instant,
+) {
+    match started {
+        Ok(()) => {
+            shared.recording = Some(Recording::started(now));
+            debug!("Recording started");
+        }
+        Err(e) => {
+            error!("Failed to start recording: {e}");
+            let line = i18n::fill(tr!(status_record_failed), &[&format!("{e:#}")]);
+            shared.status.report(StatusKind::Error, line, None);
+        }
+    }
+}
+
+/// On stop the slot says how long and where, with `Open Folder` (TB-16). The recorder does
+/// not hand its file name back, so the line names the folder it writes to.
+fn recording_stopped<B: ParamBackend>(shared: &mut SharedApp<B>, folder: &str, now: Instant) {
+    let Some(recording) = shared.recording.take() else {
+        return;
+    };
+    debug!("Recording stopped");
+    let time = elapsed_label(now.saturating_duration_since(recording.since()));
+    let line = i18n::fill(tr!(status_recorded), &[&time, folder]);
+    let open = StatusAction::new(
+        tr!(nam_open_folder),
+        Message::Settings(SettingsMessage::OpenRecordingsFolder),
+    );
+    shared.status.report(StatusKind::Success, line, Some(open));
+}
+
+/// The settings host, noting what a `Rescan Models` found so the slot can say it (SE-10).
+struct Rescans<H> {
+    host: H,
+    result: Option<Result<usize, String>>,
+}
+
+impl<H> Rescans<H> {
+    const fn new(host: H) -> Self {
+        Self { host, result: None }
+    }
+}
+
+impl<H: SettingsHost> SettingsHost for Rescans<H> {
+    fn ports(&self) -> (Vec<String>, Vec<String>) {
+        self.host.ports()
+    }
+    fn jack_status(&self) -> JackStatus {
+        self.host.jack_status()
+    }
+    fn apply_audio(&mut self, audio: AudioSettings) {
+        self.host.apply_audio(audio);
+    }
+    fn rescan_nam_models(&mut self, dir: &str) -> Result<usize, String> {
+        let result = self.host.rescan_nam_models(dir);
+        self.result = Some(result.clone());
+        result
+    }
+    fn save(&mut self, settings: &Settings) {
+        self.host.save(settings);
+    }
+    fn open_folder(&mut self, path: &str) {
+        self.host.open_folder(path);
+    }
+}
+
+/// `Found <n> models` after a rescan from Settings (SE-10); a failure is only logged, as built.
+fn report_rescan(status: &mut StatusSlot, result: Option<Result<usize, String>>) {
+    if let Some(Ok(count)) = result {
+        let line = i18n::fill(tr!(status_models_found), &[&count.to_string()]);
+        status.report(StatusKind::Info, line, None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -764,7 +845,7 @@ mod tests {
             hotkey_handler: HotkeyHandler::new(hotkeys),
             input_filter_config: InputFilterConfig::default(),
             oversampling_factor: 1,
-            is_recording: false,
+            recording: None,
             nam_browser: NamBrowser::default(),
             theme: rustortion_ui::theme::ColorTheme::default(),
             show_settings: false,
@@ -1251,5 +1332,94 @@ mod tests {
         assert!(adopt_theme(&mut settings, app.theme));
         assert_eq!(settings.color_theme, ColorTheme::Rail);
         assert!(!adopt_theme(&mut settings, app.theme), "saved already");
+    }
+
+    /// The slot's line: kind, text and action label.
+    fn slot_line(app: &SharedApp<NullBackend>) -> Option<(StatusKind, String, Option<String>)> {
+        use rustortion_ui::components::status_slot::{BarState, Shown};
+        match app.status.shown(BarState::default())? {
+            Shown::Line { kind, text, action } => {
+                Some((kind, text.to_owned(), action.map(|a| a.label.to_string())))
+            }
+            Shown::Hint(_) => None,
+        }
+    }
+
+    /// TB-16: recording runs from its start instant; the stop says how long and where, with
+    /// Open Folder, and clears the recording.
+    #[test]
+    fn a_recording_counts_from_its_start_and_reports_on_stop() {
+        i18n::set_language(i18n::Language::English);
+        let mut app = shared_with_k_mapped();
+        let t0 = Instant::now();
+        recording_started(&mut app, Ok(()), t0);
+        assert_eq!(app.recording.map(|r| r.since()), Some(t0));
+
+        // The 1 s tick moves the shown time.
+        let _ = app.update(Message::Status(
+            rustortion_ui::messages::StatusMessage::Tick(t0 + Duration::from_secs(42)),
+        ));
+        assert_eq!(
+            app.recording.map(|r| elapsed_label(r.elapsed())),
+            Some("0:42".to_owned())
+        );
+
+        recording_stopped(&mut app, "/rec", t0 + Duration::from_secs(43));
+        assert!(app.recording.is_none());
+        assert_eq!(
+            slot_line(&app),
+            Some((
+                StatusKind::Success,
+                "Recorded 0:43 to /rec".to_owned(),
+                Some("Open Folder".to_owned())
+            ))
+        );
+    }
+
+    #[test]
+    fn a_failed_start_is_an_error_line_and_no_recording() {
+        i18n::set_language(i18n::Language::English);
+        let mut app = shared_with_k_mapped();
+        recording_started(&mut app, Err(anyhow::anyhow!("disk full")), Instant::now());
+        assert!(app.recording.is_none());
+        assert_eq!(
+            slot_line(&app),
+            Some((
+                StatusKind::Error,
+                "Could not start recording: disk full".to_owned(),
+                None
+            ))
+        );
+    }
+
+    /// SE-10: Rescan Models in Settings says how many models it found; a failure stays a log line.
+    #[test]
+    fn a_settings_rescan_reports_the_model_count() {
+        i18n::set_language(i18n::Language::English);
+        let mut app = shared_with_k_mapped();
+        let mut handler = SettingsHandler::new(&AudioSettings::default());
+        let mut settings = Settings::default();
+        let mut host = Rescans::new(FakeHost::default());
+        let _ = handler.handle(SettingsMessage::RescanNamModels, &mut settings, &mut host);
+        report_rescan(&mut app.status, host.result);
+        assert_eq!(
+            slot_line(&app),
+            Some((StatusKind::Info, "Found 3 models".to_owned(), None))
+        );
+
+        let mut quiet = shared_with_k_mapped();
+        let mut host = Rescans::new(FakeHost {
+            rescan_fails: true,
+            ..FakeHost::default()
+        });
+        let _ = handler.handle(SettingsMessage::RescanNamModels, &mut settings, &mut host);
+        report_rescan(&mut quiet.status, host.result);
+        assert_eq!(slot_line(&quiet), None);
+
+        let mut idle = shared_with_k_mapped();
+        let mut host = Rescans::new(FakeHost::default());
+        let _ = handler.handle(SettingsMessage::Close, &mut settings, &mut host);
+        report_rescan(&mut idle.status, host.result);
+        assert_eq!(slot_line(&idle), None, "no rescan, no line");
     }
 }

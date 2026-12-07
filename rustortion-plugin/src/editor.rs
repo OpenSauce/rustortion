@@ -305,7 +305,7 @@ pub fn startup(
         hotkey_handler: HotkeyHandler::new(HotkeySettings::default()),
         input_filter_config: input_filters,
         oversampling_factor,
-        is_recording: false,
+        recording: None,
         nam_browser: NamBrowser::default(),
         theme: params
             .color_theme

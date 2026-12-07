@@ -98,7 +98,7 @@ fn app(stages: Vec<StageConfig>) -> SharedApp<MockBackend> {
         hotkey_handler: HotkeyHandler::new(HotkeySettings::default()),
         input_filter_config: InputFilterConfig::default(),
         oversampling_factor: 1,
-        is_recording: false,
+        recording: None,
         nam_browser: NamBrowser::default(),
         theme: ColorTheme::default(),
         show_settings: false,
@@ -385,10 +385,9 @@ fn the_settings_sheet_opens_and_closes() {
 }
 
 #[test]
-fn the_gear_shows_only_without_a_settings_dialog() {
-    assert!(app(Vec::new()).settings_glyph().is_some());
+fn the_gear_opens_the_sheet_only_without_a_settings_dialog() {
+    // TB-6: both hosts draw the ⚙; the standalone's opens Settings, not the sheet.
     let mut standalone = standalone_app();
-    assert!(standalone.settings_glyph().is_none());
     // Nor can the sheet open there: the Settings dialog has the Theme row.
     standalone.update(Message::OpenSettingsSheet);
     assert!(!standalone.show_settings);
@@ -518,7 +517,8 @@ fn escape_cancels_the_overwrite_prompt_like_no() {
     let _ = app.update(Message::Preset(PresetMessage::Save("Lead".into())));
     assert!(app.preset_handler.is_overwrite_confirmation_visible());
 
-    assert_eq!(escape(&mut app), 0, "No saves nothing");
+    // TB-15: the one task refocuses the name field; nothing is saved.
+    assert_eq!(escape(&mut app), 1, "No only refocuses the field");
     assert!(!app.preset_handler.is_overwrite_confirmation_visible());
     // Back to the name field, as the No button leaves it.
     assert!(app.preset_handler.is_save_input_visible());

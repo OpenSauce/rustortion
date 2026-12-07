@@ -1,5 +1,5 @@
-//! The plugin's settings: a ⚙ at the end of the preset row opens a 360 px sheet over a
-//! scrim with the theme picker (RL-2 §P-3, §F-6). The standalone has its Settings dialog.
+//! The plugin's settings: a ⚙ at the end of the preset bar opens a 360 px sheet over a
+//! scrim with the theme picker (RL-2 §P-3, §F-6). The standalone's ⚙ opens its Settings dialog.
 
 use iced::widget::{button, center, column, container, opaque, row, stack, text, tooltip};
 use iced::{Alignment, Element, Length};
@@ -18,8 +18,9 @@ const LABEL_COLUMN: f32 = 96.0;
 /// The ⚙ glyph size (P-3).
 const GEAR_SIZE: f32 = 22.0;
 
-/// The ⚙ that opens the sheet: a 22 × 22 cell with a "Settings" tooltip.
-pub fn glyph<'a>() -> Element<'a, Message> {
+/// The ⚙ at the end of the preset bar: a 22 × 22 cell with a "Settings" tooltip that sends
+/// `message` (the plugin's sheet, or the standalone's Settings dialog; TB-6).
+pub fn glyph<'a>(message: Message) -> Element<'a, Message> {
     let cell = button(
         icon(Icon::Gear)
             .size(GEAR_SIZE)
@@ -32,7 +33,7 @@ pub fn glyph<'a>() -> Element<'a, Message> {
     .height(ICON_CELL)
     .padding(0)
     .style(theme::icon_button)
-    .on_press(Message::OpenSettingsSheet);
+    .on_press(message);
     tip(cell, tr!(settings), tooltip::Position::Bottom)
 }
 
