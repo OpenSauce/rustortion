@@ -24,8 +24,8 @@ their state in the standalone, so `src/scenes/dialogs.rs` hands their views
 needs a system font, so there is no ZH_CN dialog scene.
 `standalone-amp-1700x800` shows the content column stopping at 1040 px and centring (330–1370).
 `standalone-chain-wrap-800x600` loads a 20-stage chain (24 footer blocks) so the chain wraps to a
-second line; it has bypassed stages, a NAM stage whose model is not in the registry (warning colour)
-and the IR bypassed (CAB dim).
+second line; it has bypassed stages (struck through), a NAM stage whose model is not in the registry (warning colour and "!")
+and the IR bypassed (CAB struck through).
 
 `src/scenes/checks.rs` measures layout on renders (band edge against the tab hairline on lists that
 scroll and lists that fit; an off input filter's dimming and its slider still taking a press).
@@ -54,4 +54,10 @@ To see what this machine's fonts give, write elsewhere:
 Known renderer difference: tiny-skia does not clip pick-list text (drawn through `fill_text`, a
 `Text::Cached` primitive) at the edge of a scrollable, so the Amp tab's last visible pick list can
 draw past the list's bottom edge. Plain `text` labels in the same row are clipped. The wgpu window
-clips both.
+clips both. The cause is in `iced_tiny_skia` 0.14.0/0.14.1 `engine.rs:418-429`: for `Text::Cached`
+it tests the widget's clip rectangle (the scrollable's viewport) against the layer, finds it inside,
+and draws with no mask, where `Text::Paragraph` (`engine.rs:343-356`) tests the text's own bounds.
+Wrapping the pick list in a clipping container does not help: the clipped viewport is still inside
+the layer. A real window hits it only when iced falls back to tiny-skia (no GPU adapter).
+`standalone-picklist-clip-800x590` is `standalone-chain-wrap-800x600` 10 px shorter, so Tone Stack's
+pick list straddles the list's bottom edge and its "Modern" draws over "+ Add Stage". It shows the bug (iced_tiny_skia draws cached text without the clip mask; wgpu clips) — it does not guard against it: a layout change can move the pick list off the edge.

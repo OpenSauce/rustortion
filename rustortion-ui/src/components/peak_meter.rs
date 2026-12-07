@@ -1,13 +1,23 @@
-use iced::widget::{container, row, space, text};
+use iced::widget::{container, row, rule, space, stack, text};
 use iced::{Color, Element, Length, Theme};
 
 use crate::components::widgets::common::{SPACING_NORMAL, TEXT_SIZE_INFO};
 use crate::messages::Message;
-use crate::theme::{self, HEADER_LABEL_COLUMN, METER_HEIGHT, Palette, TYPE_META};
+use crate::theme::{self, HAIRLINE, HEADER_LABEL_COLUMN, METER_HEIGHT, Palette, TYPE_META};
 use crate::tr;
 use rustortion_core::audio::peak_meter::PeakMeterInfo;
 
 const METER_WIDTH: f32 = 200.0;
+/// The bar spans −60 … 0 dB; above −6 dB it turns hot.
+const METER_FLOOR_DB: f32 = -60.0;
+const HOT_DB: f32 = -6.0;
+/// The −6 dB tick stands this far above and below the bar, so it shows on the window too.
+const TICK_OVERHANG: f32 = 2.0;
+
+/// Where `db` falls along the bar, from its left edge.
+fn meter_x(db: f32) -> f32 {
+    METER_WIDTH * ((db - METER_FLOOR_DB) / -METER_FLOOR_DB).clamp(0.0, 1.0)
+}
 
 /// A label drawn in a label column loses its trailing colon (§L).
 pub fn without_colon(label: &str) -> &str {
@@ -71,12 +81,11 @@ impl PeakMeterDisplay {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
-        let level_pct = ((self.info.peak_db + 60.0) / 60.0).clamp(0.0, 1.0);
-        let level_width = METER_WIDTH * level_pct;
+        let level_width = meter_x(self.info.peak_db);
 
         let level = if self.info.is_clipping {
             Level::Over
-        } else if self.info.peak_db > -6.0 {
+        } else if self.info.peak_db > HOT_DB {
             Level::Hot
         } else {
             Level::Normal
@@ -101,6 +110,17 @@ impl PeakMeterDisplay {
         .width(Length::Fixed(METER_WIDTH))
         .height(Length::Fixed(METER_HEIGHT))
         .style(theme::track);
+        // A 1 px tick at −6 dB, so the hot zone has a place and not only a colour (IX-2).
+        let tick = row![
+            space().width(meter_x(HOT_DB)),
+            rule::vertical(HAIRLINE).style(theme::meter_tick),
+        ];
+        let meter = stack![
+            container(meter)
+                .height(2.0f32.mul_add(TICK_OVERHANG, METER_HEIGHT))
+                .align_y(iced::Alignment::Center),
+            tick,
+        ];
 
         let readout = row![
             meter,
@@ -164,6 +184,14 @@ impl PeakMeterDisplay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hot_tick_sits_at_minus_6_db_on_the_bar() {
+        // −6 dB on a −60 … 0 dB bar 200 px wide: 54/60 of the way, 180 px.
+        assert!((meter_x(HOT_DB) - 180.0).abs() < 1e-4);
+        assert!((meter_x(-60.0)).abs() < 1e-4);
+        assert!((meter_x(3.0) - 200.0).abs() < 1e-4);
+    }
 
     #[test]
     fn header_labels_lose_their_trailing_colon() {

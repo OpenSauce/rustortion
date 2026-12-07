@@ -2,9 +2,9 @@ use crate::font::{EMBEDDED_FONT, HEAD_FONT, Icon, icon};
 use crate::messages::Message;
 use crate::theme::{
     self, BODY_INSET, ColorTheme, GLYPH_OVERHANG, GLYPH_SIZE, GUTTER, HEADER_HEIGHT, ICON_CELL,
-    ICON_FONT_SIZE, LABEL_COLUMN, RAIL_GAP, RAIL_WIDTH, ROW_GAP, ROW_HEIGHT, SLIDER_HEIGHT,
-    SPACE_M, SPACE_S, SPACE_XS, TITLE_EDGE, TOOLTIP_DELAY, TOOLTIP_MAX_WIDTH, TYPE_BODY, TYPE_HEAD,
-    TYPE_META, TYPE_TITLE, VALUE_COLUMN,
+    ICON_FONT_SIZE, LABEL_COLUMN, RAIL_GAP, RAIL_WIDTH, REMOVE_GAP, ROW_GAP, ROW_HEIGHT,
+    SLIDER_HEIGHT, SPACE_M, SPACE_S, SPACE_XS, TARGET_CELL, TITLE_EDGE, TOOLTIP_DELAY,
+    TOOLTIP_MAX_WIDTH, TYPE_BODY, TYPE_HEAD, TYPE_META, TYPE_TITLE, VALUE_COLUMN,
 };
 use crate::tr;
 use iced::widget::text::Wrapping;
@@ -202,6 +202,24 @@ fn icon_cell(
     message: Option<Message>,
     style: fn(&iced::Theme, button::Status) -> button::Style,
 ) -> Element<'_, Message> {
+    sized_cell(glyph, ICON_CELL, message, style)
+}
+
+/// ↑ ↓ ×: a glyph centred in a [`TARGET_CELL`] (WCAG 2.5.8).
+fn target_button(
+    glyph: &str,
+    message: Option<Message>,
+    style: fn(&iced::Theme, button::Status) -> button::Style,
+) -> Element<'_, Message> {
+    sized_cell(text(glyph).size(GLYPH_SIZE), TARGET_CELL, message, style)
+}
+
+fn sized_cell(
+    glyph: text::Text<'_>,
+    size: f32,
+    message: Option<Message>,
+    style: fn(&iced::Theme, button::Status) -> button::Style,
+) -> Element<'_, Message> {
     button(
         glyph
             .width(Length::Fill)
@@ -209,8 +227,8 @@ fn icon_cell(
             .align_x(Alignment::Center)
             .align_y(Alignment::Center),
     )
-    .width(ICON_CELL)
-    .height(ICON_CELL)
+    .width(size)
+    .height(size)
     .padding(0)
     .style(style)
     .on_press_maybe(message)
@@ -395,7 +413,7 @@ fn titled<'a>(
 }
 
 fn move_button(glyph: &str, message: Option<Message>) -> Element<'_, Message> {
-    icon_button(glyph, message, theme::icon_button)
+    target_button(glyph, message, theme::icon_button)
 }
 
 fn header_slot<'a>(
@@ -424,9 +442,12 @@ fn header_slot<'a>(
             "↓",
             state.can_move_down.then_some(Message::MoveStageDown(idx)),
         ),
-        HeaderSlot::Remove => {
-            icon_button("×", Some(Message::RemoveStage(idx)), theme::remove_button)
-        }
+        // Set apart from ↓, since a remove has no undo (audit finding 7).
+        HeaderSlot::Remove => row![
+            Space::new().width(REMOVE_GAP),
+            target_button("×", Some(Message::RemoveStage(idx)), theme::remove_button),
+        ]
+        .into(),
     }
 }
 
@@ -441,7 +462,7 @@ pub fn stage_header<'a>(
     row(header_slots(kind)
         .iter()
         .map(|&slot| header_slot(slot, title, idx, state)))
-    .height(ICON_CELL)
+    .height(TARGET_CELL)
     .align_y(Alignment::Center)
     .into()
 }
@@ -752,9 +773,17 @@ mod tests {
 
     #[test]
     fn stage_header_cells_fit_the_band() {
-        // H-10: a 24 px band holds the 22 px icon cells.
+        // H-10: a 24 px band holds the 22 px icon cells and the 24 px ↑ ↓ × (IX-2).
         const { assert!(HEADER_HEIGHT >= ICON_CELL) };
+        const { assert!(HEADER_HEIGHT >= TARGET_CELL) };
         assert!((HEADER_HEIGHT - 24.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn move_and_remove_are_24_px_targets_with_remove_set_apart() {
+        // IX-2, audit finding 7: WCAG 2.5.8's 24 × 24, and 8 px between ↓ and ×.
+        assert!((TARGET_CELL - 24.0).abs() < f32::EPSILON);
+        assert!((REMOVE_GAP - 8.0).abs() < f32::EPSILON);
     }
 
     #[test]
