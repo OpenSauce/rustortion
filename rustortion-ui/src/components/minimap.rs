@@ -1,17 +1,22 @@
 //! The footer chain: one word per block with "›" between, wrapping (RL-2 T-6 … T-9).
 
-use iced::widget::{Row, button, container, row, text};
+use std::borrow::Cow;
+
+use iced::widget::{Row, button, container, row, rule, stack, text};
 use iced::{Alignment, Color, Element, Length};
 
 use crate::messages::{Message, NamTabMessage};
 use crate::stages::StageConfig;
 use crate::tabs::{Tab, tab_for_stage};
-use crate::theme::{Palette, SPACE_XXS, TYPE_TITLE};
+use crate::theme::{self, HAIRLINE, Palette, TYPE_TITLE};
 use rustortion_core::amp::stages::nam::NamConfig;
 use rustortion_core::preset::InputFilterConfig;
 
-/// One chain line; the footer grows by this plus the line gap per wrapped line (T-8).
-pub const CHAIN_LINE: f32 = 18.0;
+/// One chain line: an 18 px word and 3 px above and below it, so a word is a 24 px target
+/// (WCAG 2.5.8); the footer grows by this per wrapped line (T-8).
+pub const CHAIN_LINE: f32 = WORD_LINE + 2.0 * WORD_PAD_Y;
+const WORD_LINE: f32 = 18.0;
+const WORD_PAD_Y: f32 = 3.0;
 /// Space either side of "›".
 const SEPARATOR_PAD: f32 = 5.0;
 
@@ -76,7 +81,8 @@ pub const fn block_color(state: BlockState, hovered: bool, p: &Palette) -> Color
         BlockState::Open => p.title,
         BlockState::Other if hovered => p.text,
         BlockState::Other | BlockState::Fixed => p.meta,
-        BlockState::Bypassed => p.disabled,
+        // Struck through as well, so "off" is not colour alone (IX-2).
+        BlockState::Bypassed => p.meta,
         BlockState::Warning => p.warning,
     }
 }
@@ -176,11 +182,34 @@ pub fn blocks(facts: &ChainFacts<'_>) -> Vec<Block> {
     out
 }
 
-fn word(label: &'static str) -> iced::widget::Text<'static> {
+/// The word a block shows: a warning ends in "!", so it is not colour alone (WCAG 1.4.1).
+pub fn shown_label(label: &'static str, state: BlockState) -> Cow<'static, str> {
+    if state == BlockState::Warning {
+        Cow::Owned(format!("{label}!"))
+    } else {
+        Cow::Borrowed(label)
+    }
+}
+
+fn word(label: impl text::IntoFragment<'static>) -> iced::widget::Text<'static> {
     text(label)
         .size(TYPE_TITLE)
-        .line_height(text::LineHeight::Absolute(CHAIN_LINE.into()))
+        .line_height(text::LineHeight::Absolute(WORD_LINE.into()))
         .wrapping(text::Wrapping::None)
+}
+
+/// A block's word; a bypassed one with a 1 px line through it, as wide as the word.
+fn block_word(label: &'static str, state: BlockState) -> Element<'static, Message> {
+    let word = word(shown_label(label, state));
+    if state == BlockState::Bypassed {
+        stack![
+            word,
+            container(rule::horizontal(HAIRLINE).style(theme::strike)).center_y(Length::Fill)
+        ]
+        .into()
+    } else {
+        word.into()
+    }
 }
 
 /// The chain as plain words that wrap (T-8); it fills the width it is given.
@@ -189,16 +218,18 @@ pub fn view(blocks: Vec<Block>) -> Element<'static, Message> {
     let units = blocks.into_iter().enumerate().map(|(i, block)| {
         let state = block.state;
         let label: Element<'static, Message> = match block.on_press {
-            Some(on_press) => button(word(block.label))
-                .padding(0)
+            Some(on_press) => button(block_word(block.label, state))
+                .padding([WORD_PAD_Y, 0.0])
                 .on_press(on_press)
                 .style(block_style(state))
                 .into(),
-            None => word(block.label)
-                .style(move |theme: &iced::Theme| text::Style {
+            None => container(
+                word(block.label).style(move |theme: &iced::Theme| text::Style {
                     color: Some(block_color(state, false, &Palette::of(theme))),
-                })
-                .into(),
+                }),
+            )
+            .padding([WORD_PAD_Y, 0.0])
+            .into(),
         };
         // "word ›" is one unit, so a line ends with its "›" and the next starts with a word.
         let mut unit = row![label].align_y(Alignment::Center);
@@ -217,7 +248,8 @@ pub fn view(blocks: Vec<Block>) -> Element<'static, Message> {
         .width(Length::Fill)
         .align_y(Alignment::Center)
         .wrap()
-        .vertical_spacing(SPACE_XXS)
+        // The 3 px pads already part the lines; touching 24 px targets keep the pitch tight.
+        .vertical_spacing(0.0)
         .into()
 }
 
@@ -230,7 +262,6 @@ mod tests {
     const TITLE: Color = Color::from_rgb8(0xec, 0xeb, 0xe8);
     const TEXT: Color = Color::from_rgb8(0xb9, 0xb7, 0xb1);
     const META: Color = Color::from_rgb8(0x8a, 0x88, 0x82);
-    const DISABLED: Color = Color::from_rgb8(0x57, 0x56, 0x51);
     const WARNING: Color = Color::from_rgb8(0xe3, 0xc0, 0x4a);
 
     fn rail() -> Palette {
@@ -267,8 +298,9 @@ mod tests {
             (BlockState::Open, true, TITLE),
             (BlockState::Other, false, META),
             (BlockState::Other, true, TEXT),
-            (BlockState::Bypassed, false, DISABLED),
-            (BlockState::Bypassed, true, DISABLED),
+            // IX-2: meta (4.5:1), with a strike, instead of the disabled colour (2.5:1).
+            (BlockState::Bypassed, false, META),
+            (BlockState::Bypassed, true, META),
             (BlockState::Warning, false, WARNING),
             (BlockState::Fixed, false, META),
         ] {
@@ -278,6 +310,26 @@ mod tests {
                 "{state:?} {hovered}"
             );
         }
+    }
+
+    #[test]
+    fn only_a_warning_word_gets_an_exclamation_mark() {
+        // IX-2, WCAG 1.4.1: warning is not colour alone.
+        assert_eq!(shown_label("CAB", BlockState::Warning), "CAB!");
+        for state in [
+            BlockState::Open,
+            BlockState::Other,
+            BlockState::Fixed,
+            BlockState::Bypassed,
+        ] {
+            assert_eq!(shown_label("CAB", state), "CAB", "{state:?}");
+        }
+    }
+
+    #[test]
+    fn a_chain_line_is_a_24_px_target() {
+        // IX-2, audit finding 7: 18 px words with 3 px above and below (WCAG 2.5.8).
+        assert!((CHAIN_LINE - 24.0).abs() < f32::EPSILON);
     }
 
     #[test]

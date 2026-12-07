@@ -74,6 +74,9 @@ pub const HAIRLINE: f32 = 1.0;
 
 pub const RADIUS: f32 = 2.0;
 pub const ICON_CELL: f32 = 22.0;
+/// ↑ ↓ ×: the WCAG 2.5.8 minimum target, the band's height; × sits this far past ↓.
+pub const TARGET_CELL: f32 = 24.0;
+pub const REMOVE_GAP: f32 = 8.0;
 pub const GLYPH_SIZE: f32 = 14.0;
 /// The shipped icon font's ⏻ and ⚙ are drawn small; 4 px over the body size evens them out.
 pub const ICON_FONT_SIZE: f32 = 17.0;
@@ -94,6 +97,9 @@ pub const SCROLLBAR_INSET: f32 = 8.0;
 
 /// Fraction of a colour a bypassed stage keeps; the rest is the window colour (K-5).
 pub const DIM_KEEP: f32 = 0.6;
+/// WCAG 1.4.3 for text and 1.4.11 for the parts of a control.
+pub const TEXT_CONTRAST: f32 = 4.5;
+pub const UI_CONTRAST: f32 = 3.0;
 
 // ── Palettes ────────────────────────────────────────────────────────────────
 
@@ -105,7 +111,7 @@ pub struct Palette {
     pub field: Color,
     /// Bypassed rail, tab track, pressed backgrounds.
     pub raised: Color,
-    /// Slider track and scrollbar thumb.
+    /// Slider track and scrollbar thumb: 3:1 on the window (WCAG 1.4.11).
     pub track: Color,
     /// Stage titles, active tab, values, slider handle, confirm words.
     pub title: Color,
@@ -137,7 +143,7 @@ pub const RAIL: Palette = Palette {
     window: rgb(0x16_1617),
     field: rgb(0x24_2426),
     raised: rgb(0x35_3538),
-    track: rgb(0x3b_3b3f),
+    track: rgb(0x65_6460),
     title: rgb(0xec_ebe8),
     text: rgb(0xb9_b7b1),
     label: rgb(0x9c_9a94),
@@ -157,7 +163,7 @@ pub const TOKYO_NIGHT: Palette = Palette {
     window: rgb(0x1a_1b26),
     field: rgb(0x24_283b),
     raised: rgb(0x2a_2e42),
-    track: rgb(0x30_354d),
+    track: rgb(0x5f_6585),
     title: rgb(0xc0_caf5),
     text: rgb(0x9a_a5ce),
     label: rgb(0x88_91bb),
@@ -336,21 +342,58 @@ impl<'de> serde::Deserialize<'de> for ColorTheme {
 
 // ── Dimming (Design A K-5) ──────────────────────────────────────────────────
 
-/// `color` at [`DIM_KEEP`] over `toward`, alpha kept.
-pub fn dim_color(color: Color, toward: Color) -> Color {
-    let mix = |c: f32, s: f32| c.mul_add(DIM_KEEP, s * (1.0 - DIM_KEEP));
+/// `color` at `keep` over `toward`, alpha kept.
+fn mix(color: Color, toward: Color, keep: f32) -> Color {
+    let m = |c: f32, s: f32| c.mul_add(keep, s * (1.0 - keep));
     Color {
-        r: mix(color.r, toward.r),
-        g: mix(color.g, toward.g),
-        b: mix(color.b, toward.b),
+        r: m(color.r, toward.r),
+        g: m(color.g, toward.g),
+        b: m(color.b, toward.b),
         a: color.a,
     }
 }
 
+/// `color` at [`DIM_KEEP`] over `toward`, alpha kept.
+pub fn dim_color(color: Color, toward: Color) -> Color {
+    mix(color, toward, DIM_KEEP)
+}
+
+/// WCAG 2.2 contrast ratio of two opaque colours (`(L1 + 0.05) / (L2 + 0.05)`).
+pub fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let luminance = |c: Color| {
+        let lin = |v: f32| {
+            if v <= 0.040_45 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126f32.mul_add(lin(c.r), 0.7152f32.mul_add(lin(c.g), 0.0722 * lin(c.b)))
+    };
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// Text in a bypassed body: the least of `color`, from [`DIM_KEEP`] up, that still reads at
+/// 4.5:1 on `toward` (a hair over, so 8-bit rounding cannot take it under).
+pub fn dim_text(color: Color, toward: Color) -> Color {
+    (0u8..=40)
+        .map(|step| {
+            mix(
+                color,
+                toward,
+                f32::from(step).mul_add(0.01, DIM_KEEP).min(1.0),
+            )
+        })
+        .find(|c| contrast_ratio(*c, toward) >= TEXT_CONTRAST + 0.02)
+        .unwrap_or(color)
+}
+
 /// `base` with every colour, extended pairs included, dimmed towards its window colour.
 ///
-/// The accent becomes the dimmed text, so a bypassed body carries none (H-8). Regenerating
-/// the extended palette from a dimmed base would undo the dim on pair texts.
+/// The accent becomes the dimmed text, so a bypassed body carries none (H-8). Text roles dim
+/// only as far as 4.5:1 allows (IX-2). Regenerating the extended palette from a dimmed base
+/// would undo the dim on pair texts.
 pub fn dim_theme(base: &Theme) -> Theme {
     let toward = base.extended_palette().background.base.color;
     let dim = |c: Color| dim_color(c, toward);
@@ -360,7 +403,7 @@ pub fn dim_theme(base: &Theme) -> Theme {
         format!("{base} (bypassed)"),
         theme::Palette {
             background: dim(p.background),
-            text: dim(p.text),
+            text: dim_text(p.text, toward),
             primary: dim(p.text),
             success: dim(p.success),
             warning: dim(p.warning),
@@ -390,7 +433,7 @@ fn dim_extended(e: &theme::palette::Extended, toward: Color) -> theme::palette::
         color: dim_color(b.base.text, toward),
         ..pair(p)
     };
-    palette::Extended {
+    let mut out = palette::Extended {
         background: palette::Background {
             base: pair(b.base),
             weakest: pair(b.weakest),
@@ -411,7 +454,18 @@ fn dim_extended(e: &theme::palette::Extended, toward: Color) -> theme::palette::
         warning: trio!(Warning, warning),
         danger: trio!(Danger, danger),
         is_dark: e.is_dark,
-    }
+    };
+    // The slots `Palette::extend` writes text roles into: labels and meta stay readable.
+    let text = |c: Color| dim_text(c, toward);
+    let ob = &mut out.background;
+    ob.base.text = text(b.base.text);
+    ob.weak.text = text(b.weak.text);
+    ob.neutral.text = text(b.neutral.text);
+    ob.strong.text = text(b.strong.text);
+    ob.stronger.text = text(b.stronger.text);
+    out.secondary.strong.color = text(e.secondary.strong.color);
+    out.secondary.base.color = text(e.secondary.base.color);
+    out
 }
 
 // ── Buttons ─────────────────────────────────────────────────────────────────
@@ -614,11 +668,16 @@ pub fn checkbox(theme: &Theme, status: widget::checkbox::Status) -> widget::chec
     }
 }
 
-/// A 4 px thumb and no track (pair with [`scrollbar`]).
+/// A 4 px thumb and no track (pair with [`scrollbar`]); meta while hovered or dragged.
 pub fn scrollable(theme: &Theme, status: widget::scrollable::Status) -> widget::scrollable::Style {
+    use widget::scrollable::Status::{Dragged, Hovered};
     let p = Palette::of(theme);
     let thumb = match status {
-        widget::scrollable::Status::Dragged { .. } => p.meta,
+        Dragged { .. }
+        | Hovered {
+            is_vertical_scrollbar_hovered: true,
+            ..
+        } => p.meta,
         _ => p.track,
     };
     let rail = widget::scrollable::Rail {
@@ -680,6 +739,16 @@ pub fn tab_underline(theme: &Theme) -> rule::Style {
 /// The hairline under the tab row (H-11).
 pub fn hairline(theme: &Theme) -> rule::Style {
     solid_rule(Palette::of(theme).line)
+}
+
+/// The line through a bypassed chain word, so "off" is not colour alone (IX-2).
+pub fn strike(theme: &Theme) -> rule::Style {
+    solid_rule(Palette::of(theme).meta)
+}
+
+/// The output meter's −6 dB tick, where the hot zone starts (IX-2).
+pub fn meter_tick(theme: &Theme) -> rule::Style {
+    solid_rule(Palette::of(theme).meta)
 }
 
 // ── Containers ──────────────────────────────────────────────────────────────
@@ -800,20 +869,25 @@ mod tests {
         }
     }
 
-    fn luminance(c: Color) -> f32 {
+    /// Relative luminance as WCAG 2.2 defines it (glossary, "relative luminance", used by
+    /// SC 1.4.3 and 1.4.11), on the 8-bit value the screen gets.
+    fn luminance(c: Color) -> f64 {
         let lin = |v: f32| {
-            if v <= 0.040_45 {
-                v / 12.92
+            let s = f64::from((v * 255.0).round()) / 255.0;
+            if s <= 0.040_45 {
+                s / 12.92
             } else {
-                ((v + 0.055) / 1.055).powf(2.4)
+                ((s + 0.055) / 1.055).powf(2.4)
             }
         };
-        0.2126f32.mul_add(lin(c.r), 0.7152f32.mul_add(lin(c.g), 0.0722 * lin(c.b)))
+        0.0722f64.mul_add(lin(c.b), 0.2126f64.mul_add(lin(c.r), 0.7152 * lin(c.g)))
     }
 
+    /// WCAG 2.2 contrast ratio: (L1 + 0.05) / (L2 + 0.05), L1 the lighter.
+    #[allow(clippy::cast_possible_truncation)]
     fn contrast(a: Color, b: Color) -> f32 {
         let (la, lb) = (luminance(a), luminance(b));
-        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+        ((la.max(lb) + 0.05) / (la.min(lb) + 0.05)) as f32
     }
 
     #[test]
@@ -824,7 +898,8 @@ mod tests {
             (p.window, 0x16_1617, "window"),
             (p.field, 0x24_2426, "field"),
             (p.raised, 0x35_3538, "bypassed rail"),
-            (p.track, 0x3b_3b3f, "slider track"),
+            // IX-2: lightened from #3b3b3f to 3:1 on the window (UX audit finding 6).
+            (p.track, 0x65_6460, "slider track"),
             (p.title, 0xec_ebe8, "title"),
             (p.text, 0xb9_b7b1, "text"),
             (p.meta, 0x8a_8882, "meta"),
@@ -857,8 +932,8 @@ mod tests {
             (p.success, 0x9e_ce6a, "green"),
             (p.warning, 0xe0_af68, "amber"),
             (p.danger, 0xf7_768e, "red"),
-            // RL-2 spec H-4, H-10, H-11 (the track no longer doubles as the field).
-            (p.track, 0x30_354d, "slider track"),
+            // RL-2 spec H-4, H-10, H-11; IX-2 lightens the track from #30354d to 3:1.
+            (p.track, 0x5f_6585, "slider track"),
             (p.label, 0x88_91bb, "label"),
             (p.band, 0x1f_2130, "band"),
             (p.line, 0x2a_2e42, "tab hairline"),
@@ -869,10 +944,11 @@ mod tests {
 
     #[test]
     fn hierarchy_contrasts_match_the_rl2_spec() {
-        // RL-2 spec H-4, H-8, H-10: label on window, band vs window, dimmed label and value.
+        // RL-2 spec H-4, H-8, H-10: label on window, band vs window, dimmed value. IX-2 lifts
+        // the dimmed label to 4.5:1 (UX audit finding 6: keep 0.87 Tokyo, 0.80 Rail).
         for (kind, label, band, dim_label, dim_value) in [
-            (ColorTheme::Rail, 6.4, 1.10, 3.1, 6.1),
-            (ColorTheme::TokyoNight, 5.5, 1.07, 2.9, 4.6),
+            (ColorTheme::Rail, 6.4, 1.10, 4.57, 6.1),
+            (ColorTheme::TokyoNight, 5.5, 1.07, 4.55, 4.6),
         ] {
             let p = kind.palette();
             let d = Palette::of(kind.dimmed());
@@ -909,6 +985,85 @@ mod tests {
         // §3 gives 5.1:1 for Rail's meta, §1 4.8:1 for Tokyo Night's.
         assert!((contrast(RAIL.meta, RAIL.window) - 5.1).abs() < 0.1);
         assert!((contrast(TOKYO_NIGHT.meta, TOKYO_NIGHT.window) - 4.8).abs() < 0.15);
+    }
+
+    #[test]
+    fn every_live_pair_meets_wcag_contrast_in_both_palettes() {
+        // IX-2, UX audit finding 6: 4.5:1 for text (SC 1.4.3), 3:1 for control parts (1.4.11).
+        use crate::components::minimap::{BlockState, block_color};
+        use widget::scrollable::Status;
+        let thumb = |theme: &Theme, status| match scrollable(theme, status).vertical_rail.scroller {
+            widget::scrollable::Scroller {
+                background: Background::Color(c),
+                ..
+            } => c,
+            other => panic!("thumb is not a colour: {other:?}"),
+        };
+        let hovered = Status::Hovered {
+            is_horizontal_scrollbar_hovered: false,
+            is_vertical_scrollbar_hovered: true,
+            is_horizontal_scrollbar_disabled: true,
+            is_vertical_scrollbar_disabled: false,
+        };
+        let resting = Status::Active {
+            is_horizontal_scrollbar_disabled: true,
+            is_vertical_scrollbar_disabled: false,
+        };
+        for kind in ColorTheme::ALL {
+            let theme = kind.theme();
+            let p = Palette::of(&theme);
+            let d = Palette::of(kind.dimmed());
+            for (fg, bg, needed, what) in [
+                (
+                    block_color(BlockState::Bypassed, false, &p),
+                    p.window,
+                    4.5,
+                    "bypassed chain word",
+                ),
+                (strike(&theme).color, p.window, 3.0, "chain word strike"),
+                (
+                    block_color(BlockState::Warning, false, &p),
+                    p.window,
+                    4.5,
+                    "warning chain word",
+                ),
+                (d.label, d.window, 4.5, "label in a bypassed stage"),
+                (d.meta, d.window, 4.5, "meta in a bypassed stage"),
+                (d.text, d.window, 4.5, "body text in a bypassed stage"),
+                (d.title, d.window, 4.5, "value in a bypassed stage"),
+                (p.track, p.window, 3.0, "unfilled slider track"),
+                (
+                    thumb(&theme, hovered),
+                    p.window,
+                    3.0,
+                    "hovered scrollbar thumb",
+                ),
+                (
+                    thumb(&theme, resting),
+                    p.window,
+                    3.0,
+                    "resting scrollbar thumb",
+                ),
+                (
+                    meter_tick(&theme).color,
+                    p.window,
+                    3.0,
+                    "meter tick on the window",
+                ),
+                (
+                    meter_tick(&theme).color,
+                    p.field,
+                    3.0,
+                    "meter tick on its track",
+                ),
+            ] {
+                let ratio = contrast(fg, bg);
+                assert!(
+                    ratio >= needed,
+                    "{kind:?} {what}: {ratio:.2}:1 < {needed}:1"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1005,19 +1160,29 @@ mod tests {
 
     #[test]
     fn dim_theme_keeps_60_percent_over_the_window() {
-        // 0.6 × colour + 0.4 × #161617, worked out by hand.
+        // 0.6 × colour + 0.4 × #161617, worked out by hand; the accent is the text at 0.6.
         let p = Palette::of(ColorTheme::Rail.dimmed());
-        assert_hex(p.text, 0x78_7773, "text");
+        assert_hex(p.accent, 0x78_7773, "text at 0.6");
         assert_hex(p.danger, 0x99_394b, "danger");
         assert_hex(p.window, 0x16_1617, "window stays put");
         // Tokyo Night text #9aa5ce over #1a1b26.
         let t = Palette::of(ColorTheme::TokyoNight.dimmed());
-        assert_hex(t.text, 0x67_6e8b, "tokyo text");
+        assert_hex(t.accent, 0x67_6e8b, "tokyo text at 0.6");
+    }
+
+    #[test]
+    fn dimmed_labels_keep_what_the_ux_audit_measured() {
+        // Audit finding 6: label #8891bb at 0.87 over #1a1b26, #9c9a94 at 0.80 over #161617,
+        // worked out by hand.
+        let tokyo = Palette::of(ColorTheme::TokyoNight.dimmed());
+        assert_hex(tokyo.label, 0x7a_82a8, "tokyo label");
+        let rail = Palette::of(ColorTheme::Rail.dimmed());
+        assert_hex(rail.label, 0x81_807b, "rail label");
     }
 
     #[test]
     fn dim_theme_accent_is_the_dimmed_text() {
-        // H-8: a bypassed body carries no accent; fills and ticks take the dimmed text
+        // H-8: a bypassed body carries no accent; fills and ticks take the text dimmed at 0.6
         // (#787773 Rail, #676e8b Tokyo Night, the RL-2 mockups' dim palettes).
         for (kind, grey) in [
             (ColorTheme::Rail, 0x78_7773),
@@ -1025,12 +1190,11 @@ mod tests {
         ] {
             let d = Palette::of(kind.dimmed());
             assert_hex(d.accent, grey, "accent");
-            assert_eq!(d.accent, d.text, "{kind:?}");
             let fill = slider(kind.dimmed(), widget::slider::Status::Active)
                 .rail
                 .backgrounds
                 .0;
-            assert_eq!(fill, Background::Color(d.text), "{kind:?} slider fill");
+            assert_eq!(fill, Background::Color(d.accent), "{kind:?} slider fill");
         }
     }
 
@@ -1044,7 +1208,7 @@ mod tests {
             *ColorTheme::Rail.dimmed().extended_palette(),
         );
         for (o, d) in [
-            (orig.background.weak.text, dim.background.weak.text),
+            (orig.background.weak.color, dim.background.weak.color),
             (orig.background.weakest.color, dim.background.weakest.color),
             // The accent row dims the text colour instead (H-8).
             (orig.background.base.text, dim.primary.strong.color),
@@ -1068,7 +1232,7 @@ mod tests {
         let rest = slider(&theme, widget::slider::Status::Active);
         let drag = slider(&theme, widget::slider::Status::Dragged);
         assert_eq!(rest.rail.backgrounds.0, Background::Color(rgb(0xe8_743b)));
-        assert_eq!(rest.rail.backgrounds.1, Background::Color(rgb(0x3b_3b3f)));
+        assert_eq!(rest.rail.backgrounds.1, Background::Color(rgb(0x65_6460)));
         assert_eq!(rest.handle.background, Background::Color(rgb(0xec_ebe8)));
         assert_eq!(drag.rail.backgrounds.0, Background::Color(rgb(0xe8_743b)));
         assert_eq!(drag.handle.background, Background::Color(rgb(0xe8_743b)));

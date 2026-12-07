@@ -24,8 +24,8 @@ their state in the standalone, so `src/scenes/dialogs.rs` hands their views
 needs a system font, so there is no ZH_CN dialog scene.
 `standalone-amp-1700x800` shows the content column stopping at 1040 px and centring (330–1370).
 `standalone-chain-wrap-800x600` loads a 20-stage chain (24 footer blocks) so the chain wraps to a
-second line; it has bypassed stages, a NAM stage whose model is not in the registry (warning colour)
-and the IR bypassed (CAB dim).
+second line; it has bypassed stages (struck through), a NAM stage whose model is not in the registry (warning colour and "!")
+and the IR bypassed (CAB struck through).
 
 `src/scenes/checks.rs` measures layout on renders (band edge against the tab hairline on lists that
 scroll and lists that fit; an off input filter's dimming and its slider still taking a press).
