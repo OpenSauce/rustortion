@@ -1121,3 +1121,34 @@ fn update_clears_the_mark_and_a_later_change_sets_it_again() {
     let _ = app.update(Message::PitchShiftChanged(0));
     assert!(edited(&app), "the stored state is now 4");
 }
+
+/// The load after a switch arrives after the next redraw: the mark stays off meanwhile, so no
+/// frame shows the new name edited against the old rig.
+#[test]
+fn the_mark_stays_off_while_a_switch_loads() {
+    let mut app = crunch_app();
+    let _ = app.update(Message::Preset(PresetMessage::Select("Lead".to_owned())));
+    assert!(app.is_edited(), "the rig is still Crunch's");
+    assert!(!app.preset_handler.shows_edited(), "drawn before the load");
+    let preset = app.preset_handler.get_selected_preset().unwrap();
+    for m in crate::handlers::preset::preset_load_messages(preset) {
+        let _ = app.update(m);
+        assert!(!app.preset_handler.shows_edited(), "a partial load");
+    }
+    assert!(!edited(&app));
+    let _ = app.update(Message::PitchShiftChanged(9));
+    assert!(edited(&app), "an edit after the load");
+}
+
+/// A load that never arrives hides the mark only for its own turns.
+#[test]
+fn a_load_that_never_arrives_shows_the_mark_after_its_turns() {
+    let mut app = crunch_app();
+    let _ = app.update(Message::Preset(PresetMessage::Select("Lead".to_owned())));
+    let shown_after = (1..=16).find(|_| {
+        let _ = app.update(Message::RebuildTick);
+        app.preset_handler.shows_edited()
+    });
+    // Lead's load is four messages: the mark is back by the fifth update after the switch.
+    assert_eq!(shown_after, Some(5));
+}

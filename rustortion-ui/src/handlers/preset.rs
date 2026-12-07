@@ -19,7 +19,7 @@ const CHANGED_ELSEWHERE: &str = "preset-changed-elsewhere";
 
 /// The selected preset as this window loaded or last saved it (UN-7): a copy, never re-read
 /// from disk and never moved by a rescan.
-struct Baseline {
+struct EditBaseline {
     preset: Preset,
     /// `preset.stages` serialised once (`StageConfig` has no `PartialEq`).
     stages: serde_json::Value,
@@ -28,7 +28,7 @@ struct Baseline {
     open: bool,
 }
 
-impl Baseline {
+impl EditBaseline {
     fn new(preset: Preset, open: bool) -> Self {
         let stages = stages_value(&preset.stages);
         Self {
@@ -82,9 +82,12 @@ pub struct PresetHandler {
     available_presets: Vec<String>,
     preset_manager: Manager,
     selected_preset: Option<String>,
-    baseline: Option<Baseline>,
+    baseline: Option<EditBaseline>,
     /// `is_edited` as of the last `refresh_edited`, for the bar's view.
     edited: bool,
+    /// Refreshes left before a load this handler sent has surely arrived: its messages come
+    /// after the next redraw, so until the rig matches the baseline the mark stays off.
+    load_pending: usize,
     preset_bar: PresetBar,
     looks: ShareLooks,
 }
@@ -110,6 +113,7 @@ impl PresetHandler {
             selected_preset: None,
             baseline: None,
             edited: false,
+            load_pending: 0,
             preset_bar: PresetBar::new(),
             looks: ShareLooks::default(),
         };
@@ -122,7 +126,7 @@ impl PresetHandler {
         self.baseline = name
             .as_deref()
             .and_then(|n| self.preset_manager.get_preset_by_name(n))
-            .map(|p| Baseline::new(p.clone(), true));
+            .map(|p| EditBaseline::new(p.clone(), true));
         self.selected_preset = name;
     }
 
@@ -137,7 +141,21 @@ impl PresetHandler {
         if let Some(baseline) = &mut self.baseline {
             baseline.settle(rig);
         }
-        self.edited = self.is_edited(rig);
+        let differs = self.is_edited(rig);
+        if differs && self.load_pending > 0 {
+            self.load_pending -= 1;
+            self.edited = false;
+        } else {
+            self.load_pending = 0;
+            self.edited = differs;
+        }
+    }
+
+    /// Send `messages` as a load and hold the mark off until they have had their turns.
+    fn send_load(&mut self, messages: Vec<Message>) -> Task<Message> {
+        // One turn for the refresh that ends this update, one per message.
+        self.load_pending = messages.len() + 1;
+        Task::batch(messages.into_iter().map(Task::done))
     }
 
     /// The edited mark the bar shows, as of the last `refresh_edited`.
@@ -206,7 +224,7 @@ impl PresetHandler {
                     self.load_preset_by_name(&preset_name);
 
                     if let Some(preset) = self.get_selected_preset() {
-                        return build_preset_load_tasks(preset);
+                        return self.send_load(preset_load_messages(preset));
                     }
                 }
             }
@@ -248,7 +266,7 @@ impl PresetHandler {
                         .as_ref()
                         .map_or("", |b| b.preset.name.as_str());
                     status.report(StatusKind::Info, fill(tr!(status_reverted), &[name]), None);
-                    return Task::batch(messages.into_iter().map(Task::done));
+                    return self.send_load(messages);
                 }
             }
             PresetMessage::Delete(preset_name) => {
@@ -270,7 +288,7 @@ impl PresetHandler {
                     return Task::none();
                 }
                 if let Some(preset) = self.get_selected_preset() {
-                    return build_preset_load_tasks(preset);
+                    return self.send_load(preset_load_messages(preset));
                 }
 
                 return Task::done(Message::SetStages(Vec::new()));
@@ -399,7 +417,7 @@ impl PresetHandler {
             Ok(()) => {
                 debug!("Saved preset: {name}");
                 self.selected_preset = Some(name.clone());
-                self.baseline = Some(Baseline::new(preset.clone(), false));
+                self.baseline = Some(EditBaseline::new(preset.clone(), false));
                 self.preset_bar.show_save_input(false);
 
                 self.available_presets = preset_names(&self.preset_manager);
@@ -494,10 +512,6 @@ fn rig_snapshot(
         input_filters,
     )
     .with_ir_enabled(!ir_bypassed)
-}
-
-fn build_preset_load_tasks(preset: Preset) -> Task<Message> {
-    Task::batch(preset_load_messages(preset).into_iter().map(Task::done))
 }
 
 /// What loading `preset` sends. A preset without `ir_enabled` leaves the IR switch alone.
