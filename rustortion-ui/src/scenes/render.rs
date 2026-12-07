@@ -266,7 +266,15 @@ pub fn render_element_hovered(
     at: iced::Point,
 ) -> Result<Rendered, Error> {
     install_fonts(FontSet::Embedded)?;
-    rasterise_with(root, size, 1.0, crate::font::EMBEDDED_FONT, theme, Some(at))
+    rasterise_with(
+        root,
+        size,
+        1.0,
+        crate::font::EMBEDDED_FONT,
+        theme,
+        None,
+        Some(at),
+    )
 }
 
 fn rasterise(
@@ -277,7 +285,15 @@ fn rasterise(
     theme: &Theme,
     scrolled_to_end: Option<&'static str>,
 ) -> Result<Rendered, Error> {
-    rasterise_with(root, size, scale, default_font, theme, None)
+    rasterise_with(
+        root,
+        size,
+        scale,
+        default_font,
+        theme,
+        scrolled_to_end,
+        None,
+    )
 }
 
 fn rasterise_with(
@@ -286,6 +302,7 @@ fn rasterise_with(
     scale: f32,
     default_font: Font,
     theme: &Theme,
+    scrolled_to_end: Option<&'static str>,
     hover: Option<iced::Point>,
 ) -> Result<Rendered, Error> {
     let mut renderer = headless(default_font)?;
