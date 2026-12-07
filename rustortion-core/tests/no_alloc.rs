@@ -266,12 +266,52 @@ mod stages {
         // Covers: NoiseGateStage envelope + gate state smoothing.
         run_with_stage(Box::new(NoiseGateStage::new(
             -30.0,
-            10.0,
+            -20.0,
             1.0,
             50.0,
             50.0,
             SAMPLE_RATE_F32,
         )));
+    }
+
+    #[test]
+    fn noise_gate_close_to_mute_and_setters_do_not_allocate() {
+        // Covers: gate open → close, the dB ramp and the mute snap, plus "range"/"release"
+        // setters (powf/exp) applied on the RT thread from handle_messages.
+        let (mut engine, handle, _rx) = plugin_engine(1.0);
+        handle.add_stage(
+            0,
+            Box::new(NoiseGateStage::new(
+                -40.0,
+                -40.0,
+                0.5,
+                0.0,
+                50.0,
+                SAMPLE_RATE_F32,
+            )),
+        );
+        let loud = vec![0.5_f32; BUFFER_SIZE];
+        // −80 dB: below the close threshold, but nonzero so a zero output proves mute.
+        let quiet = vec![1e-4_f32; BUFFER_SIZE];
+        let mut output = vec![0.0_f32; BUFFER_SIZE];
+        engine.process(&quiet, &mut output).unwrap();
+
+        let violations = check_no_alloc(|| {
+            for _ in 0..16 {
+                engine.process(&loud, &mut output).unwrap();
+            }
+            handle.set_parameter(0, "range", -90.0);
+            handle.set_parameter(0, "release", 30.0);
+            // ~50 ms detector decay + 30 ms ramp: 80 blocks of 128 at 48 kHz is ~213 ms.
+            for _ in 0..80 {
+                engine.process(&quiet, &mut output).unwrap();
+            }
+        });
+        assert_eq!(
+            violations, 0,
+            "gate close/setters allocated {violations} time(s) on the RT path"
+        );
+        assert!(output.iter().all(|&s| s == 0.0), "gate did not reach mute");
     }
 
     #[test]
@@ -403,7 +443,7 @@ mod reset {
             Box::new(LevelStage::new(0.5)),
             Box::new(NoiseGateStage::new(
                 -30.0,
-                10.0,
+                -20.0,
                 1.0,
                 50.0,
                 50.0,

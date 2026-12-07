@@ -35,7 +35,7 @@ fn build_chain(sample_rate: f32) -> AmplifierChain {
     )));
     chain.add_stage(Box::new(NoiseGateStage::new(
         -40.0,
-        10.0,
+        -20.0,
         1.0,
         10.0,
         100.0,
