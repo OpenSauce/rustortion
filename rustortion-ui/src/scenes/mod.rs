@@ -402,6 +402,7 @@ pub fn all() -> Vec<Scene> {
             "standalone-midi-captured-rail-800x600",
             dialogs::midi_captured,
         ),
+        dialog("standalone-tuner-rail-800x600", dialogs::tuner),
         Scene::new(
             "standalone-hotkeys-rail-800x600",
             Standalone,

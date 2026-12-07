@@ -2,6 +2,7 @@ pub mod common;
 pub mod hotkey;
 pub mod midi;
 pub mod settings;
+pub mod tuner;
 
 use super::widgets::common::SPACING_NORMAL;
 
