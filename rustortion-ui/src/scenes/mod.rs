@@ -140,7 +140,7 @@ impl Scene {
         self
     }
 
-    /// The app this scene draws. A standalone app first takes one peak-meter poll, as its
+    /// The app this scene draws. An app with a peak meter first takes one poll, as its
     /// subscription would within 20 ms of opening.
     const fn with_prepare(mut self, prepare: fn(&mut SharedApp<SceneBackend>)) -> Self {
         self.prepare = Some(prepare);
@@ -155,7 +155,7 @@ impl Scene {
         };
         let mut app = scene_app(backend);
         app.theme = self.theme;
-        if self.shell == Shell::Standalone {
+        if app.backend.capabilities().has_peak_meter {
             let _ = app.update(Message::PeakMeterUpdate);
         }
         if let Some(prepare) = self.prepare {
