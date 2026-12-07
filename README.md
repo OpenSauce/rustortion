@@ -62,6 +62,14 @@ cargo run --release
 > pw-jack cargo run --release
 > ```
 
+#### Desktop icon (Linux)
+
+To show the Rustortion icon in the taskbar and app menu (needed on Wayland), run this once from the repository directory:
+```bash
+make install-desktop        # or: rustortion --install-desktop
+```
+It writes a desktop entry and icons under `~/.local/share` (or `$XDG_DATA_HOME`). `make uninstall-desktop` (or `rustortion --uninstall-desktop`) removes them.
+
 ### VST3/CLAP Plugin
 
 Rustortion also ships as an audio plugin in two formats: **CLAP** (`Rustortion.clap`) and
