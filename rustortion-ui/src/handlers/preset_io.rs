@@ -408,6 +408,18 @@ mod tests {
         assert_eq!(listed(&list, "Ext").preset.pitch_shift_semitones, 2);
     }
 
+    /// Restores a folder's permissions on drop, so a failed assert cannot strand it (n3).
+    #[cfg(unix)]
+    struct RestorePerms<'a>(&'a Path);
+
+    #[cfg(unix)]
+    impl Drop for RestorePerms<'_> {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+
     /// Review C2: polls during a folder failure report it once and keep the user presets.
     #[cfg(unix)]
     #[test]
@@ -420,17 +432,16 @@ mod tests {
             .result
             .unwrap();
 
+        let guard = RestorePerms(dir.path());
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o000)).unwrap();
-        let unlock = || fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755));
         if fs::read_dir(dir.path()).is_ok() {
-            unlock().unwrap();
             eprintln!("skipped: mode 000 does not block this user (root?)");
             return;
         }
         let first = wait(io.poll()).unwrap();
         let repeats: Vec<Polled> = (0..3).map(|_| wait(io.poll()).unwrap()).collect();
         let scan = wait(io.scan()).unwrap();
-        unlock().unwrap();
+        drop(guard);
 
         assert!(
             matches!(first, Polled::Failed(LibraryError::Scan(_))),

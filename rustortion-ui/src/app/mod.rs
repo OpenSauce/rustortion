@@ -39,6 +39,8 @@ use rustortion_core::preset::InputFilterConfig;
 
 const REBUILD_INTERVAL: Duration = Duration::from_millis(100);
 const PEAK_METER_POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// How often the shared preset folder is checked for changes made elsewhere (PS-4).
+const PRESET_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Result of `SharedApp::update()` — either handled (with a task) or unhandled
 /// (the message is returned so the outer shell can process it).
@@ -279,7 +281,10 @@ impl<B: ParamBackend> SharedApp<B> {
             }
             Message::Preset(msg) => {
                 let selecting = match &msg {
-                    PresetMessage::Select(name) => Some(name.clone()),
+                    PresetMessage::Select(name) => Some((None, name.clone())),
+                    PresetMessage::Pick(preset_ref) => {
+                        Some((Some(preset_ref.clone()), preset_ref.name.clone()))
+                    }
                     _ => None,
                 };
                 let task = self.preset_handler.handle(
@@ -293,12 +298,13 @@ impl<B: ParamBackend> SharedApp<B> {
                     self.input_filter_config,
                 );
                 // TB-18: the description of the preset now selected (not of one a guard refused).
-                if let Some(name) = selecting
+                if let Some((by_ref, name)) = selecting
                     && self.preset_handler.selected_preset_name() == Some(name.as_str())
+                    && by_ref.is_none_or(|r| self.preset_handler.selected_ref() == Some(&r))
                 {
-                    let preset = self.preset_handler.get_preset_by_name(&name);
+                    let preset = self.preset_handler.get_selected_preset();
                     self.status
-                        .describe_preset(preset.and_then(|p| p.description.as_deref()));
+                        .describe_preset(preset.as_ref().and_then(|p| p.description.as_deref()));
                 }
                 // Notify backend of the new preset index for DAW state persistence
                 if let Some(idx) = self.preset_handler.selected_preset_index() {
@@ -379,7 +385,19 @@ impl<B: ParamBackend> SharedApp<B> {
             Subscription::none()
         };
 
-        Subscription::batch(vec![rebuild_sub, peak_meter_sub, keyboard_sub, status_sub])
+        let preset_sub = if self.preset_handler.polls() {
+            time::every(PRESET_POLL_INTERVAL).map(|_| Message::Preset(PresetMessage::Poll))
+        } else {
+            Subscription::none()
+        };
+
+        Subscription::batch(vec![
+            rebuild_sub,
+            peak_meter_sub,
+            keyboard_sub,
+            status_sub,
+            preset_sub,
+        ])
     }
 
     // -- Helpers -------------------------------------------------------------

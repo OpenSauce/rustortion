@@ -20,6 +20,7 @@ use crate::theme::{
     TYPE_BODY, TYPE_META,
 };
 use crate::tr;
+use rustortion_core::preset::PresetRef;
 
 /// TB-3: 180, so the Factory tag fits at 800.
 pub const PRESET_LIST_WIDTH: f32 = 180.0;
@@ -75,18 +76,18 @@ pub struct ShareLooks {
 }
 
 /// A pick-list entry: the closed field shows the name, the open list marks factory presets
-/// (TB-13, F-6). Equal when they name the same preset, whatever they display.
+/// (TB-13, F-6). Equal when they are the same preset, whatever they display.
 #[derive(Debug, Clone)]
 pub struct PresetItem {
-    pub name: String,
+    pub preset_ref: PresetRef,
     pub factory: bool,
     closed: bool,
 }
 
 impl PresetItem {
-    pub const fn new(name: String, factory: bool) -> Self {
+    pub const fn new(preset_ref: PresetRef, factory: bool) -> Self {
         Self {
-            name,
+            preset_ref,
             factory,
             closed: false,
         }
@@ -101,16 +102,17 @@ impl PresetItem {
 
 impl PartialEq for PresetItem {
     fn eq(&self, other: &Self) -> bool {
-        self.name == other.name
+        self.preset_ref == other.preset_ref
     }
 }
 
 impl fmt::Display for PresetItem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = &self.preset_ref.name;
         if self.factory && !self.closed {
-            write!(f, "{} \u{b7} {}", self.name, tr!(factory))
+            write!(f, "{name} \u{b7} {}", tr!(factory))
         } else {
-            f.write_str(&self.name)
+            f.write_str(name)
         }
     }
 }
@@ -118,11 +120,14 @@ impl fmt::Display for PresetItem {
 /// What the bar draws, from the handler's state.
 #[derive(Debug, Clone, Default)]
 pub struct BarModel {
-    pub presets: Vec<String>,
-    pub selected: Option<String>,
+    /// In display order (TB-13).
+    pub presets: Vec<PresetRef>,
+    pub selected: Option<PresetRef>,
     /// The neighbours `‹` and `›` select; `None` disables them (TB-4).
-    pub prev: Option<String>,
-    pub next: Option<String>,
+    pub prev: Option<PresetRef>,
+    pub next: Option<PresetRef>,
+    /// Picks send `Pick(ref)` (shared library, m5); otherwise `Select(name)`, as before.
+    pub by_ref: bool,
     /// Without storage the three save words are absent (TB-20, row A6).
     pub manages_presets: bool,
     pub looks: ShareLooks,
@@ -424,11 +429,15 @@ impl PresetBar {
     /// The bar's left group: ‹ list ›, then the words, the name field or a prompt (TB-2).
     pub fn view(&self, model: BarModel) -> Element<'static, Message> {
         let locked = self.prompt.is_some();
-        let select = |target: Option<String>| {
-            target
-                .filter(|_| !locked)
-                .map(|name| Message::from(PresetMessage::Select(name)))
+        let by_ref = model.by_ref;
+        let pick = move |preset_ref: PresetRef| -> Message {
+            if by_ref {
+                PresetMessage::Pick(preset_ref).into()
+            } else {
+                PresetMessage::Select(preset_ref.name).into()
+            }
         };
+        let select = |target: Option<PresetRef>| target.filter(|_| !locked).map(pick);
         let prev = hint(
             target_button(PREV_GLYPH, select(model.prev.clone()), theme::icon_button),
             HintKey::Named("prev_preset"),
@@ -440,28 +449,28 @@ impl PresetBar {
             tr!(next_preset),
         );
 
+        let selected_name = model.selected.as_ref().map(|r| r.name.as_str());
         let list: Element<'static, Message> = if locked {
-            locked_list(model.selected.as_deref(), model.edited)
+            locked_list(selected_name, model.edited)
         } else {
-            let factory =
-                |name: &str| model.looks.factory && model.selected.as_deref() == Some(name);
+            let factory = |r: &PresetRef| model.looks.factory && model.selected.as_ref() == Some(r);
             let items: Vec<PresetItem> = model
                 .presets
                 .iter()
-                .map(|name| PresetItem::new(name.clone(), factory(name)))
+                .map(|r| PresetItem::new(r.clone(), factory(r)))
                 .collect();
             let selected = model
                 .selected
                 .clone()
-                .map(|name| PresetItem::new(name, model.looks.factory).closed());
-            let list = styled_pick_list(items, selected, |item: PresetItem| {
-                PresetMessage::Select(item.name).into()
+                .map(|r| PresetItem::new(r, model.looks.factory).closed());
+            let list = styled_pick_list(items, selected, move |item: PresetItem| {
+                pick(item.preset_ref)
             })
             .placeholder(tr!(select_preset))
             .font(HEAD_FONT)
             .width(PRESET_LIST_WIDTH);
-            match model.selected.clone().filter(|_| model.edited) {
-                Some(name) => stack![list, edited_mark(name)].into(),
+            match selected_name.filter(|_| model.edited) {
+                Some(name) => stack![list, edited_mark(name.to_owned())].into(),
                 None => list.into(),
             }
         };
@@ -496,7 +505,7 @@ impl PresetBar {
                 .selected
                 .clone()
                 .filter(|_| model.can_delete())
-                .map(|name| PresetMessage::Gui(PresetGuiMessage::AskDelete(name)).into());
+                .map(|r| PresetMessage::Gui(PresetGuiMessage::AskDelete(r.name)).into());
             words = words
                 .push(word(tr!(save_as), save_as, theme::text_button, None))
                 .push(word(
@@ -803,26 +812,35 @@ mod tests {
     #[test]
     fn a_factory_item_is_marked_in_the_list_only() {
         crate::i18n::set_language(crate::i18n::Language::English);
-        let item = PresetItem::new("Clean".into(), true);
+        let item = PresetItem::new(PresetRef::factory("Clean"), true);
         assert_eq!(item.to_string(), "Clean \u{b7} Factory");
         assert_eq!(item.clone().closed().to_string(), "Clean");
         assert_eq!(item.clone().closed(), item);
         assert_eq!(
-            PresetItem::new("Clean".into(), false),
+            PresetItem::new(PresetRef::factory("Clean"), false),
             item,
             "the reference only"
         );
-        assert_ne!(PresetItem::new("Lead".into(), true), item);
-        assert_eq!(PresetItem::new("Lead".into(), false).to_string(), "Lead");
+        assert_ne!(PresetItem::new(PresetRef::factory("Lead"), true), item);
+        assert_ne!(
+            PresetItem::new(PresetRef::user("Clean"), true),
+            item,
+            "a user preset of the same name (m5)"
+        );
+        assert_eq!(
+            PresetItem::new(PresetRef::user("Lead"), false).to_string(),
+            "Lead"
+        );
     }
 
     /// An edited user preset, `Clean`, under `looks`.
     fn model(looks: ShareLooks) -> BarModel {
         BarModel {
-            presets: vec!["Clean".into(), "Lead".into()],
-            selected: Some("Clean".into()),
+            presets: vec![PresetRef::user("Clean"), PresetRef::user("Lead")],
+            selected: Some(PresetRef::user("Clean")),
             prev: None,
-            next: Some("Lead".into()),
+            next: Some(PresetRef::user("Lead")),
+            by_ref: false,
             manages_presets: true,
             looks,
             edited: true,
@@ -945,8 +963,8 @@ mod tests {
             ))
             .expect("headless tiny-skia renderer");
             let root = bar.view(BarModel {
-                presets: vec!["Clean".into()],
-                selected: Some("Clean".into()),
+                presets: vec![PresetRef::user("Clean")],
+                selected: Some(PresetRef::user("Clean")),
                 manages_presets: true,
                 ..BarModel::default()
             });

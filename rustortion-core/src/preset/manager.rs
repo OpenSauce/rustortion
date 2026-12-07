@@ -1401,6 +1401,45 @@ mod tests {
         );
     }
 
+    /// Restores a folder's permissions on drop, so a failed assert cannot strand it.
+    #[cfg(unix)]
+    struct RestorePerms<'a>(&'a Path);
+
+    #[cfg(unix)]
+    impl Drop for RestorePerms<'_> {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    /// PS-3 re-review n1: an unreadable folder fails the reload and keeps the last good list.
+    #[cfg(unix)]
+    #[test]
+    fn reload_presets_keeps_the_list_on_read_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = Manager::new(dir.path()).unwrap();
+        manager
+            .save_preset(&preset_named("Lead"), SaveMode::New)
+            .unwrap();
+
+        let guard = RestorePerms(dir.path());
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(dir.path()).is_ok() {
+            eprintln!("skipped: mode 000 does not block this user (root?)");
+            return;
+        }
+        assert!(manager.reload_presets().is_err());
+        drop(guard);
+
+        assert!(manager.preset_exists("Lead"), "the list was cleared");
+        assert!(
+            manager.baseline("Lead").is_some(),
+            "the path map was cleared"
+        );
+    }
+
     #[test]
     fn delete_of_missing_file_is_ok() {
         let dir = tempfile::tempdir().unwrap();

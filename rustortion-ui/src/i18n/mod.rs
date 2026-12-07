@@ -400,6 +400,9 @@ pub struct Translations {
     pub status_save_failed: &'static str,
     pub status_delete_failed: &'static str,
     pub status_changed_elsewhere: &'static str,
+    pub status_name_taken: &'static str,
+    pub status_folder_unreadable: &'static str,
+    pub status_preset_io_stopped: &'static str,
     pub status_removed: &'static str,
     pub status_reverted: &'static str,
     pub status_recorded: &'static str,
@@ -730,6 +733,9 @@ pub static EN: Translations = Translations {
     status_save_failed: "Could not save '{}': {}",
     status_delete_failed: "Could not delete '{}': {}",
     status_changed_elsewhere: "'{}' was changed in another window.",
+    status_name_taken: "'{}' was just saved in another window.",
+    status_folder_unreadable: "Could not read the preset folder: {}",
+    status_preset_io_stopped: "Presets can no longer be saved or deleted. Restart Rustortion.",
     status_removed: "Removed {}",
     status_reverted: "Reverted to '{}'",
     status_recorded: "Recorded {} to {}",
@@ -1051,6 +1057,9 @@ pub static ZH_CN: Translations = Translations {
     status_save_failed: "无法保存 '{}'：{}",
     status_delete_failed: "无法删除 '{}'：{}",
     status_changed_elsewhere: "'{}' 已在另一个窗口中被更改。",
+    status_name_taken: "'{}' 刚刚在另一个窗口中被保存。",
+    status_folder_unreadable: "无法读取预设文件夹：{}",
+    status_preset_io_stopped: "预设已无法保存或删除，请重启 Rustortion。",
     status_removed: "已移除 {}",
     status_reverted: "已还原为 '{}'",
     status_recorded: "已录制 {}，保存到 {}",
@@ -1271,6 +1280,31 @@ mod tests {
             assert_eq!((get(&EN), get(&ZH_CN)), (en, zh));
         }
         assert_eq!((EN.record_button, ZH_CN.record_button), ("Record", "录音"));
+    }
+
+    /// PS-4 Q3: the three failure lines §L has no text for.
+    #[test]
+    fn preset_store_failure_keys() {
+        let keys: [(Getter, &str, &str); 3] = [
+            (
+                |t| t.status_name_taken,
+                "'{}' was just saved in another window.",
+                "'{}' 刚刚在另一个窗口中被保存。",
+            ),
+            (
+                |t| t.status_folder_unreadable,
+                "Could not read the preset folder: {}",
+                "无法读取预设文件夹：{}",
+            ),
+            (
+                |t| t.status_preset_io_stopped,
+                "Presets can no longer be saved or deleted. Restart Rustortion.",
+                "预设已无法保存或删除，请重启 Rustortion。",
+            ),
+        ];
+        for (get, en, zh) in keys {
+            assert_eq!((get(&EN), get(&ZH_CN)), (en, zh));
+        }
     }
 
     #[test]
