@@ -1,10 +1,26 @@
 use iced::Task;
-use iced::keyboard::Key;
 use iced::keyboard::key::Named;
+use iced::keyboard::{Key, Modifiers};
+use log::warn;
 
 use super::{SharedApp, UpdateResult};
 use crate::backend::ParamBackend;
+use crate::components::status_slot::StatusKind;
+use crate::hotkey;
+use crate::i18n::fill;
 use crate::messages::{HotkeyMessage, Message, PresetGuiMessage, PresetMessage, StatusMessage};
+use crate::tr;
+
+/// Ctrl/Cmd+Z is Undo, Ctrl/Cmd+Shift+Z Redo (UN-1).
+pub fn history_key(key: &Key, modifiers: Modifiers) -> Option<Message> {
+    hotkey::is_reserved(key, modifiers).then(|| {
+        if modifiers.shift() {
+            Message::Redo
+        } else {
+            Message::Undo
+        }
+    })
+}
 
 impl<B: ParamBackend> SharedApp<B> {
     pub(super) fn handle_hotkey(&mut self, msg: HotkeyMessage) -> UpdateResult {
@@ -45,6 +61,38 @@ impl<B: ParamBackend> SharedApp<B> {
         }
 
         UpdateResult::Handled(Task::none())
+    }
+
+    /// The standalone's undo keys (the plugin has the glyphs only: hosts take those keys).
+    /// None while the name field, a prompt, the sheet or the hotkey sheet has the keys.
+    pub fn history_key_message(&self, key: &Key, modifiers: Modifiers) -> Option<Message> {
+        let busy = self.show_settings
+            || self.hotkey_handler.is_visible()
+            || self.preset_handler.is_save_input_visible()
+            || self.preset_handler.is_prompt_visible();
+        if busy {
+            return None;
+        }
+        history_key(key, modifiers)
+    }
+
+    /// Say once that hotkeys on Undo's keys were dropped as the settings loaded (UN-1, SS-2).
+    /// Returns whether any were, so the shell can save the settings without them.
+    pub fn report_reserved_hotkeys(&mut self) -> bool {
+        let dropped = self.hotkey_handler.take_dropped();
+        if dropped.is_empty() {
+            return false;
+        }
+        for mapping in &dropped {
+            warn!(
+                "Hotkey {} for '{}' removed: the keys are now Undo / Redo",
+                mapping.description, mapping.preset_name
+            );
+        }
+        let keys: Vec<&str> = dropped.iter().map(|m| m.description.as_str()).collect();
+        let line = fill(tr!(status_hotkey_reserved), &[&keys.join(", ")]);
+        self.status.report(StatusKind::Warning, line, None);
+        true
     }
 
     /// Esc does what the topmost Close or Cancel does; with nothing open it does nothing.

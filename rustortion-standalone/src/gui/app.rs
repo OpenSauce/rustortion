@@ -199,7 +199,15 @@ impl AmplifierApp {
             show_settings: false,
             status: rustortion_ui::components::status_slot::StatusSlot::default(),
             gate_meters: rustortion_ui::app::gate_meters::GateMeters::default(),
+            history: rustortion_ui::history::HistoryHandle::default(),
         };
+        // UN-1: before the preset lines, so an error from those outranks it (SS-3).
+        if shared.report_reserved_hotkeys() {
+            settings.hotkeys = shared.hotkey_handler.settings().clone();
+            if let Err(e) = settings.save() {
+                error!("Failed to save settings: {e}");
+            }
+        }
         report_preset_setup(
             &mut shared.status,
             &migration,
@@ -295,7 +303,7 @@ impl AmplifierApp {
 
         let deleted_preset = deleted_by(&message);
 
-        if let Message::KeyPressed(key, _) = &message {
+        if let Message::KeyPressed(key, modifiers) = &message {
             match route_key(
                 key,
                 self.topmost_own_sheet(),
@@ -304,9 +312,17 @@ impl AmplifierApp {
             ) {
                 KeyRoute::Own(close) => return self.update(close),
                 KeyRoute::Blocked => return Task::none(),
-                KeyRoute::Shared => {}
+                KeyRoute::Shared => {
+                    // UN-1: Ctrl/Cmd+Z and Ctrl/Cmd+Shift+Z, in the standalone only.
+                    if let Some(step) = self.shared.history_key_message(key, *modifiers) {
+                        return self.update(step);
+                    }
+                }
             }
         }
+
+        // An undo or redo puts the IR switch back without an `IrBypassed` message.
+        let travels = matches!(message, Message::Undo | Message::Redo);
 
         // Handle SetStages with collapse state restoration from settings
         if let Message::SetStages(ref stages) = message
@@ -335,6 +351,12 @@ impl AmplifierApp {
         }
 
         if needs_ir_bypass_persist && let Some(bypassed) = ir_bypassed_value {
+            self.settings.ir_bypassed = bypassed;
+            self.save_settings();
+        }
+
+        let bypassed = self.shared.ir_cabinet_control.is_bypassed();
+        if travels && self.settings.ir_bypassed != bypassed {
             self.settings.ir_bypassed = bypassed;
             self.save_settings();
         }
@@ -989,6 +1011,7 @@ mod tests {
             show_settings: false,
             status: rustortion_ui::components::status_slot::StatusSlot::default(),
             gate_meters: rustortion_ui::app::gate_meters::GateMeters::default(),
+            history: rustortion_ui::history::HistoryHandle::default(),
         }
     }
 

@@ -785,6 +785,28 @@ fn prev_and_next_select_the_neighbours_and_stop_at_the_ends() {
     }
 }
 
+/// UN-1: ↩ (519) and ↪ (543) send nothing while off and Undo / Redo while on.
+#[test]
+fn the_history_glyphs_act_only_when_on() {
+    let history = |messages: &[Message]| -> Vec<String> {
+        messages
+            .iter()
+            .filter(|m| matches!(m, Message::Undo | Message::Redo))
+            .map(|m| format!("{m:?}"))
+            .collect()
+    };
+    for x in [519.0, 543.0] {
+        let sent = bar_click("standalone-bar-rest-rail-800x600", x);
+        assert!(history(&sent).is_empty(), "x {x}: {sent:?}");
+    }
+    let both = "standalone-bar-undo-redo-rail-800x600";
+    assert_eq!(history(&bar_click(both, 519.0)), ["Undo"]);
+    assert_eq!(history(&bar_click(both, 543.0)), ["Redo"]);
+    let redo_only = "standalone-bar-redo-rail-800x600";
+    assert!(history(&bar_click(redo_only, 519.0)).is_empty());
+    assert_eq!(history(&bar_click(redo_only, 543.0)), ["Redo"]);
+}
+
 #[test]
 fn disabled_words_never_act_but_give_their_hint() {
     // TB-5: Revert, ↩ and ↪ are off; Delete on a file deleted elsewhere, and Save As...

@@ -307,6 +307,8 @@ pub fn startup(
         show_settings: false,
         status: rustortion_ui::components::status_slot::StatusSlot::default(),
         gate_meters: rustortion_ui::app::gate_meters::GateMeters::default(),
+        // The editor holds the history until RL-3d3 moves it into `SharedState`.
+        history: rustortion_ui::history::HistoryHandle::default(),
     }
 }
 

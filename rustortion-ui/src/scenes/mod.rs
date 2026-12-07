@@ -768,7 +768,60 @@ fn bar_scenes() -> Vec<Scene> {
             edit(app);
             send_gui(app, PresetGuiMessage::AskDelete(SCENE_PRESET.into()));
         }),
+        // UN-1: the history glyphs: only ↪ (an edit undone), both (two edits, one undone).
+        bar("standalone-bar-redo-rail-800x600", |app| {
+            edit(app);
+            let _ = app.update(Message::Undo);
+        }),
+        bar("standalone-bar-undo-redo-rail-800x600", undo_and_redo),
+        Scene::new(
+            "plugin-bar-undo-redo-rail-900x700",
+            Shell::Plugin,
+            (900.0, 700.0),
+            || tab(Tab::Amp),
+        )
+        .with_theme(ColorTheme::Rail)
+        .with_prepare(undo_and_redo),
+        // UN-6: the pointer on ↩: the hint names the step.
+        bar("standalone-bar-undo-hint-rail-800x600", |app| {
+            let _ = app.update(scene_bass(1.4));
+            point_at_undo(app);
+        }),
+        // AM-6, TB-10: result lines carrying `Undo` (SS-6).
+        bar("standalone-status-removed-undo-rail-800x600", |app| {
+            let _ = app.update(Message::RemoveStage(SCENE_TONE_STACK));
+        }),
+        bar("standalone-status-edits-kept-rail-800x600", |app| {
+            edit(app);
+            send_preset(app, PresetMessage::Select("Scene Lead".into()));
+        }),
     ]
+}
+
+/// The scene chain's Tone Stack (`Tone Stack 4`).
+const SCENE_TONE_STACK: usize = 3;
+
+const fn scene_bass(value: f32) -> Message {
+    Message::Stage(
+        SCENE_TONE_STACK,
+        StageMessage::ToneStack(crate::stages::ToneStackMessage::BassChanged(value)),
+    )
+}
+
+/// Two steps, the second undone: both glyphs act.
+fn undo_and_redo(app: &mut SharedApp<SceneBackend>) {
+    edit(app);
+    let _ = app.update(Message::PitchShiftChanged(-2));
+    let _ = app.update(Message::Undo);
+}
+
+/// The pointer entered ↩, whose hint is the step it would take.
+fn point_at_undo(app: &mut SharedApp<SceneBackend>) {
+    let step = app.history.names().undo;
+    let _ = app.update(Message::Status(StatusMessage::Hint {
+        key: HintKey::Named(crate::components::preset_bar::UNDO_HINT),
+        text: crate::history::hint_text(true, step.as_deref()).into(),
+    }));
 }
 
 /// The edited scenes' one change: the IR level, which the AMP tab does not show, so only the
@@ -799,6 +852,13 @@ pub fn zh_cn() -> Vec<Scene> {
             looks(app, |l| l.gone = true);
         }),
         zh("standalone-bar-zh-edited-rail-800x600", edit),
+        zh("standalone-bar-zh-undo-hint-rail-800x600", |app| {
+            let _ = app.update(scene_bass(1.4));
+            point_at_undo(app);
+        }),
+        zh("standalone-status-zh-removed-undo-rail-800x600", |app| {
+            let _ = app.update(Message::RemoveStage(SCENE_TONE_STACK));
+        }),
         zh("standalone-gate-zh-rail-800x600", |app| {
             point_at_dot(app);
             gate_reads(app, GATE_CLOSED);
@@ -1055,6 +1115,7 @@ fn scene_app(backend: SceneBackend) -> SharedApp<SceneBackend> {
         show_settings: false,
         status: StatusSlot::default(),
         gate_meters: GateMeters::default(),
+        history: crate::history::HistoryHandle::default(),
     }
 }
 

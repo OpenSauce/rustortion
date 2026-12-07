@@ -13,6 +13,7 @@ use crate::components::widgets::common::{
     TEXT_BUTTON_PADDING, hint, styled_pick_list, target_button,
 };
 use crate::font::{EMBEDDED_FONT, HEAD_FONT};
+use crate::history;
 use crate::i18n::fill;
 use crate::messages::{Message, PresetGuiMessage, PresetMessage};
 use crate::theme::{
@@ -44,6 +45,9 @@ const PREV_GLYPH: &str = "\u{2039}";
 const NEXT_GLYPH: &str = "\u{203a}";
 const UNDO_GLYPH: &str = "\u{21a9}";
 const REDO_GLYPH: &str = "\u{21aa}";
+/// The glyphs' hint keys; the app re-words a hint still up after an undo or redo.
+pub const UNDO_HINT: &str = "undo";
+pub const REDO_HINT: &str = "redo";
 /// The pick list's handle (`styled_pick_list`).
 const HANDLE_GLYPH: &str = "\u{2304}";
 /// TB-8: the edited mark after the name; only the `*` takes a colour.
@@ -91,6 +95,13 @@ impl fmt::Display for PresetItem {
     }
 }
 
+/// The steps `↩` and `↪` would take (UN-1, UN-6); `None` disables the glyph.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StepNames {
+    pub undo: Option<String>,
+    pub redo: Option<String>,
+}
+
 /// What the bar draws, from the handler's state.
 #[derive(Debug, Clone, Default)]
 pub struct BarModel {
@@ -107,6 +118,8 @@ pub struct BarModel {
     pub looks: ShareLooks,
     /// The rig differs from the selected preset as loaded or last saved (TB-8, UN-7).
     pub edited: bool,
+    /// The history's next steps, passed in by the app (RL-3d2).
+    pub steps: StepNames,
 }
 
 impl BarModel {
@@ -136,6 +149,15 @@ impl BarModel {
 
     fn delete_hint(&self) -> Option<&'static str> {
         self.looks.gone.then(|| tr!(hint_gone_no_delete))
+    }
+
+    /// What `↩` sends: nothing with no step to take (UN-1).
+    fn undo_message(&self) -> Option<Message> {
+        self.steps.undo.as_ref().map(|_| Message::Undo)
+    }
+
+    fn redo_message(&self) -> Option<Message> {
+        self.steps.redo.as_ref().map(|_| Message::Redo)
     }
 }
 
@@ -480,7 +502,7 @@ impl PresetBar {
                     model.delete_hint().map(|h| ("delete", h)),
                 ));
         }
-        // Revert works without storage too (TB-20); the history glyphs wait for RL-3d2.
+        // Revert works without storage too (TB-20).
         let revert = model.can_revert().then(|| PresetMessage::Revert.into());
         words = words.push(word(
             tr!(revert),
@@ -488,9 +510,19 @@ impl PresetBar {
             theme::text_button,
             Some(("revert", tr!(hint_nothing_to_revert))),
         ));
+        // UN-1, UN-6: the hint names the step each glyph would take.
+        let steps = &model.steps;
         let history = row![
-            target_button(UNDO_GLYPH, None, theme::icon_button),
-            target_button(REDO_GLYPH, None, theme::icon_button),
+            hint(
+                target_button(UNDO_GLYPH, model.undo_message(), theme::icon_button),
+                HintKey::Named(UNDO_HINT),
+                history::hint_text(true, steps.undo.as_deref()),
+            ),
+            hint(
+                target_button(REDO_GLYPH, model.redo_message(), theme::icon_button),
+                HintKey::Named(REDO_HINT),
+                history::hint_text(false, steps.redo.as_deref()),
+            ),
         ];
 
         out.push(gap(WORDS_LEAD))
@@ -800,6 +832,7 @@ mod tests {
             manages_presets: true,
             looks,
             edited: true,
+            steps: StepNames::default(),
         }
     }
 
@@ -831,6 +864,31 @@ mod tests {
             ..edited
         };
         assert!(!none.can_revert() && !none.can_update());
+    }
+
+    /// UN-1: a glyph with no step to take sends nothing.
+    #[test]
+    fn the_history_glyphs_act_only_with_a_step() {
+        let none = model(ShareLooks::default());
+        assert!(none.undo_message().is_none() && none.redo_message().is_none());
+        let undo_only = BarModel {
+            steps: StepNames {
+                undo: Some("Cabinet IR".into()),
+                redo: None,
+            },
+            ..none.clone()
+        };
+        assert!(matches!(undo_only.undo_message(), Some(Message::Undo)));
+        assert!(undo_only.redo_message().is_none());
+        let redo_only = BarModel {
+            steps: StepNames {
+                undo: None,
+                redo: Some("Cabinet IR".into()),
+            },
+            ..none
+        };
+        assert!(redo_only.undo_message().is_none());
+        assert!(matches!(redo_only.redo_message(), Some(Message::Redo)));
     }
 
     /// TB-5, TB-5a, TB-15a: which words act under each PS-SHARE state.

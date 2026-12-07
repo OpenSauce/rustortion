@@ -52,8 +52,9 @@ impl<B: ParamBackend> SharedApp<B> {
                 &self.stages[idx],
                 StageConfig::Nam(cfg) if cfg.model_name.as_deref() == Some(key.as_str())
             );
+            // `apply`, not `update`: the click is the step (UN-2), not this message.
             if !already_loaded {
-                self.update(Message::Stage(
+                self.apply(Message::Stage(
                     idx,
                     StageMessage::Nam(NamMessage::ModelSelected(key)),
                 ));

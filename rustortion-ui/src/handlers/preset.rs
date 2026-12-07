@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use crate::app::SharedApp;
 use crate::backend::ParamBackend;
-use crate::components::preset_bar::{BarModel, PresetBar, Prompt, ShareLooks};
-use crate::components::status_slot::{StatusKind, StatusSlot};
+use crate::components::preset_bar::{BarModel, PresetBar, Prompt, ShareLooks, StepNames};
+use crate::components::status_slot::{StatusAction, StatusKind, StatusSlot};
 use crate::handlers::preset_io::{IoError, Polled, PresetIo, Reply};
 use crate::i18n::fill;
 use crate::messages::{
@@ -35,6 +35,7 @@ pub type StoreFuture = Pin<Box<dyn Future<Output = PresetMessage> + Send>>;
 
 /// The selected preset as this window loaded or last saved it (UN-7): a copy, never re-read
 /// from disk and never moved by a rescan.
+#[derive(Clone)]
 struct EditBaseline {
     preset: Preset,
     /// `preset.stages` serialised once (`StageConfig` has no `PartialEq`).
@@ -133,6 +134,19 @@ enum Doing<'a> {
     Saving(&'a str),
     Deleting(&'a str),
     Polling,
+}
+
+/// The selection and its baseline, as an undo step keeps them (UN-2).
+#[derive(Clone)]
+pub struct PresetSelection {
+    selected: Option<PresetRef>,
+    baseline: Option<EditBaseline>,
+}
+
+impl PresetSelection {
+    pub const fn selected(&self) -> Option<&PresetRef> {
+        self.selected.as_ref()
+    }
 }
 
 pub struct PresetHandler {
@@ -294,6 +308,36 @@ impl PresetHandler {
         Task::batch(messages.into_iter().map(Task::done))
     }
 
+    /// A load this handler sent has not had all its turns: its messages are not edits.
+    pub const fn load_in_flight(&self) -> bool {
+        self.load_pending > 0
+    }
+
+    /// The selection and its baseline, for an undo step (UN-2).
+    pub fn selection(&self) -> PresetSelection {
+        PresetSelection {
+            selected: self.selected.clone(),
+            baseline: self.baseline.clone(),
+        }
+    }
+
+    /// Go back to `selection` (undo or redo), the rig already put back. The same preset keeps
+    /// the baseline it has now, which a save may have moved. Returns whether the selection moved.
+    pub fn restore_selection(
+        &mut self,
+        selection: PresetSelection,
+        status: &mut StatusSlot,
+    ) -> bool {
+        self.load_pending = 0;
+        if selection.selected == self.selected {
+            return false;
+        }
+        self.selected = selection.selected;
+        self.baseline = selection.baseline;
+        self.forget_gone(status);
+        true
+    }
+
     /// The edited mark the bar shows, as of the last `refresh_edited`.
     pub const fn shows_edited(&self) -> bool {
         self.edited
@@ -412,7 +456,10 @@ impl PresetHandler {
                         .baseline
                         .as_ref()
                         .map_or("", |b| b.preset.name.as_str());
-                    status.report(StatusKind::Info, fill(tr!(status_reverted), &[name]), None);
+                    // TB-9: one undoable step.
+                    let undo = StatusAction::new(tr!(undo), Message::Undo);
+                    let line = fill(tr!(status_reverted), &[name]);
+                    status.report(StatusKind::Info, line, Some(undo));
                     return (self.send_load(messages), None);
                 }
             }
@@ -731,7 +778,8 @@ impl PresetHandler {
         }
     }
 
-    pub fn view(&self, manages_presets: bool) -> Element<'static, Message> {
+    /// The bar; `steps` are the history's, which the app holds.
+    pub fn view(&self, manages_presets: bool, steps: StepNames) -> Element<'static, Message> {
         let (prev, next) = self.neighbours();
         self.preset_bar.view(BarModel {
             presets: self.refs.clone(),
@@ -742,6 +790,7 @@ impl PresetHandler {
             manages_presets,
             looks: self.share_looks(),
             edited: self.edited,
+            steps,
         })
     }
 

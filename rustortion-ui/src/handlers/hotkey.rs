@@ -4,20 +4,30 @@ use iced::keyboard::{Key, Modifiers};
 use log::debug;
 
 use crate::components::dialogs::hotkey::HotkeyDialog;
-use crate::hotkey::HotkeySettings;
+use crate::hotkey::{self, HotkeyMapping, HotkeySettings};
 use crate::messages::{HotkeyMessage, Message};
 
 pub struct HotkeyHandler {
     dialog: HotkeyDialog,
     settings: HotkeySettings,
+    /// Mappings on Undo's keys, dropped as the settings loaded, not yet reported (UN-1).
+    dropped: Vec<HotkeyMapping>,
 }
 
 impl HotkeyHandler {
-    pub const fn new(settings: HotkeySettings) -> Self {
+    /// A mapping on Undo's or Redo's keys is dropped here; [`Self::take_dropped`] has it.
+    pub fn new(mut settings: HotkeySettings) -> Self {
+        let dropped = settings.drop_reserved();
         Self {
             dialog: HotkeyDialog::new(),
             settings,
+            dropped,
         }
+    }
+
+    /// The mappings `new` dropped, once.
+    pub fn take_dropped(&mut self) -> Vec<HotkeyMapping> {
+        std::mem::take(&mut self.dropped)
     }
 
     pub fn open(&mut self, presets: Vec<String>) {
@@ -55,7 +65,12 @@ impl HotkeyHandler {
         Task::none()
     }
 
+    /// The capture sheet refuses Undo's and Redo's keys and keeps waiting (UN-1).
     pub fn on_key_input(&mut self, key: &Key, modifiers: Modifiers) {
+        if hotkey::is_reserved(key, modifiers) {
+            debug!("Hotkey capture refused: the keys are Undo / Redo");
+            return;
+        }
         self.dialog.on_key_input(key, modifiers);
     }
 

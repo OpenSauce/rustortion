@@ -15,6 +15,7 @@ use crate::messages::{
 use crate::theme;
 
 mod gate;
+mod undo;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Call {
@@ -142,6 +143,7 @@ fn app(stages: Vec<StageConfig>) -> SharedApp<MockBackend> {
         show_settings: false,
         status: StatusSlot::default(),
         gate_meters: GateMeters::default(),
+        history: crate::history::HistoryHandle::default(),
     }
 }
 
