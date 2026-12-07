@@ -34,6 +34,7 @@ use rustortion_ui::font::{EMBEDDED_FONT, EMBEDDED_FONT_BYTES, ICON_FONT_BYTES};
 use rustortion_ui::handlers::hotkey::HotkeyHandler;
 use rustortion_ui::handlers::preset::{PresetHandler, report_preset_setup};
 use rustortion_ui::handlers::preset_io::PresetIo;
+use rustortion_ui::history::{HistoryHandle, UNDO_LINE};
 use rustortion_ui::hotkey::HotkeySettings;
 use rustortion_ui::messages::{Message, PresetMessage, StoreOp};
 use rustortion_ui::stages::StageType;
@@ -384,9 +385,11 @@ pub fn presets_ready(
             if let Some(target) = &target {
                 app.preset_handler.show_selected(target);
             }
-            // C1: interim steps hold the embedded list's refs and baselines.
-            app.history.clear();
-            app.status.withdraw(rustortion_ui::history::UNDO_LINE);
+            // C1: interim steps hold the embedded list's refs and baselines; earlier
+            // windows' steps stay (RL-3d3).
+            if app.history.drop_since(app.backend.opened_at()) {
+                app.status.withdraw(UNDO_LINE);
+            }
             app.backend.set_manages_presets(true);
             app.refresh_edited();
             seed_failure
@@ -397,6 +400,53 @@ pub fn presets_ready(
         && !failure_shown.swap(true, Ordering::AcqRel)
     {
         report_preset_setup(&mut app.status, &MigrationReport::default(), Some(&why));
+    }
+}
+
+// -- Undo history (RL-3d3) ---------------------------------------------------------
+
+/// The instance's undo history, shared by every editor window it opens (UN-5). Stamped with
+/// the host state load and host preset pick its steps came after.
+#[derive(Default)]
+pub struct InstanceHistory {
+    handle: HistoryHandle,
+    /// `chain_state` generation and host pick count when the steps began.
+    stamp: Mutex<(u64, u64)>,
+}
+
+impl SharedState {
+    /// The history's stamp lock, which every `SharedState` path to the history takes.
+    pub(crate) fn lock_undo(&self) -> std::sync::MutexGuard<'_, (u64, u64)> {
+        self.undo
+            .stamp
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The instance's history (UN-5).
+    pub(crate) fn undo_history(&self) -> HistoryHandle {
+        let stamp = self.lock_undo();
+        let handle = self.undo.handle.clone();
+        drop(stamp);
+        handle
+    }
+
+    /// Empty the history if the host loaded a state or picked a preset since its steps
+    /// began (UN-8). True if it did. Automation moves neither count.
+    fn follow_host_replacements(&self, params: &RustortionParams) -> bool {
+        let now = (
+            params.chain_state.generation(),
+            self.host_picks.load(Ordering::Acquire),
+        );
+        let mut stamp = self.lock_undo();
+        if *stamp == now {
+            return false;
+        }
+        *stamp = now;
+        // Under the stamp lock, so a second follower never sees the new stamp first.
+        self.undo.handle.clear();
+        drop(stamp);
+        true
     }
 }
 
@@ -566,6 +616,8 @@ pub fn startup(
     let ir_bypassed = params.ir_bypass.value();
     let ir_gain = params.ir_gain.value();
 
+    // A host load or pick while no window was open empties the history before this one shows it.
+    shared_state.follow_host_replacements(params);
     let backend = PluginBackend::new(params.clone(), gui_context, shared_state.clone());
 
     let available_irs = backend.get_available_irs();
@@ -650,8 +702,7 @@ pub fn startup(
         show_settings: false,
         status: rustortion_ui::components::status_slot::StatusSlot::default(),
         gate_meters: rustortion_ui::app::gate_meters::GateMeters::default(),
-        // The editor holds the history until RL-3d3 moves it into `SharedState`.
-        history: rustortion_ui::history::HistoryHandle::default(),
+        history: shared_state.undo_history(),
     }
 }
 
@@ -671,6 +722,10 @@ fn filters_match(a: &InputFilterConfig, b: &InputFilterConfig) -> bool {
 pub fn host_sync(app: &mut SharedApp<PluginBackend>, now: Instant) {
     let params = app.backend.params().clone();
     let shared = app.backend.shared_state().clone();
+    // A host preset pick or state restore replaced the rig: undo never reaches across it.
+    if shared.follow_host_replacements(&params) {
+        app.status.withdraw(UNDO_LINE);
+    }
     let generation = params.chain_state.generation();
     if app
         .backend
