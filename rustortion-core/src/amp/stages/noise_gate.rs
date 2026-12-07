@@ -28,6 +28,8 @@ pub struct NoiseGateStage {
     hold_ms: f32,
     release_ms: f32,
     sample_rate: f32,
+    /// Detector reads the chain's input (`process_block_keyed`) instead of the gated signal.
+    key_from_input: bool,
 
     envelope: EnvelopeFollower,
     is_open: bool,
@@ -67,6 +69,7 @@ impl NoiseGateStage {
             hold_ms: clamp_to(finite_or(hold_ms, d.hold_ms), &HOLD_MS),
             release_ms: clamp_to(finite_or(release_ms, d.release_ms), &RELEASE_MS),
             sample_rate,
+            key_from_input: false,
             // Detector: fast attack (0.1 ms), moderate release (10 ms).
             envelope: EnvelopeFollower::from_ms(0.1, 10.0, sample_rate),
             is_open: false,
@@ -114,12 +117,11 @@ impl NoiseGateStage {
         let samples = f64::from(self.release_ms) * 0.001 * f64::from(self.sample_rate);
         self.release_ratio = 10f64.powf(span / (20.0 * samples));
     }
-}
 
-impl Stage for NoiseGateStage {
+    /// Advance the detector on `detector` and return this sample's gain.
     #[inline]
-    fn process(&mut self, input: f32) -> f32 {
-        let env = self.envelope.process(input);
+    fn step(&mut self, detector: f32) -> f64 {
+        let env = self.envelope.process(detector);
 
         if self.is_open {
             if env > self.threshold_close {
@@ -146,7 +148,29 @@ impl Stage for NoiseGateStage {
             };
         }
 
-        input * self.g as f32
+        self.g
+    }
+}
+
+impl Stage for NoiseGateStage {
+    #[inline]
+    fn process(&mut self, input: f32) -> f32 {
+        input * self.step(input) as f32
+    }
+
+    fn wants_key(&self) -> bool {
+        self.key_from_input
+    }
+
+    /// Keyed, the detector follows `key` and the gain still multiplies `input`.
+    fn process_block_keyed(&mut self, input: &mut [f32], key: &[f32]) {
+        if !self.key_from_input {
+            self.process_block(input);
+            return;
+        }
+        for (x, &k) in input.iter_mut().zip(key) {
+            *x *= self.step(k) as f32;
+        }
     }
 
     /// Clears the envelope and shuts the gate with no hold left, exactly as a fresh gate starts.
@@ -204,6 +228,15 @@ impl Stage for NoiseGateStage {
                     Err("Release must be between 1 ms and 10000 ms")
                 }
             }
+            // Live: the envelope and gain carry over, so the gain ramps rather than steps.
+            "key_from_input" => {
+                if value == 0.0 || value == 1.0 {
+                    self.key_from_input = value == 1.0;
+                    Ok(())
+                } else {
+                    Err("Key from input must be 0 or 1")
+                }
+            }
             _ => Err("Unknown parameter"),
         }
     }
@@ -219,6 +252,7 @@ impl Stage for NoiseGateStage {
             "attack" => Ok(self.attack_ms),
             "hold" => Ok(self.hold_ms),
             "release" => Ok(self.release_ms),
+            "key_from_input" => Ok(if self.key_from_input { 1.0 } else { 0.0 }),
             _ => Err("Unknown parameter"),
         }
     }
@@ -354,6 +388,13 @@ mod tests {
         assert_eq!(d.hold_ms, 10.0);
         assert_eq!(d.release_ms, 100.0);
         assert!(!d.bypassed);
+        assert!(!d.key_from_input);
+        assert!(!d.to_stage(SR).wants_key());
+        let keyed = NoiseGateConfig {
+            key_from_input: true,
+            ..d
+        };
+        assert!(keyed.to_stage(SR).wants_key());
     }
 
     /// Audit §7 / note test 1: today E1 gives 17 opens; hysteresis + 10 ms hold give one.
@@ -932,6 +973,124 @@ mod tests {
         assert!(legacy_range_release(1.0, 100.0).0.is_sign_positive());
         assert_eq!(legacy_range_release(1e6, 100.0).0, -90.0);
     }
+
+    // --- NG-6: Key from input ---
+
+    /// The NG-6 note's gate: −30 dB threshold, mute, 0.5 ms attack, 10 ms hold, 100 ms release.
+    fn key_gate(keyed: bool) -> NoiseGateStage {
+        let mut g = NoiseGateStage::new(-30.0, MUTE_DB, 0.5, 10.0, 100.0, SR);
+        g.set_parameter("key_from_input", if keyed { 1.0 } else { 0.0 })
+            .unwrap();
+        g
+    }
+
+    /// Note test 1: a −60 dB input passes untouched while the key is at −6 dB.
+    #[test]
+    fn keyed_gate_opens_on_the_key() {
+        let mut g = key_gate(true);
+        assert!(g.wants_key());
+        let mut buf = vec![0.001_f32; 2000];
+        g.process_block_keyed(&mut buf, &[0.5; 2000]);
+        assert!((buf[1999] - 0.001).abs() < 1e-9, "{}", buf[1999]);
+    }
+
+    /// Note test 2.
+    #[test]
+    fn keyed_gate_ignores_a_loud_input_when_the_key_is_quiet() {
+        let mut g = key_gate(true);
+        let mut buf = vec![0.5_f32; 2000];
+        g.process_block_keyed(&mut buf, &[0.0; 2000]);
+        assert!(buf.iter().all(|&x| x == 0.0));
+    }
+
+    /// Note test 3.
+    #[test]
+    fn key_off_ignores_the_key() {
+        let mut keyed = key_gate(false);
+        assert!(!keyed.wants_key());
+        let mut plain = key_gate(false);
+        let mut a = vec![0.5_f32; 2000];
+        let mut b = a.clone();
+        keyed.process_block_keyed(&mut a, &[0.0; 2000]);
+        plain.process_block(&mut b);
+        assert_eq!(a, b);
+        assert!(
+            (a[1999] - 0.5).abs() < 1e-9,
+            "gate did not open: {}",
+            a[1999]
+        );
+    }
+
+    /// Note test 4: guards the `step` split.
+    #[test]
+    fn keyed_with_key_equal_to_input_is_bit_identical() {
+        let mut noise = Lcg(7);
+        // Burst at 1000..3000, then hiss past mute (decay, hold and release take ~6700 samples).
+        let burst: Vec<f32> = (0..12_000)
+            .map(|i| {
+                let amp: f32 = if (1000..3000).contains(&i) { 0.3 } else { 0.0 };
+                amp.mul_add(noise.next(), noise.white(lin(-66.0)))
+            })
+            .collect();
+        let mut keyed = key_gate(true);
+        let mut plain = key_gate(false);
+        let mut a = burst.clone();
+        keyed.process_block_keyed(&mut a, &burst);
+        let b: Vec<f32> = burst.iter().map(|&x| plain.process(x)).collect();
+        assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()));
+        assert!(b.iter().any(|&x| x != 0.0) && b[11_999] == 0.0);
+    }
+
+    /// Note test 5.
+    #[test]
+    fn key_parameter_validation() {
+        let mut g = key_gate(false);
+        assert_eq!(g.get_parameter("key_from_input").unwrap(), 0.0);
+        assert!(g.set_parameter("key_from_input", 1.0).is_ok());
+        assert_eq!(g.get_parameter("key_from_input").unwrap(), 1.0);
+        for bad in [0.5, 2.0, -1.0, f32::NAN] {
+            assert!(g.set_parameter("key_from_input", bad).is_err(), "{bad}");
+        }
+        assert_eq!(g.get_parameter("key_from_input").unwrap(), 1.0);
+        g.reset();
+        assert_eq!(g.get_parameter("key_from_input").unwrap(), 1.0);
+        assert!(g.wants_key());
+    }
+
+    /// Review C3a: switching the key on while a loud note holds the gate open falls only by the
+    /// release ramp (−40 dB in 100 ms = 4800 samples), and switching it off rises by the attack.
+    #[test]
+    fn toggling_the_key_mid_note_gives_no_gain_step() {
+        let mut g = NoiseGateStage::new(-30.0, -40.0, 0.5, 10.0, 100.0, SR);
+        let mut buf = vec![0.5_f32; 4800];
+        g.process_block_keyed(&mut buf, &vec![0.0; 4800]);
+        assert_eq!(buf[4799], 0.5, "unkeyed gate should be open");
+
+        g.set_parameter("key_from_input", 1.0).unwrap();
+        let mut buf = vec![0.5_f32; 9600];
+        g.process_block_keyed(&mut buf, &vec![0.0; 9600]);
+        assert_eq!(buf[0], 0.5, "the toggle itself stepped");
+        let r = 10f64.powf(-40.0 / 20.0 / 4800.0);
+        for w in buf.windows(2) {
+            let (a, b) = (f64::from(w[0]), f64::from(w[1]));
+            assert!(b <= a && b >= a * r * (1.0 - 1e-6), "step {a} -> {b}");
+        }
+        assert!((buf[9599] - 0.005).abs() < 1e-6, "floor {}", buf[9599]);
+
+        // Closed at −40 dB, then off again with the loud input: the one-pole attack (τ 24 samples).
+        g.set_parameter("key_from_input", 0.0).unwrap();
+        let mut buf = vec![0.5_f32; 4800];
+        g.process_block_keyed(&mut buf, &vec![0.0; 4800]);
+        let pole = (-1.0f64 / 24.0).exp();
+        let mut prev = 0.005;
+        for &x in &buf {
+            let (g0, g1) = (prev / 0.5, f64::from(x) / 0.5);
+            let max_rise = (1.0 - pole).mul_add(1.0 - g0, 1e-6);
+            assert!(g1 >= g0 && g1 - g0 <= max_rise, "{g0} -> {g1}");
+            prev = f64::from(x);
+        }
+        assert_eq!(buf[4799], 0.5);
+    }
 }
 
 // --- Config ---
@@ -948,6 +1107,9 @@ pub struct NoiseGateConfig {
     /// Time from the close decision to the Range floor.
     pub release_ms: f32,
     pub bypassed: bool,
+    /// Omitted when off, so an unkeyed gate saves what older builds wrote.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub key_from_input: bool,
 }
 
 impl Default for NoiseGateConfig {
@@ -964,17 +1126,20 @@ impl NoiseGateConfig {
         hold_ms: 10.0,
         release_ms: 100.0,
         bypassed: false,
+        key_from_input: false,
     };
 
     pub fn to_stage(&self, sample_rate: f32) -> NoiseGateStage {
-        NoiseGateStage::new(
+        let mut gate = NoiseGateStage::new(
             self.threshold_db,
             self.range_db,
             self.attack_ms,
             self.hold_ms,
             self.release_ms,
             sample_rate,
-        )
+        );
+        gate.key_from_input = self.key_from_input;
+        gate
     }
 }
 
@@ -990,6 +1155,8 @@ struct NoiseGateFile {
     release_ms: f32,
     #[serde(default)]
     bypassed: bool,
+    #[serde(default)]
+    key_from_input: bool,
 }
 
 impl TryFrom<NoiseGateFile> for NoiseGateConfig {
@@ -1008,6 +1175,7 @@ impl TryFrom<NoiseGateFile> for NoiseGateConfig {
             hold_ms: file.hold_ms,
             release_ms,
             bypassed: file.bypassed,
+            key_from_input: file.key_from_input,
         })
     }
 }

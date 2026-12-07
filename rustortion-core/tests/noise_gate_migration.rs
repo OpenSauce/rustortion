@@ -193,3 +193,55 @@ fn a_whole_legacy_preset_loads_and_saves_new() {
     assert!(saved.contains("\"range_db\":-20.0"), "{saved}");
     assert!(!saved.contains("\"ratio\""), "{saved}");
 }
+
+/// NG-6: an unkeyed gate saves exactly what builds before NG-6 wrote, byte for byte.
+#[test]
+fn default_gate_json_is_unchanged_by_the_key_field() {
+    let saved = serde_json::to_string(&StageConfig::NoiseGate(NoiseGateConfig::default())).unwrap();
+    assert_eq!(
+        saved,
+        r#"{"NoiseGate":{"threshold_db":-40.0,"range_db":-90.0,"attack_ms":0.5,"hold_ms":10.0,"release_ms":100.0,"bypassed":false}}"#
+    );
+}
+
+/// NG-6 test 9: files without the key read unkeyed; a keyed gate saves a seventh key and reloads.
+#[test]
+fn key_from_input_defaults_off_and_round_trips() {
+    assert!(!gate(legacy(10.0, 100.0)).key_from_input);
+    assert!(
+        !gate(json!({
+            "threshold_db": -40.0,
+            "range_db": -30.0,
+            "attack_ms": 0.5,
+            "hold_ms": 10.0,
+            "release_ms": 100.0
+        }))
+        .key_from_input
+    );
+    let chain: Vec<StageConfig> = serde_json::from_str(
+        r#"[{"NoiseGate": {"threshold_db": -40.0, "ratio": 10.0, "attack_ms": 0.5, "hold_ms": 80.0,
+                           "release_ms": 150.0, "bypassed": true}}]"#,
+    )
+    .unwrap();
+    let StageConfig::NoiseGate(cfg) = &chain[0] else {
+        panic!("expected a gate");
+    };
+    assert!(!cfg.key_from_input);
+
+    let keyed = NoiseGateConfig {
+        key_from_input: true,
+        ..NoiseGateConfig::default()
+    };
+    let saved = serde_json::to_value(StageConfig::NoiseGate(keyed)).unwrap();
+    let obj = saved["NoiseGate"].as_object().unwrap();
+    assert_eq!(obj.len(), 7, "{saved}");
+    assert_eq!(obj["key_from_input"], Value::Bool(true), "{saved}");
+    assert!(gate(saved["NoiseGate"].clone()).key_from_input);
+
+    let unkeyed = serde_json::to_value(StageConfig::NoiseGate(NoiseGateConfig::default())).unwrap();
+    assert_eq!(
+        unkeyed["NoiseGate"].as_object().unwrap().len(),
+        6,
+        "{unkeyed}"
+    );
+}
