@@ -1,3 +1,4 @@
+use crate::components::status_slot::HintKey;
 use crate::font::{EMBEDDED_FONT, HEAD_FONT, Icon, icon};
 use crate::messages::{Message, StatusMessage};
 use crate::theme::{
@@ -93,6 +94,7 @@ pub fn slider_with_value<'a, F: 'a + Fn(f32) -> Message>(
     on_change: F,
     shown: String,
 ) -> Element<'a, Message> {
+    let key = slider_key(spec, &on_change(value));
     row![
         hint(
             slider(spec.range(), value, on_change)
@@ -101,6 +103,7 @@ pub fn slider_with_value<'a, F: 'a + Fn(f32) -> Message>(
                 .step(spec.step)
                 .default(spec.default)
                 .style(theme::slider),
+            key,
             tr!(hint_slider),
         ),
         text(shown)
@@ -148,6 +151,7 @@ pub fn labeled_vertical_slider<'a, F: 'a + Fn(f32) -> Message>(
     format: impl Fn(f32) -> String + 'a,
     height: f32,
 ) -> Element<'a, Message> {
+    let key = slider_key(spec, &on_change(value));
     column![
         text(label).size(TYPE_META).style(theme::text_label),
         hint(
@@ -157,6 +161,7 @@ pub fn labeled_vertical_slider<'a, F: 'a + Fn(f32) -> Message>(
                 .step(spec.step)
                 .default(spec.default)
                 .style(fader),
+            key,
             tr!(hint_slider),
         ),
         text(format(value)).size(TYPE_META).style(theme::text_title),
@@ -365,17 +370,30 @@ fn power_button(bypassed: bool, message: Message, label: &str) -> Element<'_, Me
     )
 }
 
-/// `content` that puts `label` in the status slot while the pointer is on it (SS-7). A control
-/// has a tooltip or a hint, never both.
+/// `content` that puts `label` in the status slot while the pointer is on it (SS-7). `key`
+/// names the control. A control has a tooltip or a hint, never both.
 pub fn hint<'a>(
     content: impl Into<Element<'a, Message>>,
+    key: HintKey,
     label: impl Into<Cow<'static, str>>,
 ) -> Element<'a, Message> {
-    let label = label.into();
+    let text = label.into();
     mouse_area(content)
-        .on_enter(StatusMessage::Hint(label.clone()).into())
-        .on_exit(StatusMessage::HintEnd(label).into())
+        .on_enter(StatusMessage::Hint { key, text }.into())
+        .on_exit(StatusMessage::HintEnd(key).into())
         .into()
+}
+
+/// A slider's hint key: the stage its messages go to (read off one sample message) and its field.
+const fn slider_key(spec: SliderSpec, sample: &Message) -> HintKey {
+    let stage = match sample {
+        Message::Stage(idx, _) => Some(*idx),
+        _ => None,
+    };
+    HintKey::Slider {
+        stage,
+        field: spec.field,
+    }
 }
 
 /// `content` with `label` in a panel beside it after [`TOOLTIP_DELAY`]; layout is unchanged.

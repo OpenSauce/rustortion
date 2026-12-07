@@ -23,7 +23,7 @@ const WITH_ACTION_FOR: Duration = Duration::from_secs(8);
 /// The slot's height: the × cell, centred on the tab words' line (SS-1).
 const SLOT_HEIGHT: f32 = TARGET_CELL;
 const LINE_HEIGHT: f32 = 16.0;
-/// Space between the text and its action word (SS-6).
+/// Space between the text and its action word's ink (SS-6); the button's padding is part of it.
 const ACTION_GAP: f32 = 8.0;
 
 /// What a reported line is (SS-2). Hints do not go through [`StatusSlot::report`].
@@ -67,6 +67,21 @@ impl StatusAction {
     }
 }
 
+/// Which control a hint came from, so one control's exit never clears another's hint when
+/// both share a text (sliders all say the same thing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HintKey {
+    /// A control the window has once (Record, ‹, ›).
+    Named(&'static str),
+    /// One of a row of like controls (chain words), by position.
+    Indexed(&'static str, usize),
+    /// A slider: its stage (none outside the chain) and the config field it edits.
+    Slider {
+        stage: Option<usize>,
+        field: &'static str,
+    },
+}
+
 /// What the preset bar and the sheets show; a hint set under one state is stale under another,
 /// since the control it came from may be gone without its exit event (SS-7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -83,12 +98,15 @@ struct Line {
     text: String,
     action: Option<StatusAction>,
     expires: Option<Instant>,
+    /// Set by [`StatusSlot::report_as`], so [`StatusSlot::withdraw`] removes only this line.
+    key: Option<&'static str>,
     /// A preset's description, which the next preset's selection replaces or clears.
     describes_preset: bool,
 }
 
 #[derive(Debug, Clone)]
 struct Hint {
+    key: HintKey,
     text: Cow<'static, str>,
     bar: BarState,
 }
@@ -122,10 +140,40 @@ impl StatusSlot {
         self.report_at(Instant::now(), kind, text, action);
     }
 
+    /// [`Self::report`] for a line tied to a condition (the clip latch, a missing IR): `key`
+    /// lets [`Self::withdraw`] take it down when the condition ends (SS-4).
+    pub fn report_as(
+        &mut self,
+        key: &'static str,
+        kind: StatusKind,
+        text: impl Into<String>,
+        action: Option<StatusAction>,
+    ) {
+        self.report_keyed_at(Instant::now(), Some(key), kind, text, action);
+    }
+
+    /// Remove the line reported under `key` if it is the one showing; any other line stays.
+    pub fn withdraw(&mut self, key: &str) {
+        if self.line.as_ref().is_some_and(|l| l.key == Some(key)) {
+            self.line = None;
+        }
+    }
+
     /// [`Self::report`] at a given time, so timers can be driven explicitly.
     pub fn report_at(
         &mut self,
         now: Instant,
+        kind: StatusKind,
+        text: impl Into<String>,
+        action: Option<StatusAction>,
+    ) {
+        self.report_keyed_at(now, None, kind, text, action);
+    }
+
+    fn report_keyed_at(
+        &mut self,
+        now: Instant,
+        key: Option<&'static str>,
         kind: StatusKind,
         text: impl Into<String>,
         action: Option<StatusAction>,
@@ -140,6 +188,7 @@ impl StatusSlot {
             text: text.into(),
             action,
             expires,
+            key,
             describes_preset: false,
         });
     }
@@ -191,9 +240,9 @@ impl StatusSlot {
                     self.line = None;
                 }
             }
-            StatusMessage::Hint(text) => self.hint = Some(Hint { text, bar }),
-            StatusMessage::HintEnd(text) => {
-                if self.hint.as_ref().is_some_and(|h| h.text == text) {
+            StatusMessage::Hint { key, text } => self.hint = Some(Hint { key, text, bar }),
+            StatusMessage::HintEnd(key) => {
+                if self.hint.as_ref().is_some_and(|h| h.key == key) {
                     self.hint = None;
                 }
             }
@@ -273,7 +322,7 @@ pub fn view(slot: &StatusSlot, bar: BarState) -> Element<'_, Message> {
     line = line.push(tip(words, full, tooltip::Position::Bottom));
 
     if let Some(action) = action {
-        line = line.push(Space::new().width(ACTION_GAP)).push(
+        line = line.push(Space::new().width(ACTION_GAP - SPACE_S)).push(
             button(meta_text(action.label.as_ref()).wrapping(Wrapping::None))
                 .padding([SPACE_XXS, SPACE_S])
                 .style(theme::confirm_button)
@@ -321,8 +370,27 @@ mod tests {
         }
     }
 
+    const A: HintKey = HintKey::Slider {
+        stage: Some(0),
+        field: "/gain",
+    };
+    const B: HintKey = HintKey::Slider {
+        stage: Some(1),
+        field: "/gain",
+    };
+
     fn hint(slot: &mut StatusSlot, text: &'static str, bar: BarState) {
-        slot.update(StatusMessage::Hint(text.into()), bar);
+        hint_from(slot, A, text, bar);
+    }
+
+    fn hint_from(slot: &mut StatusSlot, key: HintKey, text: &'static str, bar: BarState) {
+        slot.update(
+            StatusMessage::Hint {
+                key,
+                text: text.into(),
+            },
+            bar,
+        );
     }
 
     fn action() -> Option<StatusAction> {
@@ -464,11 +532,37 @@ mod tests {
     fn hint_shows_until_its_control_is_left() {
         let mut slot = StatusSlot::default();
         hint(&mut slot, "a", BarState::default());
-        // Leaving another control (an exit arriving after this enter) keeps this hint.
-        slot.update(StatusMessage::HintEnd("b".into()), BarState::default());
-        assert_eq!(shown_text(&slot), Some("a"));
-        slot.update(StatusMessage::HintEnd("a".into()), BarState::default());
+        slot.update(StatusMessage::HintEnd(A), BarState::default());
         assert!(shown_text(&slot).is_none());
+    }
+
+    #[test]
+    fn leaving_one_slider_keeps_the_same_hint_of_the_next() {
+        // One pointer move from A to an earlier B: iced sends B's enter, then A's exit.
+        let text = "Ctrl-click resets to the default";
+        let mut slot = StatusSlot::default();
+        hint_from(&mut slot, A, text, BarState::default());
+        hint_from(&mut slot, B, text, BarState::default());
+        slot.update(StatusMessage::HintEnd(A), BarState::default());
+        assert_eq!(shown_text(&slot), Some(text), "B's hint went with A's exit");
+        slot.update(StatusMessage::HintEnd(B), BarState::default());
+        assert!(shown_text(&slot).is_none());
+    }
+
+    #[test]
+    fn withdraw_takes_down_only_its_own_line() {
+        let mut slot = StatusSlot::default();
+        slot.report_as("clip-in", StatusKind::Warning, "Input clipped", None);
+        slot.withdraw("ir-missing");
+        assert_eq!(shown_text(&slot), Some("Input clipped"), "another key");
+        slot.withdraw("clip-in");
+        assert!(shown_text(&slot).is_none());
+
+        // A save error replaced the clip warning: clearing the latch must not take it down.
+        slot.report_as("clip-in", StatusKind::Warning, "Input clipped", None);
+        slot.report(StatusKind::Error, "Could not save 'Lead'", None);
+        slot.withdraw("clip-in");
+        assert_eq!(shown_text(&slot), Some("Could not save 'Lead'"));
     }
 
     #[test]
@@ -501,7 +595,7 @@ mod tests {
             assert!(slot.shown(changed).is_none(), "{changed:?}: shown");
             // Any later slot message drops it for good, so returning to `amp` does not revive it.
             tick(&mut slot, Instant::now());
-            slot.update(StatusMessage::HintEnd("other".into()), changed);
+            slot.update(StatusMessage::HintEnd(B), changed);
             assert!(slot.shown(amp).is_none(), "{changed:?}: revived");
         }
     }

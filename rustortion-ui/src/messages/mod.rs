@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+use crate::components::status_slot::HintKey;
 use crate::stages::{StageConfig, StageType};
 use crate::tabs::Tab;
 use crate::theme::ColorTheme;
@@ -105,10 +106,13 @@ pub enum StatusMessage {
     Tick(iced::time::Instant),
     /// × or Esc on a warning or error.
     Dismiss,
-    /// The pointer entered a control with this hint.
-    Hint(Cow<'static, str>),
-    /// The pointer left a control with this hint.
-    HintEnd(Cow<'static, str>),
+    /// The pointer entered the control `key`, whose hint is `text`.
+    Hint {
+        key: HintKey,
+        text: Cow<'static, str>,
+    },
+    /// The pointer left the control `key`.
+    HintEnd(HintKey),
 }
 
 impl From<StatusMessage> for Message {

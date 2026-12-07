@@ -24,6 +24,8 @@ use rustortion_core::amp::chain::DEFAULT_CHAIN_CAPACITY;
 
 /// Between the status slot and the readouts (SS-1, TR-4).
 const READOUT_GAP: f32 = 16.0;
+/// Puts the readouts' baseline on the tab words' (TR-3), measured on the renders.
+const READOUT_TOP: f32 = 5.0;
 
 impl<B: ParamBackend> SharedApp<B> {
     /// Tabs as 12 px SemiBold capitals over a 2 px underline, on a hairline (H-3, H-11, T-5).
@@ -98,9 +100,14 @@ impl<B: ParamBackend> SharedApp<B> {
     /// `xruns` and `CPU` on the tab words' line, for a host whose engine reports them (TR-3).
     pub(super) fn engine_readouts(&self) -> Option<Element<'_, Message>> {
         self.backend.capabilities().has_engine_status.then(|| {
+            // Their 11 px lines are shorter than the slot's 16 px one; centring them in the
+            // cell put their baseline 1 px above the words', so they are placed from the top.
             container(self.peak_meter_display.view_status())
                 .height(TARGET_CELL)
-                .align_y(Alignment::Center)
+                .padding(Padding {
+                    top: READOUT_TOP,
+                    ..Padding::ZERO
+                })
                 .into()
         })
     }

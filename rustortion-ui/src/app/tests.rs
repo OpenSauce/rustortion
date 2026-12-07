@@ -659,13 +659,56 @@ fn a_hint_is_cleared_when_the_bar_changes_state() {
         // The plugin, so the ⚙ sheet opens; the hotkey sheet opens in either.
         let mut app = app(Vec::new());
         app.update(Message::TabSelected(Tab::Amp));
-        app.update(Message::Status(StatusMessage::Hint(
-            "Ctrl-click resets to the default".into(),
-        )));
+        app.update(slider_hint());
         assert!(status_text(&app).is_some(), "change {i}: hint shown");
         change(&mut app);
         assert_eq!(status_text(&app), None, "change {i}: hint still shown");
     }
+
+    // The overwrite prompt replacing the Save As field.
+    let mut app = standalone_app();
+    app.preset_handler = PresetHandler::new_from_presets(vec![preset_named("Lead")]);
+    preset_gui(&mut app, PresetGuiMessage::ShowSave);
+    preset_gui(&mut app, PresetGuiMessage::NameChanged("Lead".into()));
+    app.update(slider_hint());
+    assert!(status_text(&app).is_some(), "prompt: hint shown");
+    let _ = app.update(Message::Preset(PresetMessage::Save("Lead".into())));
+    assert!(app.preset_handler.is_overwrite_confirmation_visible());
+    assert_eq!(status_text(&app), None, "prompt: hint still shown");
+}
+
+fn slider_hint() -> Message {
+    Message::Status(StatusMessage::Hint {
+        key: crate::components::status_slot::HintKey::Slider {
+            stage: Some(0),
+            field: "/gain",
+        },
+        text: "Ctrl-click resets to the default".into(),
+    })
+}
+
+/// How many subscriptions `app` runs now.
+#[cfg(feature = "render")]
+fn subscriptions(app: &SharedApp<MockBackend>) -> usize {
+    iced::advanced::subscription::into_recipes(app.subscription()).len()
+}
+
+#[cfg(feature = "render")]
+#[test]
+fn the_status_tick_runs_only_while_a_timed_line_shows() {
+    // F-12: no tick when the slot is empty, a hint or a sticky line; one while a timed line is up.
+    let mut app = app(Vec::new());
+    let idle = subscriptions(&app);
+    app.update(slider_hint());
+    assert_eq!(subscriptions(&app), idle, "a hint has no timer");
+    app.status.report(StatusKind::Success, "Saved 'Lead'", None);
+    assert_eq!(subscriptions(&app), idle + 1, "a timed line runs the tick");
+    app.update(Message::Status(StatusMessage::Tick(
+        iced::time::Instant::now() + Duration::from_secs(4),
+    )));
+    assert_eq!(subscriptions(&app), idle, "the tick stops with the line");
+    app.status.report(StatusKind::Error, "boom", None);
+    assert_eq!(subscriptions(&app), idle, "a sticky line has no timer");
 }
 
 #[test]

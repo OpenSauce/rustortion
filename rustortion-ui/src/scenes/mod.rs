@@ -30,7 +30,7 @@ use crate::components::ir_cabinet_control::IrCabinetControl;
 use crate::components::nam_browser::NamBrowser;
 use crate::components::peak_meter::PeakMeterDisplay;
 use crate::components::pitch_shift_control::PitchShiftControl;
-use crate::components::status_slot::{StatusAction, StatusKind, StatusSlot};
+use crate::components::status_slot::{HintKey, StatusAction, StatusKind, StatusSlot};
 use crate::font::EMBEDDED_FONT;
 use crate::handlers::hotkey::HotkeyHandler;
 use crate::handlers::preset::PresetHandler;
@@ -462,9 +462,13 @@ pub fn all() -> Vec<Scene> {
             Shell::Standalone,
             |app| {
                 app.active_tab = Tab::Amp;
-                let _ = app.update(Message::Status(StatusMessage::Hint(
-                    crate::tr!(hint_slider).into(),
-                )));
+                let _ = app.update(Message::Status(StatusMessage::Hint {
+                    key: HintKey::Slider {
+                        stage: Some(0),
+                        field: "/threshold_db",
+                    },
+                    text: crate::tr!(hint_slider).into(),
+                }));
             },
         ),
         status(
