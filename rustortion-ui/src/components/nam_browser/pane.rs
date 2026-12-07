@@ -13,7 +13,7 @@ use super::look::{Look, text_body};
 use super::selection::{PaneState, nam_stage_indices};
 use super::tree::leaf_label;
 use super::view::{LINE_HEIGHT, NamViewContext, format_khz, rate_differs};
-use crate::components::widgets::common::{HEADER_LEAD, TEXT_BUTTON_PADDING, icon_button};
+use crate::components::widgets::common::{HEADER_LEAD, TEXT_BUTTON_PADDING, icon_button, tip};
 use crate::font::{HEAD_FONT, Icon, icon};
 use crate::messages::{Message, NamTabMessage};
 use crate::stages::{NamMessage, StageConfig, StageMessage};
@@ -137,7 +137,7 @@ fn stage_header<'a>(idx: usize, title: String, bypassed: bool, look: Look) -> El
     } else {
         theme::bypass_on_button
     };
-    let power = tooltip(
+    let power = tip(
         button(
             icon(Icon::Power)
                 .size(ICON_FONT_SIZE)
@@ -151,9 +151,7 @@ fn stage_header<'a>(idx: usize, title: String, bypassed: bool, look: Look) -> El
         .padding(0)
         .style(power_style)
         .on_press(Message::ToggleStageBypass(idx)),
-        container(text(tr!(stage_bypass_tooltip)).size(TYPE_META))
-            .padding([SPACE_XS, SPACE_S])
-            .style(theme::panel),
+        tr!(stage_bypass_tooltip),
         tooltip::Position::Bottom,
     );
 
@@ -189,7 +187,11 @@ fn stage_header<'a>(idx: usize, title: String, bypassed: bool, look: Look) -> El
             container(title_row)
                 .width(Length::Fill)
                 .padding([LINE_PAD_Y, 0.0]),
-            icon_button("×", Some(Message::RemoveStage(idx)), theme::remove_button),
+            tip(
+                icon_button("×", Some(Message::RemoveStage(idx)), theme::remove_button),
+                tr!(nam_remove_stage_tip),
+                tooltip::Position::Bottom,
+            ),
         ]
         .align_y(Alignment::Start),
     )
@@ -266,37 +268,46 @@ fn cab_status(info: Option<&ModelInfo>, ir_bypassed: bool) -> (String, bool) {
 fn cab_line<'a>(info: Option<&ModelInfo>, ir_bypassed: bool, look: Look) -> Element<'a, Message> {
     let (cab_text, needs_attention) = cab_status(info, ir_bypassed);
     let line = row![
-        container(
-            text(cab_text)
-                .style(look.text(if needs_attention {
-                    theme::text_warning
-                } else {
-                    theme::text_meta
-                }))
-                .wrapping(Wrapping::WordOrGlyph)
-        )
-        .width(Length::Fill)
-        .padding([TEXT_BUTTON_PADDING[0], 0.0]),
+        tip(
+            container(
+                text(cab_text)
+                    .style(look.text(if needs_attention {
+                        theme::text_warning
+                    } else {
+                        theme::text_meta
+                    }))
+                    .wrapping(Wrapping::WordOrGlyph)
+            )
+            .width(Length::Fill)
+            .padding([TEXT_BUTTON_PADDING[0], 0.0]),
+            tr!(nam_cab_line_tip),
+            tooltip::Position::Bottom,
+        ),
         // The IR bypass is never changed automatically; this button is the only NAM control
         // that touches it, so the write is always a real user gesture — which is what a
         // plugin host records as automation.
-        button(text(if ir_bypassed {
-            tr!(nam_enable_ir)
-        } else {
-            tr!(nam_bypass_ir)
-        }))
-        .padding(TEXT_BUTTON_PADDING)
-        .style(look.widget(theme::text_button))
-        .on_press(Message::IrBypassed(!ir_bypassed)),
+        tip(
+            button(text(if ir_bypassed {
+                tr!(nam_enable_ir)
+            } else {
+                tr!(nam_bypass_ir)
+            }))
+            .padding(TEXT_BUTTON_PADDING)
+            .style(look.widget(theme::text_button))
+            .on_press(Message::IrBypassed(!ir_bypassed)),
+            tr!(nam_ir_button_tip),
+            tooltip::Position::Bottom,
+        ),
     ]
     .spacing(SPACE_M)
     .align_y(Alignment::Start);
     inset(line, BODY_INSET - TEXT_BUTTON_PADDING[1])
 }
 
-/// `label` | slider | value on the pane's 96 px label column (N-7).
+/// `label` | slider | value on the pane's 96 px label column (N-7). Only the label carries
+/// `label_tip`, so the tooltip never covers a slider being dragged.
 fn pane_slider<'a>(
-    label: &'a str,
+    (label, label_tip): (&'a str, &'a str),
     range: std::ops::RangeInclusive<f32>,
     value: f32,
     on_change: impl Fn(f32) -> Message + 'a,
@@ -305,10 +316,14 @@ fn pane_slider<'a>(
     look: Look,
 ) -> Element<'a, Message> {
     row![
-        text(label.trim_end_matches([':', '：']))
-            .width(PANE_LABEL_COLUMN)
-            .wrapping(Wrapping::None)
-            .style(look.text(theme::text_label)),
+        tip(
+            text(label.trim_end_matches([':', '：']))
+                .width(PANE_LABEL_COLUMN)
+                .wrapping(Wrapping::None)
+                .style(look.text(theme::text_label)),
+            label_tip,
+            tooltip::Position::Top,
+        ),
         slider(range, value, on_change)
             .width(Length::Fill)
             .height(SLIDER_HEIGHT)
@@ -331,7 +346,7 @@ fn gain_sliders<'a>(idx: usize, cfg: &NamConfig, look: Look) -> Element<'a, Mess
     inset(
         column![
             pane_slider(
-                tr!(nam_input_gain),
+                (tr!(nam_input_gain), tr!(nam_input_gain_tip)),
                 -24.0..=24.0,
                 cfg.input_gain_db,
                 move |v| nam(NamMessage::InputGainChanged(v)),
@@ -340,7 +355,7 @@ fn gain_sliders<'a>(idx: usize, cfg: &NamConfig, look: Look) -> Element<'a, Mess
                 look,
             ),
             pane_slider(
-                tr!(nam_output_gain),
+                (tr!(nam_output_gain), tr!(nam_output_gain_tip)),
                 -24.0..=24.0,
                 cfg.output_gain_db,
                 move |v| nam(NamMessage::OutputGainChanged(v)),
@@ -349,7 +364,7 @@ fn gain_sliders<'a>(idx: usize, cfg: &NamConfig, look: Look) -> Element<'a, Mess
                 look,
             ),
             pane_slider(
-                tr!(nam_mix),
+                (tr!(nam_mix), tr!(nam_mix_tip)),
                 0.0..=1.0,
                 cfg.mix,
                 move |v| nam(NamMessage::MixChanged(v)),
@@ -390,7 +405,10 @@ fn normalize_row<'a>(
                 .style(look.text(theme::text_meta)),
         );
     }
-    inset(content, BODY_INSET)
+    inset(
+        tip(content, tr!(nam_normalize_tip), tooltip::Position::Top),
+        BODY_INSET,
+    )
 }
 
 /// The tick shown: the stored setting, except that a loaded model with no loudness cannot
@@ -410,22 +428,31 @@ fn normalize_note(normalize: bool, offset_db: Option<f32>, model_loaded: bool) -
 
 /// What the file says about itself, on the sliders' label column. A field it lacks gets no row.
 fn detail_rows<'a>(info: Option<&ModelInfo>, native_rate: u32, look: Look) -> Element<'a, Message> {
-    let mut rows: Vec<(&str, String)> = Vec::new();
+    // (label, its tooltip if any, value)
+    let mut rows: Vec<(&str, Option<&str>, String)> = Vec::new();
     if let Some(info) = info {
         if let Some(gear) = &info.gear {
-            rows.push((tr!(nam_gear), gear.clone()));
+            rows.push((tr!(nam_gear), None, gear.clone()));
         }
         if let Some(tone) = &info.tone_type {
-            rows.push((tr!(nam_tone_type), tone.clone()));
+            rows.push((tr!(nam_tone_type), None, tone.clone()));
         }
         if let Some(by) = &info.modeled_by {
-            rows.push((tr!(nam_modeled_by), by.clone()));
+            rows.push((tr!(nam_modeled_by), None, by.clone()));
         }
         if let Some(dbfs) = info.loudness_dbfs {
-            rows.push((tr!(nam_loudness), format!("{dbfs:.1} dBFS")));
+            rows.push((
+                tr!(nam_loudness),
+                Some(tr!(nam_loudness_tip)),
+                format!("{dbfs:.1} dBFS"),
+            ));
         }
     }
-    rows.push((tr!(nam_native_rate), format!("{native_rate} Hz")));
+    rows.push((
+        tr!(nam_native_rate),
+        Some(tr!(nam_native_rate_tip)),
+        format!("{native_rate} Hz"),
+    ));
 
     let line = |s: String| {
         text(s)
@@ -433,11 +460,16 @@ fn detail_rows<'a>(info: Option<&ModelInfo>, native_rate: u32, look: Look) -> El
             .line_height(LineHeight::Absolute(DETAIL_LINE.into()))
     };
     inset(
-        column(rows.into_iter().map(|(key, value)| {
+        column(rows.into_iter().map(|(key, key_tip, value)| {
+            let label = line(key.trim_end_matches([':', '：']).to_owned())
+                .width(PANE_LABEL_COLUMN)
+                .style(look.text(theme::text_label));
+            let label = match key_tip {
+                Some(key_tip) => tip(label, key_tip, tooltip::Position::Right),
+                None => label.into(),
+            };
             row![
-                line(key.trim_end_matches([':', '：']).to_owned())
-                    .width(PANE_LABEL_COLUMN)
-                    .style(look.text(theme::text_label)),
+                label,
                 line(value)
                     .wrapping(Wrapping::WordOrGlyph)
                     .width(Length::Fill)

@@ -333,6 +333,19 @@ pub struct Translations {
     pub nam_ir_not_found: &'static str,
     pub nam_ir_previous_playing: &'static str,
 
+    // NAM tab: tooltips (TT-1)
+    pub nam_input_gain_tip: &'static str,
+    pub nam_output_gain_tip: &'static str,
+    pub nam_mix_tip: &'static str,
+    pub nam_normalize_tip: &'static str,
+    pub nam_ir_button_tip: &'static str,
+    pub nam_cab_line_tip: &'static str,
+    pub nam_loudness_tip: &'static str,
+    pub nam_native_rate_tip: &'static str,
+    pub nam_remove_stage_tip: &'static str,
+    pub nam_open_folder_tip: &'static str,
+    pub nam_rescan_tip: &'static str,
+
     // Settings dialog: Engine and Controls
     pub engine_section: &'static str,
     pub applies_immediately: &'static str,
@@ -612,6 +625,19 @@ pub static EN: Translations = Translations {
     nam_ir_not_found: "IR not found",
     nam_ir_previous_playing: "The previous cab may still be playing.",
 
+    // NAM tab: tooltips (TT-1)
+    nam_input_gain_tip: "Level going into the model. Higher drives it harder; a capture responds to input level like the real amp.",
+    nam_output_gain_tip: "Level after the model, before the rest of the chain.",
+    nam_mix_tip: "Blend of the model (100 %) with the unprocessed signal (0 %).",
+    nam_normalize_tip: "Brings the model to −18 dBFS using the loudness stored in the model file, so models switch at a similar level. The change applied is shown beside it.",
+    nam_ir_button_tip: "Turns the cabinet IR off or on for the whole chain — the same switch as on the Cabinet tab.",
+    nam_cab_line_tip: "Whether this model was captured with a cabinet, and whether the cabinet IR is on. A model with a cabinet plus an IR plays two cabinets.",
+    nam_loudness_tip: "The model's output level as measured when it was made. Normalize uses it.",
+    nam_native_rate_tip: "The sample rate the model was trained at. If the engine runs at a different rate, the model is skipped and the signal passes through unprocessed.",
+    nam_remove_stage_tip: "Remove this NAM stage from the chain.",
+    nam_open_folder_tip: "Open the models folder in your file manager.",
+    nam_rescan_tip: "Look for new or changed .nam files in the folder and reload the models in use.",
+
     // Settings dialog: Engine and Controls
     engine_section: "Engine",
     applies_immediately: "Applies immediately",
@@ -882,6 +908,19 @@ pub static ZH_CN: Translations = Translations {
     nam_ir_not_found: "未找到 IR",
     nam_ir_previous_playing: "之前的箱体可能仍在播放。",
 
+    // NAM tab: tooltips (TT-1)
+    nam_input_gain_tip: "进入模型的电平。调高会推得更狠；采样会像真实音箱一样对输入电平作出反应。",
+    nam_output_gain_tip: "模型之后、链路其余部分之前的电平。",
+    nam_mix_tip: "模型（100%）与未处理信号（0%）的混合比例。",
+    nam_normalize_tip: "根据模型文件中记录的响度，把模型调整到 −18 dBFS，使切换模型时音量相近。旁边显示实际应用的增益变化。",
+    nam_ir_button_tip: "关闭或开启整条链路的箱体 IR——与箱体标签页上的开关相同。",
+    nam_cab_line_tip: "该模型采样时是否包含箱体，以及箱体 IR 是否开启。带箱体的模型再加上 IR，相当于叠加了两个箱体。",
+    nam_loudness_tip: "模型制作时测得的输出电平。标准化会用到它。",
+    nam_native_rate_tip: "模型训练时的采样率。如果引擎采样率不同，该模型会被跳过，信号不经处理直接通过。",
+    nam_remove_stage_tip: "从链路中移除这个 NAM 模块。",
+    nam_open_folder_tip: "在文件管理器中打开模型文件夹。",
+    nam_rescan_tip: "重新扫描文件夹中新增或修改的 .nam 文件，并重新加载正在使用的模型。",
+
     // Settings dialog: Engine and Controls
     engine_section: "引擎",
     applies_immediately: "立即生效",
@@ -961,6 +1000,44 @@ mod tests {
                 assert_eq!(value, value.trim(), "{key} has stray whitespace in {lang}");
             }
         }
+    }
+
+    /// The NAM tab tooltips (TT-1).
+    const TIP_KEYS: &[(&str, Getter)] = &[
+        ("nam_input_gain_tip", |t| t.nam_input_gain_tip),
+        ("nam_output_gain_tip", |t| t.nam_output_gain_tip),
+        ("nam_mix_tip", |t| t.nam_mix_tip),
+        ("nam_normalize_tip", |t| t.nam_normalize_tip),
+        ("nam_ir_button_tip", |t| t.nam_ir_button_tip),
+        ("nam_cab_line_tip", |t| t.nam_cab_line_tip),
+        ("nam_loudness_tip", |t| t.nam_loudness_tip),
+        ("nam_native_rate_tip", |t| t.nam_native_rate_tip),
+        ("nam_remove_stage_tip", |t| t.nam_remove_stage_tip),
+        ("nam_open_folder_tip", |t| t.nam_open_folder_tip),
+        ("nam_rescan_tip", |t| t.nam_rescan_tip),
+    ];
+
+    #[test]
+    fn tip_keys_are_filled_and_translated() {
+        assert_eq!(TIP_KEYS.len(), 11);
+        for (key, get) in TIP_KEYS {
+            for lang in LANGUAGES {
+                let value = get(Translations::for_language(*lang));
+                assert!(!value.trim().is_empty(), "{key} is empty in {lang}");
+                assert_eq!(value, value.trim(), "{key} has stray whitespace in {lang}");
+            }
+            assert_ne!(get(&EN), get(&ZH_CN), "{key} is untranslated");
+        }
+    }
+
+    #[test]
+    fn normalize_tip_names_the_core_target() {
+        let target = format!(
+            "\u{2212}{} dBFS",
+            -rustortion_core::amp::stages::nam::NORMALIZE_TARGET_DBFS
+        );
+        assert!(EN.nam_normalize_tip.contains(&target), "{target}");
+        assert!(ZH_CN.nam_normalize_tip.contains(&target), "{target}");
     }
 
     #[test]

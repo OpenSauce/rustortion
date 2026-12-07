@@ -5,10 +5,10 @@ use iced::widget::{button, center, column, container, opaque, row, stack, text, 
 use iced::{Alignment, Element, Length};
 
 use crate::components::dialogs::common::dialog_title_row;
-use crate::components::widgets::common::styled_pick_list;
+use crate::components::widgets::common::{styled_pick_list, tip};
 use crate::font::{Icon, icon};
 use crate::messages::Message;
-use crate::theme::{self, ColorTheme, GUTTER, ICON_CELL, SPACE_L, SPACE_M, SPACE_S, SPACE_XS};
+use crate::theme::{self, ColorTheme, GUTTER, ICON_CELL, SPACE_L, SPACE_M};
 use crate::tr;
 
 /// The narrow sheet width (H-13: sheets are 640 / 480 / 360).
@@ -33,14 +33,7 @@ pub fn glyph<'a>() -> Element<'a, Message> {
     .padding(0)
     .style(theme::icon_button)
     .on_press(Message::OpenSettingsSheet);
-    tooltip(
-        cell,
-        container(text(tr!(settings)).size(theme::TYPE_META))
-            .padding([SPACE_XS, SPACE_S])
-            .style(theme::panel),
-        tooltip::Position::Bottom,
-    )
-    .into()
+    tip(cell, tr!(settings), tooltip::Position::Bottom)
 }
 
 /// The sheet: title and Close, then one "Theme" row.
