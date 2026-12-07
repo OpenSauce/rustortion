@@ -6,6 +6,7 @@ use selection::ChainEdit;
 mod look;
 mod pane;
 pub mod selection;
+pub mod status;
 pub mod tree;
 mod view;
 

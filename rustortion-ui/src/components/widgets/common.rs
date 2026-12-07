@@ -268,6 +268,8 @@ pub struct StageViewState {
     pub bypassed: bool,
     /// The app's palette, which picks the matching dim theme.
     pub theme: ColorTheme,
+    /// Device rate × oversampling, 0 while unknown: what a NAM stage's status is judged against.
+    pub engine_rate: u32,
 }
 
 // ── Bypass dimming (Design A K-5) ───────────────────────────────────────────
@@ -430,20 +432,50 @@ fn bypassed_tag(bypassed: bool) -> Option<String> {
     bypassed.then(|| tr!(bypassed).to_uppercase())
 }
 
+/// The word after a title, in capitals: `BYPASSED`, or a NAM link row's warning (AM-5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TitleTag {
+    Bypassed(String),
+    Warning(String),
+}
+
+/// Bypassed wins: a stage out of the signal path shows only `BYPASSED` (AM-5, SG-11).
+fn title_tag(bypassed: bool, warning: Option<String>) -> Option<TitleTag> {
+    if bypassed {
+        bypassed_tag(true).map(TitleTag::Bypassed)
+    } else {
+        warning.map(TitleTag::Warning)
+    }
+}
+
 /// `name` (dimmed if bypassed) then the bypassed tag in the meta colour; fills the row.
 fn titled<'a>(
     name: impl Into<Element<'a, Message>>,
     bypassed: bool,
     theme: ColorTheme,
 ) -> Element<'a, Message> {
+    titled_with(name, bypassed, title_tag(bypassed, None), theme)
+}
+
+/// `name` (dimmed if bypassed) then `tag`, meta for bypassed and warning colour for a warning.
+fn titled_with<'a>(
+    name: impl Into<Element<'a, Message>>,
+    bypassed: bool,
+    tag: Option<TitleTag>,
+    theme: ColorTheme,
+) -> Element<'a, Message> {
     let mut title_row = row![dimmed_if(bypassed, theme, name)]
         .spacing(SPACE_M)
         .align_y(Alignment::Center);
-    if let Some(tag) = bypassed_tag(bypassed) {
+    if let Some(tag) = tag {
+        let (words, style): (String, fn(&iced::Theme) -> text::Style) = match tag {
+            TitleTag::Bypassed(words) => (words, theme::text_meta),
+            TitleTag::Warning(words) => (words, theme::text_warning),
+        };
         title_row = title_row.push(
-            text(tag)
+            text(words)
                 .size(TYPE_META)
-                .style(theme::text_meta)
+                .style(style)
                 .wrapping(Wrapping::None),
         );
     }
@@ -536,11 +568,13 @@ fn on_stage_band<'a>(header: impl Into<Element<'a, Message>>) -> Element<'a, Mes
         .into()
 }
 
-/// A stage drawn as one row with no body: [⏻] label [Open ›] [↑] [↓] [×], with the
-/// collapse cell left empty so ⏻ and the label line up with every stage header. The rail
-/// plus its band (H-10).
+/// A stage drawn as one row with no body: [⏻] label [tag] [Open ›] [↑] [↓] [×].
+///
+/// The collapse cell is left empty so ⏻ and the label line up with every stage header; the
+/// rail plus its band (H-10). `warning` is the tag unless the stage is bypassed (AM-5).
 pub fn stage_link_row<'a>(
     label: String,
+    warning: Option<String>,
     idx: usize,
     state: &StageViewState,
     open_label: &'a str,
@@ -550,13 +584,14 @@ pub fn stage_link_row<'a>(
         Space::new().width(ICON_CELL),
         bypass_button(idx, state.bypassed),
         Space::new().width(SPACE_S),
-        titled(
+        titled_with(
             text(label)
                 .size(TYPE_HEAD)
                 .font(HEAD_FONT)
                 .style(theme::text_title)
                 .wrapping(Wrapping::WordOrGlyph),
             state.bypassed,
+            title_tag(state.bypassed, warning),
             state.theme,
         ),
         // Thinner than a word button's padding, so it fits the 24 px band.
@@ -836,6 +871,22 @@ mod tests {
         crate::i18n::set_language(crate::i18n::Language::English);
         assert_eq!(bypassed_tag(true).as_deref(), Some("BYPASSED"));
         assert_eq!(bypassed_tag(false), None);
+    }
+
+    #[test]
+    fn a_bypassed_link_row_shows_only_bypassed() {
+        // AM-5: the warning goes where BYPASSED goes, and BYPASSED wins.
+        crate::i18n::set_language(crate::i18n::Language::English);
+        let warning = || Some("MODEL NOT FOUND".to_owned());
+        assert_eq!(
+            title_tag(false, warning()),
+            Some(TitleTag::Warning("MODEL NOT FOUND".into()))
+        );
+        assert_eq!(
+            title_tag(true, warning()),
+            Some(TitleTag::Bypassed("BYPASSED".into()))
+        );
+        assert_eq!(title_tag(false, None), None);
     }
 
     #[test]

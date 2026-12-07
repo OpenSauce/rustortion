@@ -2,6 +2,7 @@ use iced::Element;
 
 use rustortion_core::amp::stages::nam::NamConfig;
 
+use crate::components::nam_browser::status::{self, NamStatus};
 use crate::components::nam_browser::tree::leaf_label;
 use crate::components::widgets::common::{SliderSpec, StageViewState, stage_link_row};
 use crate::messages::{Message, NamTabMessage};
@@ -59,18 +60,24 @@ pub const MIX: SliderSpec = SliderSpec::new("/mix", 0.0, 1.0, D.mix, 0.01);
 /// Every slider the pane draws.
 pub const SLIDERS: [SliderSpec; 3] = [INPUT_GAIN, OUTPUT_GAIN, MIX];
 
-/// "NAM 2 · leaf", or the no-model text when nothing is loaded.
+/// "NAM 2 · leaf"; an empty stage is "NAM 1" alone, since its tag says why (AM-5).
 fn row_label(idx: usize, cfg: &NamConfig) -> String {
-    let model = cfg
-        .model_name
-        .as_deref()
-        .map_or_else(|| tr!(nam_no_model_loaded), leaf_label);
-    format!("{} {} · {model}", tr!(stage_nam), idx + 1)
+    let stage = format!("{} {}", tr!(stage_nam), idx + 1);
+    match cfg.model_name.as_deref() {
+        Some(key) => format!("{stage} · {}", leaf_label(key)),
+        None => stage,
+    }
+}
+
+/// The link row's warning tag: the status's words in capitals (AM-5).
+pub(crate) fn row_tag(status: NamStatus) -> Option<String> {
+    status.reason().map(str::to_uppercase)
 }
 
 pub fn view(idx: usize, cfg: &NamConfig, state: StageViewState) -> Element<'_, Message> {
     stage_link_row(
         row_label(idx, cfg),
+        row_tag(status::of_config(cfg, state.engine_rate)),
         idx,
         &state,
         tr!(nam_open),
@@ -94,7 +101,25 @@ mod tests {
         );
         assert_eq!(
             row_label(0, &NamConfig::default()),
-            format!("{} 1 · {}", tr!(stage_nam), tr!(nam_no_model_loaded))
+            format!("{} 1", tr!(stage_nam))
+        );
+    }
+
+    #[test]
+    fn the_row_tag_is_the_reason_in_capitals() {
+        crate::i18n::set_language(crate::i18n::Language::English);
+        assert_eq!(row_tag(NamStatus::Ready), None);
+        assert_eq!(
+            row_tag(NamStatus::Empty).as_deref(),
+            Some("NO MODEL LOADED")
+        );
+        assert_eq!(
+            row_tag(NamStatus::Missing).as_deref(),
+            Some("MODEL NOT FOUND")
+        );
+        assert_eq!(
+            row_tag(NamStatus::RateMismatch { model_hz: 44_100 }).as_deref(),
+            Some("BYPASSED: SAMPLE RATE MISMATCH")
         );
     }
 
