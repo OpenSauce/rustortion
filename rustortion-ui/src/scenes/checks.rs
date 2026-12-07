@@ -551,8 +551,9 @@ fn readouts_slot_and_tabs_share_one_baseline() {
     // The words' rows: above the 4 px gap and the 2 px underline.
     let words = hairline + 1 - TAB_ROW..hairline - 6;
     let window = rgb(p.window);
-    // INPUT (first tab), the slot's "Saved" and the readouts' "xruns"/"CPU" (from 682).
-    let tab = ink_bottom(&r, words.clone(), GUTTER as u32, 60, window);
+    // INPUT (second tab since TR-1, from 70; its U has the round overshoot the slot's and the
+    // readouts' words have), the slot's "Saved" and the readouts' "xruns"/"CPU" (from 682).
+    let tab = ink_bottom(&r, words.clone(), 66, 112, window);
     let slot = ink_bottom(&r, words.clone(), 340, 380, window);
     let readouts = ink_bottom(&r, words, 682, edge, window);
     assert_eq!(

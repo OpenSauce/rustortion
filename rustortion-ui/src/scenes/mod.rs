@@ -332,8 +332,7 @@ pub fn all() -> Vec<Scene> {
             (800.0, 600.0),
             || {
                 vec![
-                    Message::StageTypeSelected(StageType::Nam),
-                    Message::AddStage,
+                    Message::AddStage(StageType::Nam),
                     Message::TabSelected(Tab::Nam),
                     Message::Nam(NamTabMessage::StageFocused(SCENE_SECOND_NAM_INDEX)),
                     Message::Nam(NamTabMessage::ModelClicked(SCENE_NO_LOUDNESS_MODEL.into())),
@@ -398,8 +397,7 @@ pub fn all() -> Vec<Scene> {
             || {
                 vec![
                     Message::TabSelected(Tab::Effects),
-                    Message::StageTypeSelected(StageType::Eq),
-                    Message::AddStage,
+                    Message::AddStage(StageType::Eq),
                     Message::MoveStageUp(7),
                     Message::MoveStageUp(6),
                     Message::ToggleStageBypass(7),
@@ -550,7 +548,95 @@ pub fn all() -> Vec<Scene> {
     scenes.extend(gate_scenes());
     scenes.extend(bar_scenes());
     scenes.extend(shared_bar_scenes());
+    scenes.extend(tab_scenes());
     scenes
+}
+
+/// RL-3e: the tabs' content states (TR-2, IN-1…IN-4, AM-4), in Rail as drawn.
+fn tab_scenes() -> Vec<Scene> {
+    use Shell::{Plugin, Standalone};
+    let input = |id, shell, messages: fn() -> Vec<Message>| {
+        let size = match shell {
+            Plugin => (900.0, 700.0),
+            Standalone => (800.0, 600.0),
+        };
+        Scene::new(id, shell, size, messages).with_theme(ColorTheme::Rail)
+    };
+    vec![
+        // TR-2: no saved tab, so the window opens on NAM.
+        Scene::new(
+            "standalone-first-launch-rail-800x600",
+            Standalone,
+            (800.0, 600.0),
+            Vec::new,
+        )
+        .with_theme(ColorTheme::Rail)
+        .with_prepare(|app| app.active_tab = Tab::default()),
+        // IN-3 / IN-4: Pitch Off and both filters off: grey rails, dim titles, no tag.
+        input("standalone-input-off-rail-800x600", Standalone, input_off),
+        input("plugin-input-off-rail-900x700", Plugin, input_off),
+        // IN-3: shifting lights the rail and adds the latency note (`input-pitch-800x600.png`).
+        input(
+            "standalone-input-shifted-rail-800x600",
+            Standalone,
+            input_shifted,
+        ),
+        input("plugin-input-shifted-rail-900x700", Plugin, input_shifted),
+        // AM-4: no effects in the chain.
+        Scene::new(
+            "standalone-effects-empty-rail-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || {
+                vec![
+                    Message::TabSelected(Tab::Effects),
+                    Message::RemoveStage(6),
+                    Message::RemoveStage(5),
+                ]
+            },
+        )
+        .with_theme(ColorTheme::Rail),
+        // AM-4: 64 stages, so the add control is the locked look-alike.
+        Scene::new(
+            "standalone-amp-full-rail-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || {
+                vec![
+                    Message::TabSelected(Tab::Amp),
+                    Message::SetStages(full_chain()),
+                ]
+            },
+        )
+        .with_theme(ColorTheme::Rail),
+    ]
+}
+
+fn input_off() -> Vec<Message> {
+    vec![
+        Message::TabSelected(Tab::Io),
+        Message::InputFilterHighpassToggle(false),
+        Message::InputFilterLowpassToggle(false),
+    ]
+}
+
+/// Pitch -2 with Lowpass off, as `input-pitch-800x600.png` draws it.
+fn input_shifted() -> Vec<Message> {
+    vec![
+        Message::TabSelected(Tab::Io),
+        Message::PitchShiftChanged(-2),
+        Message::InputFilterLowpassToggle(false),
+    ]
+}
+
+/// The scene chain padded with Levels to the chain's capacity.
+fn full_chain() -> Vec<StageConfig> {
+    let mut chain = scene_chain();
+    chain.resize(
+        rustortion_core::amp::chain::DEFAULT_CHAIN_CAPACITY,
+        StageConfig::from(StageType::Level),
+    );
+    chain
 }
 
 /// NG-4 gate dot states (`claude/design/ng-gate/mockups`): the scene chain's gate at position 0,
@@ -995,8 +1081,7 @@ fn amp_stage_second(stage: StageType) -> Vec<Message> {
     // Added at the end of the amp stages (index 5), then moved up to index 1.
     vec![
         Message::TabSelected(Tab::Amp),
-        Message::StageTypeSelected(stage),
-        Message::AddStage,
+        Message::AddStage(stage),
         Message::MoveStageUp(5),
         Message::MoveStageUp(4),
         Message::MoveStageUp(3),
@@ -1101,8 +1186,8 @@ fn scene_app(backend: SceneBackend) -> SharedApp<SceneBackend> {
         collapsed_stages: vec![false; stages.len()],
         stages,
         dirty_params: HashMap::new(),
-        active_tab: Tab::default(),
-        selected_stage_type: StageType::default(),
+        // As a shell restoring a saved tab; `standalone-first-launch-800x600` shows the default.
+        active_tab: Tab::Amp,
         ir_cabinet_control,
         pitch_shift_control: PitchShiftControl::new(0),
         preset_handler,
@@ -1474,7 +1559,10 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing scene {id}"))
                 .app();
             assert_eq!(app.gate_dot(0), want, "{id}");
-            let shown = match app.status.shown(BarState::default()) {
+            let shown = match app.status.shown(BarState {
+                tab: app.active_tab,
+                ..BarState::default()
+            }) {
                 Some(Shown::Hint(text)) => Some(text),
                 _ => None,
             };
@@ -1482,6 +1570,121 @@ mod tests {
         }
         let collapsed = by_id("standalone-gate-collapsed-rail-800x600").expect("scene");
         assert!(collapsed.app().collapsed_stages[0]);
+    }
+
+    /// RL-3e: the tab scenes are in the state they name.
+    #[test]
+    fn tab_scenes_put_the_app_in_the_state_they_name() {
+        use crate::components::input_filter_control;
+        let app = |id: &str| by_id(id).unwrap_or_else(|| panic!("missing {id}")).app();
+
+        assert_eq!(
+            app("standalone-first-launch-rail-800x600").active_tab,
+            Tab::Nam
+        );
+        for id in [
+            "standalone-input-off-rail-800x600",
+            "plugin-input-off-rail-900x700",
+        ] {
+            let off = app(id);
+            assert_eq!(off.active_tab, Tab::Io, "{id}");
+            assert!(off.pitch_shift_control.is_off(), "{id}");
+            assert!(
+                input_filter_control::is_off(&off.input_filter_config),
+                "{id}"
+            );
+        }
+        for id in [
+            "standalone-input-shifted-rail-800x600",
+            "plugin-input-shifted-rail-900x700",
+        ] {
+            let shifted = app(id);
+            assert_eq!(shifted.pitch_shift_control.get_semitones(), -2, "{id}");
+            assert!(!input_filter_control::is_off(&shifted.input_filter_config));
+        }
+        let empty = app("standalone-effects-empty-rail-800x600");
+        assert_eq!(empty.active_tab, Tab::Effects);
+        assert!(
+            !empty
+                .stages
+                .iter()
+                .any(|s| s.category() == crate::stages::StageCategory::Effect)
+        );
+        assert_eq!(
+            app("standalone-amp-full-rail-800x600").stages.len(),
+            rustortion_core::amp::chain::DEFAULT_CHAIN_CAPACITY
+        );
+    }
+
+    fn rgb(color: iced::Color) -> [u8; 3] {
+        let [r, g, b, _] = color.into_rgba8();
+        [r, g, b]
+    }
+
+    fn pixel(r: &render::Rendered, x: u32, y: u32) -> [u8; 3] {
+        let i = ((y * r.width + x) * 4) as usize;
+        [r.rgba[i], r.rgba[i + 1], r.rgba[i + 2]]
+    }
+
+    /// The longest run of `color` down the rail's column (the rail is the column's first 3 px).
+    fn rail_run(scene_id: &str, color: fn(&crate::theme::Palette) -> iced::Color) -> u32 {
+        let scene = by_id(scene_id).expect("scene");
+        let want = rgb(color(scene.theme.palette()));
+        let r = render::render(&scene).expect("render");
+        let x = crate::theme::GUTTER as u32 + 1;
+        let (mut best, mut run) = (0, 0);
+        for y in 0..r.height {
+            run = if pixel(&r, x, y) == want { run + 1 } else { 0 };
+            best = best.max(run);
+        }
+        best
+    }
+
+    #[test]
+    fn an_input_unit_out_of_the_path_has_a_grey_rail() {
+        // IN-3 / IN-4: Off and both filters off draw grey rails and no accent; shifting
+        // lights both (Highpass is still on). A unit is at least band, gap and row tall.
+        let unit = (crate::theme::HEADER_HEIGHT + crate::theme::SPACE_XS) as u32;
+        for host in [
+            "standalone-input-{}-rail-800x600",
+            "plugin-input-{}-rail-900x700",
+        ] {
+            let off = host.replace("{}", "off");
+            assert_eq!(rail_run(&off, |p| p.accent), 0, "{off}: accent rail");
+            assert!(rail_run(&off, |p| p.raised) > unit, "{off}: grey rail");
+            let shifted = host.replace("{}", "shifted");
+            assert!(rail_run(&shifted, |p| p.accent) > unit, "{shifted}");
+        }
+    }
+
+    /// The box of `field`-coloured pixels that starts on the column's left edge: x, width,
+    /// height. Only the add control's field starts there (stage fields start at 174).
+    fn add_control_box(scene_id: &str) -> (u32, u32, u32) {
+        let scene = by_id(scene_id).expect("scene");
+        let field = rgb(scene.theme.palette().field);
+        let r = render::render(&scene).expect("render");
+        let left = crate::theme::GUTTER as u32;
+        let rows: Vec<u32> = (0..r.height)
+            .filter(|&y| (left..left + 4).any(|x| pixel(&r, x, y) == field))
+            .collect();
+        let (top, bottom) = (rows[0], rows[rows.len() - 1]);
+        let xs: Vec<u32> = (top..=bottom)
+            .flat_map(|y| (0..r.width / 2).map(move |x| (x, y)))
+            .filter(|&(x, y)| pixel(&r, x, y) == field)
+            .map(|(x, _)| x)
+            .collect();
+        let (x0, x1) = (xs.iter().min().copied(), xs.iter().max().copied());
+        let (x0, x1) = (x0.expect("field"), x1.expect("field"));
+        (x0, x1 + 1 - x0, bottom + 1 - top)
+    }
+
+    #[test]
+    fn the_locked_add_control_is_the_live_one_s_box() {
+        // AM-3: 164 px on the column edge, 22 px tall; AM-4 / F-5: the look-alike swaps in
+        // without a pixel jump.
+        let live = add_control_box("standalone-amp-rail-800x600");
+        assert_eq!(live, (20, 164, 22));
+        assert_eq!(add_control_box("standalone-amp-full-rail-800x600"), live);
     }
 
     #[test]

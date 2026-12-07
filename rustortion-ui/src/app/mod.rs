@@ -64,7 +64,6 @@ pub struct SharedApp<B: ParamBackend> {
     pub collapsed_stages: Vec<bool>,
     pub dirty_params: HashMap<(usize, &'static str), f32>,
     pub active_tab: Tab,
-    pub selected_stage_type: StageType,
     pub ir_cabinet_control: IrCabinetControl,
     pub pitch_shift_control: PitchShiftControl,
     pub preset_handler: PresetHandler,
@@ -150,7 +149,6 @@ impl<B: ParamBackend> SharedApp<B> {
         match message {
             Message::TabSelected(tab) => {
                 self.active_tab = tab;
-                self.sync_stage_type_with_tab(tab);
                 // Pin the implicit "first NAM stage" so a later reorder can't change what is shown.
                 if tab == Tab::Nam
                     && let Some(idx) = self.nam_browser.focused_stage(&self.stages)
@@ -186,12 +184,9 @@ impl<B: ParamBackend> SharedApp<B> {
                 self.backend.set_input_filter(&self.input_filter_config);
             }
             Message::RebuildTick => self.flush_dirty_params(),
-            Message::AddStage => {
+            Message::AddStage(kind) => {
                 let mark = self.gate_meters.mark();
-                if self
-                    .insert_stage(StageConfig::from(self.selected_stage_type))
-                    .is_some()
-                {
+                if self.insert_stage(StageConfig::from(kind)).is_some() {
                     self.gate_meters.edit_sent(mark);
                 }
             }
@@ -279,9 +274,6 @@ impl<B: ParamBackend> SharedApp<B> {
                     self.backend.set_bypass(idx, new_state);
                     self.backend.persist_chain_state(&self.stages);
                 }
-            }
-            Message::StageTypeSelected(stage_type) => {
-                self.selected_stage_type = stage_type;
             }
             Message::IrSelected(ir_name) => {
                 self.ir_cabinet_control
@@ -455,8 +447,8 @@ impl<B: ParamBackend> SharedApp<B> {
                 };
                 (fixed(fill(words, &[&stage_label(*idx)?])), None, false)
             }
-            Message::AddStage => {
-                let kind = self.selected_stage_type;
+            Message::AddStage(kind) => {
+                let kind = *kind;
                 let at = self.category_end_index(kind.category());
                 let label = history::stage_label(kind, at);
                 (fixed(fill(tr!(step_add), &[&label])), None, false)
@@ -795,25 +787,6 @@ impl<B: ParamBackend> SharedApp<B> {
     }
 
     // -- Helpers -------------------------------------------------------------
-
-    /// Reset `selected_stage_type` to the first stage of the new tab's category.
-    fn sync_stage_type_with_tab(&mut self, tab: Tab) {
-        let Some(category) = tab.stage_category() else {
-            return;
-        };
-
-        if self.selected_stage_type.category() == category {
-            return;
-        }
-
-        if let Some(first) = StageType::ALL
-            .iter()
-            .copied()
-            .find(|s| s.category() == category)
-        {
-            self.selected_stage_type = first;
-        }
-    }
 
     /// Find the index after the last stage of the given category.
     fn category_end_index(&self, category: StageCategory) -> usize {

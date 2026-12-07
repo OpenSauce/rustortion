@@ -7,21 +7,24 @@ use crate::backend::ParamBackend;
 use crate::components::input_filter_control;
 use crate::components::nam_browser::NamViewContext;
 use crate::components::pitch_shift_control::ENGINE_PICK_WIDTH;
-use crate::components::status_slot::{self, BarState};
+use crate::components::status_slot::{self, BarState, HintKey};
 use crate::components::widgets::common::{
-    HEADER_LEAD, SPACING_NORMAL, StageViewState, TAB_BUTTON_PADDING, TEXT_SIZE_TAB, labeled_row,
-    section, styled_pick_list, text_button,
+    HEADER_LEAD, SPACING_NORMAL, StageViewState, TAB_BUTTON_PADDING, TEXT_SIZE_TAB, hint,
+    labeled_row, locked_pick, section, styled_pick_list,
 };
 use crate::font::HEAD_FONT;
 use crate::messages::Message;
 use crate::stages::{StageCategory, StageConfig, StageType, view_stage_config};
-use crate::tabs::Tab;
+use crate::tabs::TAB_ORDER;
 use crate::theme::{
-    self, GLYPH_SIZE, ICON_CELL, ROW_GAP, SPACE_S, SPACE_XS, STAGE_GAP, TAB_GAP, TARGET_CELL,
+    self, GLYPH_SIZE, ICON_CELL, RAIL_GAP, RAIL_WIDTH, SPACE_M, SPACE_S, SPACE_XS, STAGE_GAP,
+    TAB_GAP, TARGET_CELL,
 };
 use crate::tr;
 use rustortion_core::amp::chain::DEFAULT_CHAIN_CAPACITY;
 
+/// The add control's width (AM-3).
+const ADD_PICK_WIDTH: f32 = 164.0;
 /// Between the status slot and the readouts (SS-1, TR-4).
 const READOUT_GAP: f32 = 16.0;
 /// Puts the readouts' baseline on the tab words' (TR-3), measured on the renders.
@@ -34,17 +37,10 @@ impl<B: ParamBackend> SharedApp<B> {
         const TAB_LINE_HEIGHT: f32 = 16.0;
         const TAB_ROW_HEIGHT: f32 =
             TAB_BUTTON_PADDING[0] + TAB_LINE_HEIGHT + SPACE_XS + theme::TAB_UNDERLINE;
-        let tabs = [
-            (Tab::Io, tr!(tab_io)),
-            (Tab::Amp, tr!(tab_amp)),
-            (Tab::Nam, tr!(tab_nam)),
-            (Tab::Effects, tr!(tab_effects)),
-            (Tab::Cabinet, tr!(tab_cabinet)),
-        ];
-
         let mut tab_row = row![].width(Length::Fill);
 
-        for (tab, label) in tabs {
+        for tab in TAB_ORDER {
+            let label = tab.label();
             let is_active = self.active_tab == tab;
             // F-3: a 2 px bar as wide as the word, accent under the open tab only (H-3).
             let underline: Element<'_, Message> = if is_active {
@@ -164,12 +160,21 @@ impl<B: ParamBackend> SharedApp<B> {
             ));
         }
 
-        let add_bar = self.view_add_stage_bar(category);
+        // AM-4: an empty tab says so under Collapse All, on the text edge.
+        if total_in_category == 0 {
+            stage_col = stage_col.push(
+                container(text(tr!(stages_empty)).style(theme::text_meta)).padding(Padding {
+                    top: SPACE_M,
+                    left: RAIL_WIDTH + RAIL_GAP,
+                    ..Padding::ZERO
+                }),
+            );
+        }
 
         let content = column![
             on_list_edge(collapse_toggle),
             list(stage_col),
-            on_list_edge(add_bar),
+            on_list_edge(self.view_add_control(category)),
         ]
         .spacing(SPACE_XS);
 
@@ -216,28 +221,31 @@ impl<B: ParamBackend> SharedApp<B> {
                     left: 0.0,
                 })
                 .style(theme::text_button)
-                .on_press(Message::ToggleAllStagesCollapse),
+                // AM-4: nothing to collapse on an empty tab.
+                .on_press_maybe(category_has_stages.then_some(Message::ToggleAllStagesCollapse)),
         ]
         .into()
     }
 
-    fn view_add_stage_bar(&self, category: StageCategory) -> Element<'_, Message> {
-        let available_types = StageType::for_category(category);
-        let selected = if self.selected_stage_type.category() == category {
-            Some(self.selected_stage_type)
-        } else {
-            available_types.first().copied()
-        };
+    /// What the add control offers: this tab's stage types, or nothing once the chain is full.
+    pub(super) fn add_choices(&self, category: StageCategory) -> Option<Vec<StageType>> {
+        (self.stages.len() < DEFAULT_CHAIN_CAPACITY).then(|| StageType::for_category(category))
+    }
 
-        // Disable "Add Stage" once the chain hits its capacity cap.
-        let add_msg = (self.stages.len() < DEFAULT_CHAIN_CAPACITY).then_some(Message::AddStage);
-        row![
-            styled_pick_list(available_types, selected, Message::StageTypeSelected),
-            text_button(text(format!("+ {}", tr!(add_stage))), add_msg),
-        ]
-        .spacing(SPACING_NORMAL)
-        .align_y(Alignment::Center)
-        .into()
+    /// AM-3: one pick list that adds the type picked and goes back to its placeholder; AM-4:
+    /// a locked look-alike once the chain holds `DEFAULT_CHAIN_CAPACITY` stages.
+    fn view_add_control(&self, category: StageCategory) -> Element<'_, Message> {
+        match self.add_choices(category) {
+            Some(types) => styled_pick_list(types, None, Message::AddStage)
+                .placeholder(tr!(add_stage_pick))
+                .width(ADD_PICK_WIDTH)
+                .into(),
+            None => hint(
+                locked_pick(tr!(chain_full), ADD_PICK_WIDTH),
+                HintKey::Named("chain_full"),
+                tr!(nam_chain_full),
+            ),
+        }
     }
 
     pub(super) fn view_nam_tab(&self) -> Element<'_, Message> {
@@ -258,13 +266,24 @@ impl<B: ParamBackend> SharedApp<B> {
         view_tab_panel(content.into())
     }
 
-    /// INPUT (I-1…I-4): "Input Filters", one row per filter, then "Engine".
+    /// INPUT: Pitch Shift then Input Filters, two rail units in signal order (IN-1). The
+    /// standalone sets oversampling in its Settings sheet (SE-6); the plugin's row stays here
+    /// until its own sheet takes it (RL-3l).
     pub(super) fn view_io_tab(&self) -> Element<'_, Message> {
-        let input_filters_section = section(
-            tr!(input_filters),
-            input_filter_control::view(&self.input_filter_config, self.theme),
-        );
+        let mut units = column![
+            self.pitch_shift_control
+                .view(self.backend.sample_rate(), self.theme),
+            input_filter_control::unit(&self.input_filter_config, self.theme),
+        ]
+        .spacing(STAGE_GAP);
+        if !self.backend.capabilities().has_settings_dialog {
+            units = units.push(self.view_oversampling_section());
+        }
+        view_tab_panel(list(units).into())
+    }
 
+    /// The plugin's Engine section: the Oversampling Factor row alone.
+    fn view_oversampling_section(&self) -> Element<'_, Message> {
         let oversampling_row = labeled_row(
             tr!(oversampling_factor),
             row![
@@ -279,15 +298,6 @@ impl<B: ParamBackend> SharedApp<B> {
             .spacing(SPACING_NORMAL)
             .align_y(Alignment::Center),
         );
-        let engine_section = section(
-            tr!(engine_section),
-            column![self.pitch_shift_control.view(), oversampling_row]
-                .spacing(ROW_GAP)
-                .into(),
-        );
-
-        let content = list(column![input_filters_section, engine_section].spacing(STAGE_GAP));
-
-        view_tab_panel(content.into())
+        section(tr!(engine_section), oversampling_row.into())
     }
 }

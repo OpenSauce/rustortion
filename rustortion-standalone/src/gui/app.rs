@@ -38,7 +38,6 @@ use rustortion_ui::messages::{
     HotkeyMessage, Message, MidiMessage, NamTabMessage, PresetMessage, SettingsMessage, StoreOp,
     StoreOutcome, TunerMessage,
 };
-use rustortion_ui::stages::StageType;
 use rustortion_ui::theme::ColorTheme;
 use rustortion_ui::tr;
 
@@ -185,7 +184,6 @@ impl AmplifierApp {
             collapsed_stages,
             dirty_params: HashMap::new(),
             active_tab: settings.active_tab,
-            selected_stage_type: StageType::default(),
             ir_cabinet_control,
             pitch_shift_control,
             preset_handler,
@@ -721,7 +719,7 @@ fn adopt_theme(settings: &mut Settings, shown: ColorTheme) -> bool {
 const fn needs_collapse_persist(message: &Message) -> bool {
     matches!(
         message,
-        Message::AddStage
+        Message::AddStage(_)
             | Message::RemoveStage(_)
             | Message::MoveStageUp(_)
             | Message::MoveStageDown(_)
@@ -998,7 +996,6 @@ mod tests {
             collapsed_stages: Vec::new(),
             dirty_params: HashMap::new(),
             active_tab: Tab::default(),
-            selected_stage_type: StageType::default(),
             ir_cabinet_control: IrCabinetControl::default(),
             pitch_shift_control: PitchShiftControl::new(0),
             preset_handler: PresetHandler::new_from_presets(Vec::new()),
@@ -1457,7 +1454,7 @@ mod tests {
     fn chain_layout_changes_persist_the_collapsed_state() {
         use rustortion_ui::messages::NamTabMessage;
         for message in [
-            Message::AddStage,
+            Message::AddStage(rustortion_ui::stages::StageType::Preamp),
             Message::RemoveStage(0),
             Message::MoveStageUp(0),
             Message::MoveStageDown(0),

@@ -56,7 +56,7 @@ fn every_kind() -> Vec<(&'static str, Message)> {
             ),
         ),
         ("stage bypass", Message::ToggleStageBypass(1)),
-        ("add a stage", Message::AddStage),
+        ("add a stage", Message::AddStage(StageType::Preamp)),
         ("remove a stage", Message::RemoveStage(0)),
         ("move a stage", Message::MoveStageDown(0)),
         (
@@ -293,7 +293,6 @@ fn what_is_not_covered_makes_no_step() {
         Message::RebuildTick,
         Message::PeakMeterUpdate,
         Message::StageMeterPoll(iced::time::Instant::now()),
-        Message::StageTypeSelected(StageType::Delay),
         Message::Nam(NamTabMessage::Rescan),
         Message::Nam(NamTabMessage::FilterChanged("x".into())),
         Message::Status(StatusMessage::Tick(iced::time::Instant::now())),
@@ -394,7 +393,7 @@ fn hints_and_results_name_the_step() {
     assert_eq!(status_text(&app).as_deref(), Some("Undid: Preamp 1 off"));
 
     for (m, name) in [
-        (Message::AddStage, "Add Preamp 4"),
+        (Message::AddStage(StageType::Preamp), "Add Preamp 4"),
         (Message::MoveStageDown(0), "Move Preamp 1"),
         (Message::RemoveStage(0), "Remove Preamp 1"),
         (Message::IrBypassed(true), "Cabinet IR"),

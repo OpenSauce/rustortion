@@ -64,6 +64,15 @@ with the pointer's hint and in Tokyo Night), closing (green ring), collapsed and
 `standalone-chain-wrap-800x600` loads a 20-stage chain (24 footer blocks) so the chain wraps to a
 second line; it has bypassed stages (struck through), a NAM stage whose model is not in the registry (warning colour and "!")
 and the IR bypassed (CAB struck through).
+The tabs' content states (RL-3 TR-2, IN, AM-4), all in Rail. Every other scene starts on AMP, as a
+shell restoring a saved tab; `standalone-first-launch-rail-800x600` has no saved tab and opens on
+NAM. `standalone-input-off-rail-800x600` and `plugin-input-off-rail-900x700` show Pitch Off and both
+filters off (grey rails, dim titles, no tag). `standalone-input-shifted-rail-800x600` and
+`plugin-input-shifted-rail-900x700` show Pitch -2 with Lowpass off (lit rails and the latency note); the
+plugin's Engine section with Oversampling stays until its own sheet takes it.
+`standalone-effects-empty-rail-800x600` shows EFFECTS with no effect stages (the empty line, Collapse All
+off). `standalone-amp-full-rail-800x600` holds 64 stages, so the add control is the locked `Chain full`
+look-alike.
 
 `src/scenes/checks.rs` measures layout on renders (band edge against the tab hairline on lists that
 scroll and lists that fit; an off input filter's dimming and its slider still taking a press).

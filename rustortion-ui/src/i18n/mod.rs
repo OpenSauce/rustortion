@@ -324,6 +324,14 @@ pub struct Translations {
     pub highpass: &'static str,
     pub lowpass: &'static str,
 
+    // Tab content (RL-3e): the INPUT units, the add control, an empty tab
+    pub pitch_semitones: &'static str,
+    pub pitch_off: &'static str,
+    pub pitch_latency: &'static str,
+    pub add_stage_pick: &'static str,
+    pub chain_full: &'static str,
+    pub stages_empty: &'static str,
+
     // Peak meter / status
     pub xruns: &'static str,
     pub cpu: &'static str,
@@ -683,6 +691,14 @@ pub static EN: Translations = Translations {
     highpass: "Highpass",
     lowpass: "Lowpass",
 
+    // Tab content (RL-3e)
+    pitch_semitones: "Semitones",
+    pitch_off: "Off",
+    pitch_latency: "Adds {} ms latency",
+    add_stage_pick: "+ Add Stage...",
+    chain_full: "Chain full",
+    stages_empty: "No stages on this tab yet. Add one below.",
+
     // Peak meter / status
     xruns: "xruns",
     cpu: "CPU",
@@ -1032,6 +1048,14 @@ pub static ZH_CN: Translations = Translations {
     input_filters: "输入滤波器",
     highpass: "高通",
     lowpass: "低通",
+
+    // Tab content (RL-3e)
+    pitch_semitones: "半音",
+    pitch_off: "关",
+    pitch_latency: "增加 {} 毫秒延迟",
+    add_stage_pick: "+ 添加级...",
+    chain_full: "信号链已满",
+    stages_empty: "此页还没有级。请在下方添加。",
 
     // Peak meter / status
     xruns: "欠载",
@@ -1383,6 +1407,30 @@ mod tests {
             (|t| t.step_input_filters, "Input Filters", "输入滤波器"),
             (|t| t.step_load, "Load '{}'", "载入 '{}'"),
             (|t| t.revert, "Revert", "还原"),
+        ];
+        for (get, en, zh) in keys {
+            assert_eq!((get(&EN), get(&ZH_CN)), (en, zh));
+        }
+    }
+
+    /// RL-3e: the INPUT units and the add control, as RL-3 §L has them.
+    #[test]
+    fn tab_content_keys() {
+        let keys: [(Getter, &str, &str); 6] = [
+            (|t| t.pitch_semitones, "Semitones", "半音"),
+            (|t| t.pitch_off, "Off", "关"),
+            (
+                |t| t.pitch_latency,
+                "Adds {} ms latency",
+                "增加 {} 毫秒延迟",
+            ),
+            (|t| t.add_stage_pick, "+ Add Stage...", "+ 添加级..."),
+            (|t| t.chain_full, "Chain full", "信号链已满"),
+            (
+                |t| t.stages_empty,
+                "No stages on this tab yet. Add one below.",
+                "此页还没有级。请在下方添加。",
+            ),
         ];
         for (get, en, zh) in keys {
             assert_eq!((get(&EN), get(&ZH_CN)), (en, zh));
