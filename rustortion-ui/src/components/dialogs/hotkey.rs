@@ -1,16 +1,10 @@
+use iced::Element;
 use iced::keyboard::{Key, Modifiers};
-use iced::widget::{button, column, row, rule, space};
-use iced::{Alignment, Element, Length};
 
-use super::common::{
-    dialog_container, dialog_section_container, dialog_title_row, input_captured_view,
-    mapping_list_view, waiting_for_input_view,
-};
-use super::{DIALOG_CONTENT_PADDING, DIALOG_CONTENT_SPACING};
-use crate::components::widgets::common::SPACING_NORMAL;
+use super::common::{Sheet, word};
 use crate::hotkey::{HotkeyMapping, is_uncapturable_key, serialize_key, serialize_modifiers};
 use crate::messages::HotkeyMessage;
-use crate::theme;
+use crate::theme::{self, SHEET_WIDTH};
 use crate::tr;
 
 /// State for the "learning" mode where we wait for a key press
@@ -162,45 +156,25 @@ impl HotkeyDialog {
         if !self.show_dialog {
             return None;
         }
-
-        let title_row = dialog_title_row(tr!(hotkey_settings), HotkeyMessage::Close);
-
-        // Mappings section
-        let mappings_section = self.mappings_section_view();
-
-        let dialog_content = column![
-            title_row,
-            rule::horizontal(1).style(theme::rule),
-            mappings_section,
-        ]
-        .spacing(DIALOG_CONTENT_SPACING)
-        .padding(DIALOG_CONTENT_PADDING)
-        .width(Length::Fill)
-        .height(Length::Fill);
-
-        Some(dialog_container(dialog_content.into()))
-    }
-
-    fn mappings_section_view(&self) -> Element<'_, HotkeyMessage> {
-        let header = iced::widget::text(tr!(hotkeys))
-            .size(theme::TYPE_HEAD)
-            .font(crate::font::HEAD_FONT)
-            .style(theme::text_title);
-
-        let add_button = if self.learning_state == LearningState::Idle {
-            button(tr!(add_mapping))
-                .on_press(HotkeyMessage::StartLearning)
-                .style(theme::text_button)
+        let learn = if self.learning_state == LearningState::Idle {
+            word(
+                tr!(add_mapping),
+                Some(HotkeyMessage::StartLearning),
+                theme::text_button,
+            )
         } else {
-            button(tr!(cancel))
-                .on_press(HotkeyMessage::CancelLearning)
-                .style(theme::danger_button)
+            word(
+                tr!(cancel),
+                Some(HotkeyMessage::CancelLearning),
+                theme::danger_button,
+            )
         };
-
-        let learning_content: Element<'_, HotkeyMessage> = match &self.learning_state {
-            LearningState::Idle => column![].into(),
-            LearningState::WaitingForInput => waiting_for_input_view(tr!(press_any_key)),
-            LearningState::InputCaptured { description, .. } => input_captured_view(
+        let sheet = Sheet::new(SHEET_WIDTH, tr!(hotkey_settings), HotkeyMessage::Close)
+            .band(tr!(hotkeys), Some(learn.into()));
+        let sheet = match &self.learning_state {
+            LearningState::Idle => sheet,
+            LearningState::WaitingForInput => sheet.waiting(tr!(press_any_key)),
+            LearningState::InputCaptured { description, .. } => sheet.captured(
                 description,
                 &self.available_presets,
                 self.selected_preset_for_mapping.clone(),
@@ -208,26 +182,15 @@ impl HotkeyDialog {
                 HotkeyMessage::ConfirmMapping,
             ),
         };
-
-        // Existing mappings list
-        let mappings_list = mapping_list_view(
-            self.mappings
-                .iter()
-                .map(|m| (m.description.clone(), m.preset_name.clone()))
-                .collect(),
-            tr!(no_mappings_configured),
-            HotkeyMessage::RemoveMapping,
-        );
-
-        dialog_section_container(
-            column![
-                row![header, space::horizontal(), add_button].align_y(Alignment::Center),
-                learning_content,
-                mappings_list,
-            ]
-            .spacing(SPACING_NORMAL)
-            .padding(SPACING_NORMAL)
-            .into(),
+        let mappings = self
+            .mappings
+            .iter()
+            .map(|m| (m.description.clone(), m.preset_name.clone()))
+            .collect();
+        Some(
+            sheet
+                .mappings(mappings, HotkeyMessage::RemoveMapping)
+                .into_element(),
         )
     }
 }

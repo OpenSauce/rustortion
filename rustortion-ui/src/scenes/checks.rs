@@ -5,7 +5,7 @@ use iced::{Color, Point, Size};
 use rustortion_core::preset::InputFilterConfig;
 
 use super::by_id;
-use super::render::{Rendered, press_at, render, render_element};
+use super::render::{Rendered, click_at, press_at, render, render_element};
 use crate::components::input_filter_control;
 use crate::messages::Message;
 use crate::theme::{ColorTheme, GUTTER};
@@ -133,4 +133,105 @@ fn an_off_filter_dims_its_slider_but_not_its_name_and_still_drags() {
             .any(|m| matches!(m, Message::InputFilterLowpassCutoff(_))),
         "no Lowpass cutoff message: {messages:?}"
     );
+}
+
+/// The left and right x of the sheet: the run of exact window colour through row `y`,
+/// which under the scrim only the sheet has.
+fn sheet_edges(r: &Rendered, y: u32, window: Color) -> (u32, u32) {
+    let want = rgb(window);
+    let xs: Vec<u32> = (0..r.width).filter(|&x| pixel(r, x, y) == want).collect();
+    (*xs.first().expect("sheet"), *xs.last().expect("sheet"))
+}
+
+#[test]
+fn dialog_sheets_are_centred_at_their_widths_with_bands_edge_to_edge() {
+    // D-1: 640 for Settings, MIDI and Hotkeys, centred on an 800 window.
+    // D-3: bands run from the sheet's padding edge to its other padding edge.
+    for (id, width) in [
+        ("standalone-settings-rail-800x600", 640),
+        ("standalone-midi-rail-800x600", 640),
+        ("standalone-hotkeys-rail-800x600", 640),
+    ] {
+        let scene = by_id(id).expect("scene");
+        let p = scene.theme.palette();
+        let r = render(&scene).expect("render");
+        let left = (800 - width) / 2;
+        // A row in the sheet's top padding, where nothing is drawn over it.
+        let top = (0..r.height)
+            .find(|&y| pixel(&r, 400, y) == rgb(p.window))
+            .expect("sheet top");
+        assert_eq!(
+            sheet_edges(&r, top + 2, p.window),
+            (left, left + width - 1),
+            "{id}"
+        );
+        if width == 640 {
+            let band = right_edge(&r, p.band).expect("band");
+            assert_eq!(band, left + width - GUTTER as u32 - 1, "{id}: band end");
+        }
+    }
+}
+
+/// Every point in the window's left strip (outside any sheet) that publishes a message.
+fn live_points(scene_id: &str) -> Vec<(Point, Vec<Message>)> {
+    let scene = by_id(scene_id).expect("scene");
+    let app = scene.app();
+    (150..560)
+        .step_by(6)
+        .flat_map(|y| {
+            (24..76)
+                .step_by(6)
+                .map(move |x| Point::new(x as f32, y as f32))
+        })
+        .filter_map(|at| {
+            let messages = click_at(scene.root(&app), scene.size, at).expect("click");
+            (!messages.is_empty()).then_some((at, messages))
+        })
+        .collect()
+}
+
+#[test]
+fn the_scrim_takes_every_click() {
+    // D-2: the window under a sheet is drawn but takes no clicks, and clicking the scrim
+    // does nothing.
+    let window = live_points("standalone-amp-rail-800x600");
+    assert!(!window.is_empty(), "no live point on the bare window");
+    let scene = by_id("standalone-settings-rail-800x600").expect("scene");
+    let app = scene.app();
+    for (at, _) in window {
+        let messages = click_at(scene.root(&app), scene.size, at).expect("click");
+        assert!(messages.is_empty(), "press at {at:?} reached {messages:?}");
+    }
+}
+
+#[test]
+fn confirm_mapping_waits_for_a_preset() {
+    // D-7: Confirm Mapping is disabled until a preset is chosen.
+    let confirm = |m: &Message| {
+        matches!(
+            m,
+            Message::Hotkey(crate::messages::HotkeyMessage::ConfirmMapping)
+        )
+    };
+    let chosen = by_id("standalone-hotkeys-rail-800x600").expect("scene");
+    let app = chosen.app();
+    let at = (200..450)
+        .step_by(2)
+        .flat_map(|y| {
+            (600..690)
+                .step_by(10)
+                .map(move |x| Point::new(x as f32, y as f32))
+        })
+        .find(|&at| {
+            click_at(chosen.root(&app), chosen.size, at)
+                .expect("press")
+                .iter()
+                .any(confirm)
+        })
+        .expect("Confirm Mapping takes a press once a preset is chosen");
+
+    let unchosen = by_id("standalone-hotkeys-unchosen-rail-800x600").expect("scene");
+    let app = unchosen.app();
+    let messages = click_at(unchosen.root(&app), unchosen.size, at).expect("click");
+    assert!(!messages.iter().any(confirm), "{messages:?}");
 }

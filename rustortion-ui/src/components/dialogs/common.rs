@@ -1,15 +1,38 @@
-use iced::widget::{button, column, container, pick_list, row, scrollable, space, text};
-use iced::{Alignment, Element, Length};
+//! Sheet parts every dialog shares: the scrim, the sheet, bands, rows on the 176 label
+//! column and word buttons (RL-2 §D-1 … §D-4).
 
-use crate::components::widgets::common::{
-    BORDER_RADIUS_DIALOG, PADDING_NORMAL, SPACING_NORMAL, SPACING_TIGHT, TEXT_BUTTON_PADDING,
-    TEXT_SIZE_INFO, TEXT_SIZE_LABEL,
+use iced::widget::{
+    Space, button, center, column, container, opaque, pick_list, row, scrollable, space, stack,
+    text,
 };
-use crate::font::HEAD_FONT;
-use crate::theme;
+use iced::{Alignment, Element, Length, Padding};
+
+use crate::components::widgets::common::{TEXT_BUTTON_PADDING, column_label};
+use crate::font::{EMBEDDED_FONT, HEAD_FONT};
+use crate::theme::{
+    self, DIALOG_LABEL_COLUMN, FIELD_HEIGHT, GLYPH_SIZE, GUTTER, HEADER_HEIGHT, ICON_CELL,
+    ROW_PITCH, SPACE_L, SPACE_M, SPACE_S, SPACE_XS, SPACE_XXS, TYPE_BODY, TYPE_HEAD, TYPE_META,
+};
 use crate::tr;
 
 use super::{DIALOG_TITLE_ROW_SPACING, DIALOG_TITLE_SIZE};
+
+/// Rows sit this far inside the band on both sides (D-3).
+pub const ROW_INSET: f32 = SPACE_M;
+/// Between two sections of a sheet (D-3).
+pub const SECTION_GAP: f32 = SPACE_L;
+/// A word's text ends on an edge; its button padding runs past it.
+const WORD_PAD: f32 = TEXT_BUTTON_PADDING[1];
+/// The title row: a word button's height at the body size.
+const TITLE_ROW_HEIGHT: f32 = 25.0;
+/// A one-line message such as the capture prompt.
+const LINE_HEIGHT: f32 = 20.0;
+/// Debug-log lines: 11 px on a 16 px pitch.
+pub const LOG_LINE_HEIGHT: f32 = 16.0;
+/// Between the capture block and the mapping rows (D-12).
+const CAPTURE_GAP: f32 = 8.0;
+/// Vertical padding that makes a 13 px pick list [`FIELD_HEIGHT`] tall.
+pub const FIELD_PAD_Y: f32 = (FIELD_HEIGHT - TYPE_BODY * 1.3) / 2.0;
 
 /// Standard dialog title row: title text + spacer + close button.
 pub fn dialog_title_row<'a, M: Clone + 'a>(title: &'a str, close_msg: M) -> Element<'a, M> {
@@ -19,10 +42,7 @@ pub fn dialog_title_row<'a, M: Clone + 'a>(title: &'a str, close_msg: M) -> Elem
             .font(HEAD_FONT)
             .style(theme::text_title),
         space::horizontal(),
-        button(tr!(close))
-            .padding(TEXT_BUTTON_PADDING)
-            .style(theme::text_button)
-            .on_press(close_msg),
+        word(tr!(close), Some(close_msg), theme::text_button),
     ]
     .spacing(DIALOG_TITLE_ROW_SPACING)
     .align_y(Alignment::Center)
@@ -30,121 +50,346 @@ pub fn dialog_title_row<'a, M: Clone + 'a>(title: &'a str, close_msg: M) -> Elem
     .into()
 }
 
-/// Outer dialog container with background + rounded border + width(2).
-pub fn dialog_container<'a, M: 'a>(content: Element<'a, M>) -> Element<'a, M> {
-    container(content)
-        .style(|t: &iced::Theme| {
-            container::Style::default()
-                .background(theme::Palette::of(t).window)
-                .border(iced::Border::default().rounded(BORDER_RADIUS_DIALOG))
+/// `main` under a black 60 % scrim that takes every click, `sheet` centred on it (D-1, D-2).
+pub fn over<'a, M: 'a>(
+    main: impl Into<Element<'a, M>>,
+    sheet: impl Into<Element<'a, M>>,
+) -> Element<'a, M> {
+    stack![
+        main.into(),
+        opaque(center(sheet).padding(GUTTER).style(theme::scrim))
+    ]
+    .into()
+}
+
+/// A word button: Apply, Close, Disconnect. Disabled (and in the disabled colour) without a message.
+pub fn word<'a, M: Clone + 'a>(
+    label: &'a str,
+    message: Option<M>,
+    style: fn(&iced::Theme, button::Status) -> button::Style,
+) -> button::Button<'a, M> {
+    button(text(label))
+        .padding(TEXT_BUTTON_PADDING)
+        .style(style)
+        .on_press_maybe(message)
+}
+
+/// A 22 px pick list in the field colour, value in the title colour.
+pub fn field_pick_list<'a, T, M>(
+    options: Vec<T>,
+    selected: Option<T>,
+    on_change: impl Fn(T) -> M + 'a,
+) -> pick_list::PickList<'a, T, Vec<T>, T, M>
+where
+    T: ToString + PartialEq + Clone + 'a,
+    M: Clone + 'a,
+{
+    pick_list(options, selected, on_change)
+        .text_size(TYPE_BODY)
+        .padding([FIELD_PAD_Y, SPACE_M])
+        .width(Length::Fill)
+        .handle(pick_list::Handle::Static(pick_list::Icon {
+            font: EMBEDDED_FONT,
+            code_point: '\u{2304}',
+            size: Some(GLYPH_SIZE.into()),
+            line_height: text::LineHeight::default(),
+            shaping: text::Shaping::Basic,
+        }))
+        .style(theme::pick_list)
+        .menu_style(theme::menu)
+}
+
+/// `label` on the label column, then `field` (D-3). Labels lose their trailing colon (§L).
+fn label_row<'a, M: 'a>(
+    label: &'a str,
+    field: impl Into<Element<'a, M>>,
+) -> iced::widget::Row<'a, M> {
+    row![
+        text(column_label(label))
+            .width(DIALOG_LABEL_COLUMN)
+            .wrapping(text::Wrapping::None)
+            .style(theme::text_label),
+        field.into(),
+    ]
+    .align_y(Alignment::Center)
+    .height(Length::Fill)
+}
+
+/// A dialog under construction. Every part has a fixed height, so the sheet knows its content
+/// height; lists take what is left of the window and so shrink first (D-1).
+pub struct Sheet<'a, M> {
+    width: f32,
+    parts: Vec<Element<'a, M>>,
+    natural: f32,
+    has_list: bool,
+}
+
+impl<'a, M: Clone + 'a> Sheet<'a, M> {
+    pub fn new(width: f32, title: &'a str, close: M) -> Self {
+        let sheet = Self {
+            width,
+            parts: Vec::new(),
+            natural: 0.0,
+            has_list: false,
+        };
+        // The title row alone reaches the sheet's padding edge, so Close ends on it.
+        sheet
+            .push(dialog_title_row(title, close), TITLE_ROW_HEIGHT, 0.0)
+            .gap(SPACE_M)
+    }
+
+    fn push(mut self, part: impl Into<Element<'a, M>>, height: f32, right: f32) -> Self {
+        self.parts.push(
+            container(part)
+                .width(Length::Fill)
+                .height(height)
+                .padding(Padding {
+                    right,
+                    ..Padding::ZERO
+                })
+                .into(),
+        );
+        self.natural += height;
+        self
+    }
+
+    /// A part at its own height (wrapping text, the tuner). Only for sheets without a list,
+    /// which are as tall as their content anyway.
+    pub fn flowing(mut self, part: impl Into<Element<'a, M>>) -> Self {
+        debug_assert!(!self.has_list, "a list would take the slack");
+        self.parts.push(
+            container(part)
+                .width(Length::Fill)
+                .padding(Padding {
+                    right: WORD_PAD,
+                    ..Padding::ZERO
+                })
+                .into(),
+        );
+        self
+    }
+
+    /// `part` at a fixed height, from the band's left edge to its right edge.
+    pub fn part(self, part: impl Into<Element<'a, M>>, height: f32) -> Self {
+        self.push(part, height, WORD_PAD)
+    }
+
+    pub fn gap(self, height: f32) -> Self {
+        self.push(Space::new(), height, 0.0)
+    }
+
+    /// A section head: a band edge to edge, title at the row inset, `trailing` word at the
+    /// right inset (D-3).
+    pub fn band(self, title: &'a str, trailing: Option<Element<'a, M>>) -> Self {
+        let mut head = row![
+            text(title)
+                .size(TYPE_HEAD)
+                .font(HEAD_FONT)
+                .style(theme::text_title),
+            space::horizontal(),
+        ]
+        .align_y(Alignment::Center);
+        if let Some(trailing) = trailing {
+            head = head.push(trailing);
+        }
+        let band = container(head)
+            .padding(Padding {
+                left: ROW_INSET,
+                right: ROW_INSET - WORD_PAD,
+                ..Padding::ZERO
+            })
+            .height(Length::Fill)
+            .align_y(Alignment::Center)
+            .style(theme::band);
+        self.part(band, HEADER_HEIGHT).gap(SPACE_XS)
+    }
+
+    /// `label` | `field`, the field ending on the right inset.
+    pub fn row(self, label: &'a str, field: impl Into<Element<'a, M>>) -> Self {
+        let row = label_row(label, field).padding([0.0, ROW_INSET]);
+        self.part(row, FIELD_HEIGHT)
+    }
+
+    /// `label` | `field` | `action`, the action's word ending on the right inset.
+    pub fn row_with_action(
+        self,
+        label: &'a str,
+        field: impl Into<Element<'a, M>>,
+        action: impl Into<Element<'a, M>>,
+    ) -> Self {
+        let row = label_row(label, row![field.into(), action.into()].spacing(SPACE_XS)).padding(
+            Padding {
+                left: ROW_INSET,
+                right: ROW_INSET - WORD_PAD,
+                ..Padding::ZERO
+            },
+        );
+        self.part(row, FIELD_HEIGHT)
+    }
+
+    /// One line of text at the row inset (a prompt, a status line).
+    pub fn line(self, line: impl Into<Element<'a, M>>) -> Self {
+        let line = container(line)
+            .padding([0.0, ROW_INSET])
+            .height(Length::Fill)
+            .align_y(Alignment::Center);
+        self.part(line, LINE_HEIGHT)
+    }
+
+    /// Word buttons whose text starts and ends on the row insets: `Refresh Ports … Apply`.
+    pub fn words(self, words: impl Into<Element<'a, M>>) -> Self {
+        let words = container(words)
+            .padding([0.0, ROW_INSET - WORD_PAD])
+            .height(Length::Fill)
+            .align_y(Alignment::Center);
+        self.part(words, FIELD_HEIGHT)
+    }
+
+    /// A list that scrolls, shown whole when it fits and giving up height first when not.
+    pub fn list(mut self, list: impl Into<Element<'a, M>>, natural: f32) -> Self {
+        let list = scrollable(list)
+            .direction(theme::scrollbar(SPACE_XS))
+            .style(theme::scrollable)
+            .height(Length::Fill);
+        // Lists share what the window leaves in proportion to their length.
+        let portion = natural.round().clamp(1.0, f32::from(u16::MAX)) as u16;
+        self.parts.push(
+            container(list)
+                .width(Length::Fill)
+                .height(Length::FillPortion(portion))
+                .padding(Padding {
+                    right: WORD_PAD,
+                    ..Padding::ZERO
+                })
+                .into(),
+        );
+        self.natural += natural;
+        self.has_list = true;
+        self
+    }
+
+    /// The prompt while waiting for a key or a control (D-7, D-12).
+    pub fn waiting(self, prompt: &'a str) -> Self {
+        self.line(text(prompt).style(theme::text_warning))
+            .gap(CAPTURE_GAP)
+    }
+
+    /// "Captured: …" in green, then "Assign to" with `Confirm Mapping`, disabled until a
+    /// preset is chosen (D-7, D-12).
+    pub fn captured(
+        self,
+        description: &str,
+        presets: &[String],
+        selected: Option<String>,
+        on_select: impl Fn(String) -> M + 'a,
+        confirm: M,
+    ) -> Self {
+        let confirm = selected.is_some().then_some(confirm);
+        let picker =
+            field_pick_list(presets.to_vec(), selected, on_select).placeholder(tr!(select_preset));
+        self.line(text(format!("{} {description}", tr!(captured))).style(theme::text_success))
+            .gap(SPACE_XXS)
+            .row_with_action(
+                tr!(assign_to),
+                picker,
+                word(tr!(confirm_mapping), confirm, theme::confirm_button),
+            )
+            .gap(CAPTURE_GAP)
+    }
+
+    /// Mapping rows: input on the label column, preset in the title colour, × at the right (D-6).
+    pub fn mappings(
+        self,
+        mappings: Vec<(String, String)>,
+        on_remove: impl Fn(usize) -> M + 'a,
+    ) -> Self {
+        if mappings.is_empty() {
+            return self.line(text(tr!(no_mappings_configured)).style(theme::text_meta));
+        }
+        let natural = mappings.len() as f32 * ROW_PITCH;
+        let rows = mappings
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (input, preset))| {
+                row![
+                    text(input)
+                        .width(DIALOG_LABEL_COLUMN)
+                        .wrapping(text::Wrapping::None)
+                        .style(theme::text_label),
+                    text(preset)
+                        .width(Length::Fill)
+                        .wrapping(text::Wrapping::None)
+                        .style(theme::text_title),
+                    button(text("\u{00d7}").center().width(Length::Fill))
+                        .width(ICON_CELL)
+                        .height(ICON_CELL)
+                        .padding(0)
+                        .style(theme::remove_button)
+                        .on_press(on_remove(idx)),
+                ]
+                .align_y(Alignment::Center)
+                .height(ROW_PITCH)
+                .padding(Padding {
+                    left: ROW_INSET,
+                    right: ROW_INSET - SPACE_S,
+                    ..Padding::ZERO
+                })
+                .into()
+            });
+        self.list(column(rows), natural)
+    }
+
+    /// The sheet: window colour, radius 2, shadow, `width` wide, content height (D-1).
+    pub fn into_element(self) -> Element<'a, M> {
+        let body = column(self.parts).width(Length::Fill);
+        let padding = Padding {
+            right: GUTTER - WORD_PAD,
+            ..Padding::new(GUTTER)
+        };
+        if self.has_list {
+            // Capped at the content height, so lists get exactly their length when it fits.
+            container(body)
+                .padding(padding)
+                .width(self.width)
+                .max_height(2.0f32.mul_add(GUTTER, self.natural))
+                .style(theme::sheet)
+                .into()
+        } else {
+            // Nothing can shrink, so a too-short window scrolls the whole body.
+            let body = scrollable(body)
+                .direction(theme::scrollbar(SPACE_XS))
+                .style(theme::scrollable);
+            container(body)
+                .padding(padding)
+                .width(self.width)
+                .style(theme::sheet)
+                .into()
+        }
+    }
+}
+
+/// A status word in a band ("Connected"), ending on the right inset as a button's text would.
+pub fn band_status<'a, M: 'a>(status: text::Text<'a>) -> Element<'a, M> {
+    container(status.size(TYPE_BODY))
+        .padding(Padding {
+            right: WORD_PAD,
+            ..Padding::ZERO
         })
         .into()
 }
 
-/// Dark semi-transparent sub-section container (used in settings, MIDI, hotkey dialogs).
-pub fn dialog_section_container<'a, M: 'a>(content: Element<'a, M>) -> Element<'a, M> {
-    container(content)
-        .style(theme::panel)
-        .width(Length::Fill)
-        .into()
-}
-
-/// Yellow "press any key" / "press MIDI device" waiting container.
-pub fn waiting_for_input_view<'a, M: 'a>(prompt_text: &'a str) -> Element<'a, M> {
-    container(
-        text(prompt_text)
-            .size(TEXT_SIZE_LABEL)
-            .style(theme::text_warning),
-    )
-    .padding(PADDING_NORMAL)
-    .style(theme::warning_panel)
-    .width(Length::Fill)
-    .into()
-}
-
-/// Green "captured: X" container with preset picker + confirm button.
-pub fn input_captured_view<'a, M: Clone + 'a>(
-    description: &str,
-    presets: &[String],
-    selected_preset: Option<String>,
-    on_select: impl Fn(String) -> M + 'a,
-    confirm_msg: M,
-) -> Element<'a, M> {
-    let captured_text = text(format!("{} {}", tr!(captured), description))
-        .size(TEXT_SIZE_LABEL)
-        .style(theme::text_success);
-
-    let has_preset = selected_preset.is_some();
-
-    let preset_picker = row![
-        text(tr!(assign_to))
-            .width(Length::Fixed(80.0))
-            .style(theme::text_label),
-        pick_list(presets.to_vec(), selected_preset, on_select)
-            .width(Length::Fill)
-            .placeholder(tr!(select_preset))
-            .style(theme::pick_list)
-            .menu_style(theme::menu),
-    ]
-    .spacing(SPACING_NORMAL)
-    .align_y(Alignment::Center);
-
-    let confirm_button = if has_preset {
-        button(tr!(confirm_mapping))
-            .padding(TEXT_BUTTON_PADDING)
-            .on_press(confirm_msg)
-            .style(theme::confirm_button)
-    } else {
-        button(tr!(confirm_mapping))
-            .padding(TEXT_BUTTON_PADDING)
-            .style(theme::confirm_button)
-    };
-
-    container(column![captured_text, preset_picker, confirm_button,].spacing(SPACING_NORMAL))
-        .padding(PADDING_NORMAL)
-        .style(theme::panel)
-        .width(Length::Fill)
-        .into()
-}
-
-/// Scrollable list of `description -> preset_name [x]` rows.
-/// Takes owned `Vec<(description, preset_name)>` pairs so it's decoupled from domain types.
-pub fn mapping_list_view<'a, M: Clone + 'a>(
-    mappings: Vec<(String, String)>,
-    empty_text: &'a str,
-    on_remove: impl Fn(usize) -> M + 'a,
-) -> Element<'a, M> {
-    if mappings.is_empty() {
-        muted_text(empty_text).into()
-    } else {
-        let mut col = column![].spacing(SPACING_TIGHT);
-
-        for (idx, (desc, preset)) in mappings.into_iter().enumerate() {
-            let mapping_row = row![
-                text(desc).size(TEXT_SIZE_INFO).width(Length::Fixed(120.0)),
-                text("\u{2192}")
-                    .size(TEXT_SIZE_INFO)
-                    .width(Length::Fixed(30.0)),
-                text(preset).size(TEXT_SIZE_INFO).width(Length::Fill),
-                button("\u{00d7}")
-                    .on_press(on_remove(idx))
-                    .style(theme::remove_button)
-                    .width(Length::Fixed(30.0)),
-            ]
-            .spacing(SPACING_NORMAL)
-            .align_y(Alignment::Center);
-
-            col = col.push(mapping_row);
-        }
-
-        scrollable(col)
-            .style(theme::scrollable)
-            .height(Length::Fixed(120.0))
+/// 11 px meta lines on a 16 px pitch (the MIDI debug log).
+pub fn log_lines<'a, M: 'a>(
+    lines: impl IntoIterator<Item = String>,
+) -> iced::widget::Column<'a, M> {
+    column(lines.into_iter().map(|line| {
+        text(line)
+            .size(TYPE_META)
+            .height(LOG_LINE_HEIGHT)
+            .align_y(Alignment::Center)
+            .wrapping(text::Wrapping::None)
+            .style(theme::text_meta)
             .into()
-    }
-}
-
-/// Gray muted text for empty states.
-pub fn muted_text(label: &str) -> iced::widget::Text<'_> {
-    text(label).size(TEXT_SIZE_INFO).style(theme::text_meta)
+    }))
+    .padding([0.0, ROW_INSET])
 }

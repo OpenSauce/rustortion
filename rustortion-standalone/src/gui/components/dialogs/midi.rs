@@ -1,18 +1,8 @@
-use iced::widget::{button, column, pick_list, row, rule, scrollable, space, text};
-use iced::{Alignment, Element, Length};
+use iced::Element;
 
 use crate::midi::{MidiInputEvent, MidiManager, MidiMapping};
-use crate::tr;
-use rustortion_ui::components::dialogs::common::{
-    dialog_container, dialog_section_container, dialog_title_row, input_captured_view,
-    mapping_list_view, muted_text, waiting_for_input_view,
-};
-use rustortion_ui::components::dialogs::{DIALOG_CONTENT_PADDING, DIALOG_CONTENT_SPACING};
-use rustortion_ui::components::widgets::common::{
-    SPACING_NORMAL, TEXT_BUTTON_PADDING, TEXT_SIZE_INFO, TEXT_SIZE_SECTION_TITLE, TEXT_SIZE_SMALL,
-};
+use rustortion_ui::components::dialogs::midi::{Capture, MidiView};
 use rustortion_ui::messages::MidiMessage;
-use rustortion_ui::theme;
 
 const MAX_DEBUG_MESSAGES: usize = 20;
 
@@ -171,164 +161,30 @@ impl MidiDialog {
         }
     }
 
-    pub fn view(&self) -> Option<Element<'_, MidiMessage>> {
+    pub fn view(&self) -> Option<Element<'static, MidiMessage>> {
         if !self.show_dialog {
             return None;
         }
-
-        let title_row = dialog_title_row(tr!(midi_settings), MidiMessage::Close);
-
-        // Controller selection section
-        let controller_section = self.controller_section_view();
-
-        // Mappings section
-        let mappings_section = self.mappings_section_view();
-
-        // Debug section
-        let debug_section = self.debug_section_view();
-
-        let dialog_content = column![
-            title_row,
-            rule::horizontal(1).style(theme::rule),
-            controller_section,
-            rule::horizontal(1).style(theme::rule),
-            mappings_section,
-            rule::horizontal(1).style(theme::rule),
-            debug_section,
-            button(tr!(refresh_controllers))
-                .padding(TEXT_BUTTON_PADDING)
-                .style(theme::text_button)
-                .on_press(MidiMessage::RefreshControllers),
-        ]
-        .spacing(DIALOG_CONTENT_SPACING)
-        .padding(DIALOG_CONTENT_PADDING)
-        .width(Length::Fill)
-        .height(Length::Fill);
-
-        Some(dialog_container(dialog_content.into()))
-    }
-
-    fn controller_section_view(&self) -> Element<'_, MidiMessage> {
-        let header = text(tr!(controller))
-            .size(TEXT_SIZE_SECTION_TITLE)
-            .style(theme::text_title);
-
-        let status_text = if self.selected_controller.is_some() {
-            text(tr!(connected))
-                .size(TEXT_SIZE_INFO)
-                .style(theme::text_success)
-        } else {
-            text(tr!(not_connected))
-                .size(TEXT_SIZE_INFO)
-                .style(theme::text_meta)
+        let capture = match &self.learning_state {
+            LearningState::Idle => Capture::Idle,
+            LearningState::WaitingForInput => Capture::Waiting,
+            LearningState::InputCaptured { description, .. } => {
+                Capture::Captured(description.clone())
+            }
         };
-
-        let controller_picker = row![
-            text(tr!(device)).width(Length::Fixed(80.0)),
-            pick_list(
-                self.available_controllers.clone(),
-                self.selected_controller.clone(),
-                MidiMessage::ControllerSelected
-            )
-            .width(Length::Fill)
-            .placeholder(tr!(select_midi_controller)),
-        ]
-        .spacing(SPACING_NORMAL)
-        .align_y(Alignment::Center);
-
-        let disconnect_button = if self.selected_controller.is_some() {
-            button(tr!(disconnect))
-                .on_press(MidiMessage::Disconnect)
-                .style(theme::danger_button)
-        } else {
-            button(tr!(disconnect)).style(theme::text_button)
-        };
-
-        dialog_section_container(
-            column![
-                row![header, space::horizontal(), status_text].align_y(Alignment::Center),
-                controller_picker,
-                disconnect_button,
-            ]
-            .spacing(SPACING_NORMAL)
-            .padding(SPACING_NORMAL)
-            .into(),
-        )
-    }
-
-    fn mappings_section_view(&self) -> Element<'_, MidiMessage> {
-        let header = text(tr!(input_mappings))
-            .size(TEXT_SIZE_SECTION_TITLE)
-            .style(theme::text_title);
-
-        let add_button = if self.learning_state == LearningState::Idle {
-            button(tr!(add_mapping))
-                .on_press(MidiMessage::StartLearning)
-                .style(theme::text_button)
-        } else {
-            button(tr!(cancel))
-                .on_press(MidiMessage::CancelLearning)
-                .style(theme::danger_button)
-        };
-
-        let learning_content: Element<'_, MidiMessage> = match &self.learning_state {
-            LearningState::Idle => column![].into(),
-            LearningState::WaitingForInput => waiting_for_input_view(tr!(press_midi_device)),
-            LearningState::InputCaptured { description, .. } => input_captured_view(
-                description,
-                &self.available_presets,
-                self.selected_preset_for_mapping.clone(),
-                MidiMessage::PresetForMappingSelected,
-                MidiMessage::ConfirmMapping,
-            ),
-        };
-
-        // Existing mappings list
-        let mappings_list = mapping_list_view(
-            self.mappings
+        let view = MidiView {
+            controllers: self.available_controllers.clone(),
+            controller: self.selected_controller.clone(),
+            capture,
+            presets: self.available_presets.clone(),
+            preset_for_mapping: self.selected_preset_for_mapping.clone(),
+            mappings: self
+                .mappings
                 .iter()
                 .map(|m| (m.description.clone(), m.preset_name.clone()))
                 .collect(),
-            tr!(no_mappings_configured),
-            MidiMessage::RemoveMapping,
-        );
-
-        dialog_section_container(
-            column![
-                row![header, space::horizontal(), add_button].align_y(Alignment::Center),
-                learning_content,
-                mappings_list,
-            ]
-            .spacing(SPACING_NORMAL)
-            .padding(SPACING_NORMAL)
-            .into(),
-        )
-    }
-
-    fn debug_section_view(&self) -> Element<'_, MidiMessage> {
-        let header = text(tr!(debug_log))
-            .size(TEXT_SIZE_SECTION_TITLE)
-            .style(theme::text_title);
-
-        let debug_content: Element<'_, MidiMessage> = if self.debug_messages.is_empty() {
-            muted_text(tr!(no_midi_messages))
-                .size(TEXT_SIZE_SMALL)
-                .into()
-        } else {
-            let mut col = column![].spacing(2);
-
-            for msg in &self.debug_messages {
-                col = col.push(text(msg).size(TEXT_SIZE_SMALL).style(theme::text_meta));
-            }
-
-            scrollable(col).height(Length::Fixed(100.0)).into()
+            log: self.debug_messages.clone(),
         };
-
-        dialog_section_container(
-            column![header, debug_content,]
-                .spacing(SPACING_NORMAL)
-                .padding(SPACING_NORMAL)
-                .into(),
-        )
+        Some(view.view())
     }
 }

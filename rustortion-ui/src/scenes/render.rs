@@ -199,15 +199,40 @@ pub fn press_at(
     size: Size,
     at: iced::Point,
 ) -> Result<Vec<Message>, Error> {
+    pointer_at(root, size, at, false)
+}
+
+/// The messages `root` publishes for a left click (press and release) at `at`: what a
+/// button needs.
+pub fn click_at(
+    root: Element<'_, Message>,
+    size: Size,
+    at: iced::Point,
+) -> Result<Vec<Message>, Error> {
+    pointer_at(root, size, at, true)
+}
+
+fn pointer_at(
+    root: Element<'_, Message>,
+    size: Size,
+    at: iced::Point,
+    release: bool,
+) -> Result<Vec<Message>, Error> {
     install_fonts(FontSet::Embedded)?;
     let mut renderer = headless(crate::font::EMBEDDED_FONT)?;
     let mut ui = UserInterface::build(root, size, Cache::default(), &mut renderer);
     let mut messages = Vec::new();
+    let mut events = vec![
+        Event::Mouse(mouse::Event::CursorMoved { position: at }),
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+    ];
+    if release {
+        events.push(Event::Mouse(mouse::Event::ButtonReleased(
+            mouse::Button::Left,
+        )));
+    }
     let _ = ui.update(
-        &[
-            Event::Mouse(mouse::Event::CursorMoved { position: at }),
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-        ],
+        &events,
         mouse::Cursor::Available(at),
         &mut renderer,
         &mut clipboard::Null,
