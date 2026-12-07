@@ -7,4 +7,5 @@ pub mod peak_meter;
 pub mod pitch_shift_control;
 pub mod preset_bar;
 pub mod settings_sheet;
+pub mod status_slot;
 pub mod widgets;

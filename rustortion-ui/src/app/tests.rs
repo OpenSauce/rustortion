@@ -7,8 +7,11 @@ use super::*;
 use crate::backend::Capabilities;
 use crate::components::minimap;
 use crate::components::nam_browser::NamBrowser;
+use crate::components::status_slot::StatusKind;
 use crate::hotkey::HotkeySettings;
-use crate::messages::{HotkeyMessage, NamTabMessage, PresetGuiMessage, PresetMessage};
+use crate::messages::{
+    HotkeyMessage, NamTabMessage, PresetGuiMessage, PresetMessage, StatusMessage,
+};
 use crate::theme;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -99,6 +102,7 @@ fn app(stages: Vec<StageConfig>) -> SharedApp<MockBackend> {
         nam_browser: NamBrowser::default(),
         theme: ColorTheme::default(),
         show_settings: false,
+        status: StatusSlot::default(),
     }
 }
 
@@ -568,4 +572,122 @@ fn the_key_subscription_sees_esc_even_when_a_text_field_took_it() {
     assert!(!seen(press(k(), false), Status::Captured));
     assert!(seen(press(k(), false), Status::Ignored));
     assert!(!seen(press(esc(), true), Status::Ignored), "auto-repeat");
+}
+
+// -- Status slot (RL-3 §SS) -----------------------------------------------------
+
+fn status_text(app: &SharedApp<MockBackend>) -> Option<String> {
+    use crate::components::status_slot::Shown;
+    match app.status.shown(app.bar_state())? {
+        Shown::Line { text, .. } | Shown::Hint(text) => Some(text.to_owned()),
+    }
+}
+
+fn app_with_error() -> SharedApp<MockBackend> {
+    let mut app = app(Vec::new());
+    app.status.report(StatusKind::Error, "boom", None);
+    app
+}
+
+#[test]
+fn escape_dismisses_a_warning_or_error_when_nothing_is_open() {
+    for kind in [StatusKind::Warning, StatusKind::Error] {
+        let mut app = standalone_app();
+        app.status
+            .report(kind, "Could not save 'Lead': denied", None);
+        assert_eq!(escape(&mut app), 0);
+        assert_eq!(status_text(&app), None, "{kind:?}");
+    }
+}
+
+#[test]
+fn escape_leaves_a_timed_line_alone() {
+    let mut app = standalone_app();
+    app.status.report(StatusKind::Success, "Saved 'Lead'", None);
+    escape(&mut app);
+    assert_eq!(status_text(&app).as_deref(), Some("Saved 'Lead'"));
+}
+
+#[test]
+fn escape_closes_sheets_and_fields_before_it_dismisses_an_error() {
+    let mut app = standalone_app();
+    app.status.report(StatusKind::Error, "boom", None);
+    preset_gui(&mut app, PresetGuiMessage::ShowSave);
+    app.update(Message::Hotkey(HotkeyMessage::Open));
+
+    escape(&mut app);
+    assert!(!app.hotkey_handler.is_visible(), "the sheet goes first");
+    assert_eq!(status_text(&app).as_deref(), Some("boom"));
+    escape(&mut app);
+    assert!(
+        !app.preset_handler.is_save_input_visible(),
+        "then the field"
+    );
+    assert_eq!(status_text(&app).as_deref(), Some("boom"));
+    escape(&mut app);
+    assert_eq!(status_text(&app), None, "then the error");
+
+    let mut plugin = app_with_error();
+    plugin.update(Message::OpenSettingsSheet);
+    escape(&mut plugin);
+    assert!(!plugin.show_settings);
+    assert_eq!(status_text(&plugin).as_deref(), Some("boom"));
+}
+
+#[test]
+fn the_dismiss_message_clears_an_error() {
+    let mut app = app_with_error();
+    app.update(Message::Status(StatusMessage::Dismiss));
+    assert_eq!(status_text(&app), None);
+}
+
+#[test]
+fn a_hint_is_cleared_when_the_bar_changes_state() {
+    let changes: [fn(&mut SharedApp<MockBackend>); 4] = [
+        |app| {
+            app.update(Message::TabSelected(Tab::Io));
+        },
+        |app| {
+            app.update(Message::OpenSettingsSheet);
+        },
+        |app| preset_gui(app, PresetGuiMessage::ShowSave),
+        |app| {
+            app.update(Message::Hotkey(HotkeyMessage::Open));
+        },
+    ];
+    for (i, change) in changes.into_iter().enumerate() {
+        // The plugin, so the ⚙ sheet opens; the hotkey sheet opens in either.
+        let mut app = app(Vec::new());
+        app.update(Message::TabSelected(Tab::Amp));
+        app.update(Message::Status(StatusMessage::Hint(
+            "Ctrl-click resets to the default".into(),
+        )));
+        assert!(status_text(&app).is_some(), "change {i}: hint shown");
+        change(&mut app);
+        assert_eq!(status_text(&app), None, "change {i}: hint still shown");
+    }
+}
+
+#[test]
+fn readouts_are_in_the_tab_row_only_with_engine_status() {
+    let plugin = app(Vec::new());
+    assert!(!plugin.backend.capabilities().has_engine_status);
+    assert!(plugin.engine_readouts().is_none());
+
+    let standalone = standalone_app();
+    assert!(standalone.backend.capabilities().has_engine_status);
+    assert!(standalone.engine_readouts().is_some());
+}
+
+#[test]
+fn the_status_tick_ends_a_timed_line() {
+    let mut app = app(Vec::new());
+    assert!(!app.status.needs_tick());
+    app.status.report(StatusKind::Info, "Bright clean", None);
+    assert!(app.status.needs_tick());
+    app.update(Message::Status(StatusMessage::Tick(
+        iced::time::Instant::now() + Duration::from_secs(6),
+    )));
+    assert_eq!(status_text(&app), None);
+    assert!(!app.status.needs_tick());
 }

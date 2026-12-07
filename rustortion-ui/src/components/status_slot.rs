@@ -1,0 +1,522 @@
+//! The status and hint slot in the tab row (RL-3 §SS): one line saying what happened, or
+//! what the control under the pointer does.
+
+use std::borrow::Cow;
+
+use iced::time::{Duration, Instant};
+use iced::widget::text::Wrapping;
+use iced::widget::{Space, button, container, row, text, tooltip};
+use iced::{Alignment, Color, Element, Length, Theme};
+
+use crate::components::widgets::common::{target_button, tip};
+use crate::messages::{Message, StatusMessage};
+use crate::tabs::Tab;
+use crate::theme::{self, Palette, SPACE_S, SPACE_XXS, TARGET_CELL, TYPE_META};
+
+/// How often a live timed message is checked for expiry (F-12).
+pub const TICK: Duration = Duration::from_secs(1);
+
+const INFO_FOR: Duration = Duration::from_secs(6);
+const SUCCESS_FOR: Duration = Duration::from_secs(4);
+/// A message carrying an action (Undo, Open Folder) stays longer (SS-2).
+const WITH_ACTION_FOR: Duration = Duration::from_secs(8);
+/// The slot's height: the × cell, centred on the tab words' line (SS-1).
+const SLOT_HEIGHT: f32 = TARGET_CELL;
+const LINE_HEIGHT: f32 = 16.0;
+/// Space between the text and its action word (SS-6).
+const ACTION_GAP: f32 = 8.0;
+
+/// What a reported line is (SS-2). Hints do not go through [`StatusSlot::report`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusKind {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+impl StatusKind {
+    /// Warnings and errors stay until dismissed (SS-4).
+    pub const fn is_sticky(self) -> bool {
+        matches!(self, Self::Warning | Self::Error)
+    }
+
+    const fn lifetime(self, has_action: bool) -> Option<Duration> {
+        match self {
+            _ if self.is_sticky() => None,
+            _ if has_action => Some(WITH_ACTION_FOR),
+            Self::Info => Some(INFO_FOR),
+            _ => Some(SUCCESS_FOR),
+        }
+    }
+}
+
+/// One word button after the text: its label and the message it sends (SS-6).
+#[derive(Debug, Clone)]
+pub struct StatusAction {
+    pub label: Cow<'static, str>,
+    pub message: Message,
+}
+
+impl StatusAction {
+    pub fn new(label: impl Into<Cow<'static, str>>, message: Message) -> Self {
+        Self {
+            label: label.into(),
+            message,
+        }
+    }
+}
+
+/// What the preset bar and the sheets show; a hint set under one state is stale under another,
+/// since the control it came from may be gone without its exit event (SS-7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BarState {
+    pub tab: Tab,
+    pub sheet_open: bool,
+    pub save_field: bool,
+    pub prompt: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Line {
+    kind: StatusKind,
+    text: String,
+    action: Option<StatusAction>,
+    expires: Option<Instant>,
+}
+
+#[derive(Debug, Clone)]
+struct Hint {
+    text: Cow<'static, str>,
+    bar: BarState,
+}
+
+/// What the slot draws now.
+#[derive(Debug, Clone, Copy)]
+pub enum Shown<'a> {
+    Line {
+        kind: StatusKind,
+        text: &'a str,
+        action: Option<&'a StatusAction>,
+    },
+    Hint(&'a str),
+}
+
+/// The slot's state: the last reported line and the current hint. Nothing is queued.
+#[derive(Debug, Clone, Default)]
+pub struct StatusSlot {
+    line: Option<Line>,
+    hint: Option<Hint>,
+}
+
+impl StatusSlot {
+    /// Show `text` as a `kind` line, with an optional action word (SS-8).
+    pub fn report(
+        &mut self,
+        kind: StatusKind,
+        text: impl Into<String>,
+        action: Option<StatusAction>,
+    ) {
+        self.report_at(Instant::now(), kind, text, action);
+    }
+
+    /// [`Self::report`] at a given time, so timers can be driven explicitly.
+    pub fn report_at(
+        &mut self,
+        now: Instant,
+        kind: StatusKind,
+        text: impl Into<String>,
+        action: Option<StatusAction>,
+    ) {
+        // SS-3: info never covers a warning or error; a result (success) ends one (SS-4).
+        if kind == StatusKind::Info && self.is_dismissable() {
+            return;
+        }
+        let expires = kind.lifetime(action.is_some()).map(|d| now + d);
+        self.line = Some(Line {
+            kind,
+            text: text.into(),
+            action,
+            expires,
+        });
+    }
+
+    /// The selected preset's description as a timed info line; none, or blank, shows nothing (TB-18).
+    pub fn describe_preset(&mut self, description: Option<&str>) {
+        if let Some(description) = description.map(str::trim).filter(|d| !d.is_empty()) {
+            self.report(StatusKind::Info, description, None);
+        }
+    }
+
+    /// A warning or error is showing, so × and Esc have something to dismiss.
+    pub fn is_dismissable(&self) -> bool {
+        self.line.as_ref().is_some_and(|l| l.kind.is_sticky())
+    }
+
+    /// Whether a timed line is live, so the 1 s tick must run.
+    pub fn needs_tick(&self) -> bool {
+        self.line.as_ref().is_some_and(|l| l.expires.is_some())
+    }
+
+    pub fn update(&mut self, message: StatusMessage, bar: BarState) {
+        if self.hint.as_ref().is_some_and(|h| h.bar != bar) {
+            self.hint = None;
+        }
+        match message {
+            StatusMessage::Tick(now) => {
+                if self
+                    .line
+                    .as_ref()
+                    .and_then(|l| l.expires)
+                    .is_some_and(|at| now >= at)
+                {
+                    self.line = None;
+                }
+            }
+            StatusMessage::Dismiss => {
+                if self.is_dismissable() {
+                    self.line = None;
+                }
+            }
+            StatusMessage::Hint(text) => self.hint = Some(Hint { text, bar }),
+            StatusMessage::HintEnd(text) => {
+                if self.hint.as_ref().is_some_and(|h| h.text == text) {
+                    self.hint = None;
+                }
+            }
+        }
+    }
+
+    /// The line if there is one, else the hint if it was set under the bar as it is now.
+    pub fn shown(&self, bar: BarState) -> Option<Shown<'_>> {
+        if let Some(line) = &self.line {
+            return Some(Shown::Line {
+                kind: line.kind,
+                text: &line.text,
+                action: line.action.as_ref(),
+            });
+        }
+        self.hint
+            .as_ref()
+            .filter(|h| h.bar == bar)
+            .map(|h| Shown::Hint(&h.text))
+    }
+}
+
+fn color_of(kind: Option<StatusKind>, theme: &Theme) -> Color {
+    let p = Palette::of(theme);
+    match kind {
+        None => p.meta,
+        Some(StatusKind::Info | StatusKind::Success) => p.text,
+        Some(StatusKind::Warning) => p.warning,
+        Some(StatusKind::Error) => p.danger,
+    }
+}
+
+/// One 11 px line, cut at the slot's edge with the whole text in a tooltip (SS-5, F-11
+/// fallback: clipped, no ellipsis). Never taller than the × cell.
+pub fn view(slot: &StatusSlot, bar: BarState) -> Element<'_, Message> {
+    let empty = || Space::new().width(Length::Fill).height(SLOT_HEIGHT).into();
+    let Some(shown) = slot.shown(bar) else {
+        return empty();
+    };
+    let (kind, full, action) = match shown {
+        Shown::Line { kind, text, action } => (Some(kind), text, action),
+        Shown::Hint(text) => (None, text, None),
+    };
+
+    let mut line = row![]
+        .width(Length::Fill)
+        .height(SLOT_HEIGHT)
+        .align_y(Alignment::Center);
+    let mark = match kind {
+        Some(StatusKind::Success) => Some(("\u{2713}", None)),
+        Some(k) if k.is_sticky() => Some(("\u{26a0}", Some(k))),
+        _ => None,
+    };
+    if let Some((glyph, colour)) = mark {
+        line = line.push(
+            meta_text(glyph)
+                .style(move |t: &Theme| text::Style {
+                    color: Some(
+                        colour.map_or_else(|| Palette::of(t).success, |k| color_of(Some(k), t)),
+                    ),
+                })
+                .wrapping(Wrapping::None),
+        );
+        line = line.push(Space::new().width(SPACE_S));
+    }
+
+    let words = container(
+        meta_text(full)
+            .wrapping(Wrapping::None)
+            .style(move |t: &Theme| text::Style {
+                color: Some(color_of(kind, t)),
+            }),
+    )
+    .width(Length::Fill)
+    .clip(true);
+    line = line.push(tip(words, full, tooltip::Position::Bottom));
+
+    if let Some(action) = action {
+        line = line.push(Space::new().width(ACTION_GAP)).push(
+            button(meta_text(action.label.as_ref()).wrapping(Wrapping::None))
+                .padding([SPACE_XXS, SPACE_S])
+                .style(theme::confirm_button)
+                .on_press(action.message.clone()),
+        );
+    }
+    if kind.is_some_and(StatusKind::is_sticky) {
+        line = line.push(Space::new().width(SPACE_XXS)).push(target_button(
+            "\u{d7}",
+            Some(Message::Status(StatusMessage::Dismiss)),
+            theme::icon_button,
+        ));
+    }
+    line.into()
+}
+
+fn meta_text(content: &str) -> text::Text<'_> {
+    text(content)
+        .size(TYPE_META)
+        .line_height(text::LineHeight::Absolute(LINE_HEIGHT.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(t0: Instant, secs: u64) -> Instant {
+        t0 + Duration::from_secs(secs)
+    }
+
+    fn tick(slot: &mut StatusSlot, now: Instant) {
+        slot.update(StatusMessage::Tick(now), BarState::default());
+    }
+
+    fn shown_text(slot: &StatusSlot) -> Option<&str> {
+        match slot.shown(BarState::default())? {
+            Shown::Line { text, .. } | Shown::Hint(text) => Some(text),
+        }
+    }
+
+    fn shown_kind(slot: &StatusSlot) -> Option<StatusKind> {
+        match slot.shown(BarState::default())? {
+            Shown::Line { kind, .. } => Some(kind),
+            Shown::Hint(_) => None,
+        }
+    }
+
+    fn hint(slot: &mut StatusSlot, text: &'static str, bar: BarState) {
+        slot.update(StatusMessage::Hint(text.into()), bar);
+    }
+
+    fn action() -> Option<StatusAction> {
+        Some(StatusAction::new("Undo", Message::RebuildTick))
+    }
+
+    #[test]
+    fn empty_slot_shows_nothing_and_needs_no_tick() {
+        let slot = StatusSlot::default();
+        assert!(slot.shown(BarState::default()).is_none());
+        assert!(!slot.needs_tick());
+        assert!(!slot.is_dismissable());
+    }
+
+    #[test]
+    fn error_beats_info_and_info_beats_hint() {
+        let t0 = Instant::now();
+        let mut slot = StatusSlot::default();
+        hint(
+            &mut slot,
+            "Ctrl-click resets to the default",
+            BarState::default(),
+        );
+        assert_eq!(shown_text(&slot), Some("Ctrl-click resets to the default"));
+
+        slot.report_at(t0, StatusKind::Info, "Bright clean", None);
+        assert_eq!(
+            shown_text(&slot),
+            Some("Bright clean"),
+            "info covers a hint"
+        );
+
+        slot.report_at(t0, StatusKind::Error, "Could not save 'A': denied", None);
+        slot.report_at(t0, StatusKind::Info, "Removed Preamp", None);
+        assert_eq!(
+            shown_text(&slot),
+            Some("Could not save 'A': denied"),
+            "info never covers an error"
+        );
+        assert_eq!(shown_kind(&slot), Some(StatusKind::Error));
+    }
+
+    #[test]
+    fn same_rank_replaces_and_nothing_is_queued() {
+        let t0 = Instant::now();
+        let mut slot = StatusSlot::default();
+        slot.report_at(t0, StatusKind::Info, "first", None);
+        slot.report_at(t0, StatusKind::Info, "second", None);
+        assert_eq!(shown_text(&slot), Some("second"));
+
+        slot.report_at(t0, StatusKind::Warning, "Input clipped", None);
+        slot.report_at(t0, StatusKind::Error, "Could not delete 'B'", None);
+        assert_eq!(shown_text(&slot), Some("Could not delete 'B'"));
+        slot.update(StatusMessage::Dismiss, BarState::default());
+        assert!(
+            shown_text(&slot).is_none(),
+            "the warning was replaced, not queued"
+        );
+    }
+
+    #[test]
+    fn info_expires_after_6_s_and_8_s_with_an_action() {
+        let t0 = Instant::now();
+        let mut slot = StatusSlot::default();
+        slot.report_at(t0, StatusKind::Info, "Bright clean", None);
+        assert!(slot.needs_tick());
+        tick(&mut slot, at(t0, 5));
+        assert_eq!(shown_text(&slot), Some("Bright clean"));
+        tick(&mut slot, at(t0, 6));
+        assert!(shown_text(&slot).is_none());
+        assert!(!slot.needs_tick(), "no tick once the line is gone");
+
+        slot.report_at(t0, StatusKind::Info, "Removed Preamp", action());
+        tick(&mut slot, at(t0, 7));
+        assert_eq!(shown_text(&slot), Some("Removed Preamp"));
+        tick(&mut slot, at(t0, 8));
+        assert!(shown_text(&slot).is_none());
+    }
+
+    #[test]
+    fn success_expires_after_4_s_and_8_s_for_a_recording() {
+        let t0 = Instant::now();
+        let mut slot = StatusSlot::default();
+        slot.report_at(t0, StatusKind::Success, "Saved 'Lead'", None);
+        tick(&mut slot, at(t0, 3));
+        assert_eq!(shown_text(&slot), Some("Saved 'Lead'"));
+        tick(&mut slot, at(t0, 4));
+        assert!(shown_text(&slot).is_none());
+
+        let open_folder = Some(StatusAction::new("Open Folder", Message::RebuildTick));
+        slot.report_at(
+            t0,
+            StatusKind::Success,
+            "Recorded 0:42 to a.wav",
+            open_folder,
+        );
+        tick(&mut slot, at(t0, 7));
+        assert!(shown_text(&slot).is_some());
+        tick(&mut slot, at(t0, 8));
+        assert!(shown_text(&slot).is_none());
+    }
+
+    #[test]
+    fn warning_and_error_persist_until_dismissed() {
+        for kind in [StatusKind::Warning, StatusKind::Error] {
+            let t0 = Instant::now();
+            let mut slot = StatusSlot::default();
+            slot.report_at(t0, kind, "sticky", None);
+            assert!(!slot.needs_tick(), "{kind:?} has no timer");
+            tick(&mut slot, at(t0, 3600));
+            assert_eq!(shown_text(&slot), Some("sticky"), "{kind:?}");
+            assert!(slot.is_dismissable());
+            slot.update(StatusMessage::Dismiss, BarState::default());
+            assert!(shown_text(&slot).is_none(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn the_next_result_ends_a_warning() {
+        let t0 = Instant::now();
+        let mut slot = StatusSlot::default();
+        slot.report_at(t0, StatusKind::Warning, "Input clipped", None);
+        slot.report_at(t0, StatusKind::Success, "Saved 'Lead'", None);
+        assert_eq!(shown_text(&slot), Some("Saved 'Lead'"));
+        assert_eq!(shown_kind(&slot), Some(StatusKind::Success));
+    }
+
+    #[test]
+    fn dismiss_leaves_a_timed_line_alone() {
+        let t0 = Instant::now();
+        let mut slot = StatusSlot::default();
+        slot.report_at(t0, StatusKind::Success, "Saved 'Lead'", None);
+        assert!(!slot.is_dismissable(), "timed lines offer no ×");
+        slot.update(StatusMessage::Dismiss, BarState::default());
+        assert_eq!(shown_text(&slot), Some("Saved 'Lead'"));
+    }
+
+    #[test]
+    fn hint_shows_until_its_control_is_left() {
+        let mut slot = StatusSlot::default();
+        hint(&mut slot, "a", BarState::default());
+        // Leaving another control (an exit arriving after this enter) keeps this hint.
+        slot.update(StatusMessage::HintEnd("b".into()), BarState::default());
+        assert_eq!(shown_text(&slot), Some("a"));
+        slot.update(StatusMessage::HintEnd("a".into()), BarState::default());
+        assert!(shown_text(&slot).is_none());
+    }
+
+    #[test]
+    fn hint_is_cleared_when_the_bar_changes_state() {
+        let amp = BarState {
+            tab: Tab::Amp,
+            ..BarState::default()
+        };
+        let changes = [
+            BarState {
+                tab: Tab::Io,
+                ..amp
+            },
+            BarState {
+                sheet_open: true,
+                ..amp
+            },
+            BarState {
+                save_field: true,
+                ..amp
+            },
+            BarState {
+                prompt: true,
+                ..amp
+            },
+        ];
+        for changed in changes {
+            let mut slot = StatusSlot::default();
+            hint(&mut slot, "Ctrl-click resets to the default", amp);
+            assert!(slot.shown(changed).is_none(), "{changed:?}: shown");
+            // Any later slot message drops it for good, so returning to `amp` does not revive it.
+            tick(&mut slot, Instant::now());
+            slot.update(StatusMessage::HintEnd("other".into()), changed);
+            assert!(slot.shown(amp).is_none(), "{changed:?}: revived");
+        }
+    }
+
+    #[test]
+    fn the_description_is_a_6_s_info_line_and_none_shows_nothing() {
+        let mut slot = StatusSlot::default();
+        slot.describe_preset(None);
+        assert!(shown_text(&slot).is_none());
+        slot.describe_preset(Some("  "));
+        assert!(shown_text(&slot).is_none());
+        slot.describe_preset(Some("Bright clean with a little hair"));
+        assert_eq!(shown_text(&slot), Some("Bright clean with a little hair"));
+        assert_eq!(shown_kind(&slot), Some(StatusKind::Info));
+        assert!(slot.needs_tick());
+    }
+
+    #[test]
+    fn the_action_travels_with_the_line() {
+        let t0 = Instant::now();
+        let mut slot = StatusSlot::default();
+        slot.report_at(t0, StatusKind::Info, "Removed Preamp", action());
+        let Some(Shown::Line {
+            action: Some(a), ..
+        }) = slot.shown(BarState::default())
+        else {
+            panic!("no action");
+        };
+        assert_eq!(a.label, "Undo");
+        assert!(matches!(a.message, Message::RebuildTick));
+    }
+}

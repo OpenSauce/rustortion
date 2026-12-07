@@ -312,6 +312,7 @@ pub fn startup(
             .lock()
             .map_or(ColorTheme::DEFAULT, |t| *t),
         show_settings: false,
+        status: rustortion_ui::components::status_slot::StatusSlot::default(),
     }
 }
 

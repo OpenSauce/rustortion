@@ -1,4 +1,4 @@
-use iced::widget::{button, column, row, rule, space, stack, text};
+use iced::widget::{button, column, container, row, rule, space, stack, text};
 use iced::{Alignment, Element, Length, Padding};
 
 use super::layout::{list, on_list_edge, view_tab_panel};
@@ -7,6 +7,7 @@ use crate::backend::ParamBackend;
 use crate::components::input_filter_control;
 use crate::components::nam_browser::NamViewContext;
 use crate::components::pitch_shift_control::ENGINE_PICK_WIDTH;
+use crate::components::status_slot::{self, BarState};
 use crate::components::widgets::common::{
     HEADER_LEAD, SPACING_NORMAL, StageViewState, TAB_BUTTON_PADDING, TEXT_SIZE_TAB, labeled_row,
     section, styled_pick_list, text_button,
@@ -15,9 +16,14 @@ use crate::font::HEAD_FONT;
 use crate::messages::Message;
 use crate::stages::{StageCategory, StageConfig, StageType, view_stage_config};
 use crate::tabs::Tab;
-use crate::theme::{self, GLYPH_SIZE, ICON_CELL, ROW_GAP, SPACE_S, SPACE_XS, STAGE_GAP, TAB_GAP};
+use crate::theme::{
+    self, GLYPH_SIZE, ICON_CELL, ROW_GAP, SPACE_S, SPACE_XS, STAGE_GAP, TAB_GAP, TARGET_CELL,
+};
 use crate::tr;
 use rustortion_core::amp::chain::DEFAULT_CHAIN_CAPACITY;
+
+/// Between the status slot and the readouts (SS-1, TR-4).
+const READOUT_GAP: f32 = 16.0;
 
 impl<B: ParamBackend> SharedApp<B> {
     /// Tabs as 12 px SemiBold capitals over a 2 px underline, on a hairline (H-3, H-11, T-5).
@@ -34,7 +40,7 @@ impl<B: ParamBackend> SharedApp<B> {
             (Tab::Cabinet, tr!(tab_cabinet)),
         ];
 
-        let mut tab_row = row![];
+        let mut tab_row = row![].width(Length::Fill);
 
         for (tab, label) in tabs {
             let is_active = self.active_tab == tab;
@@ -72,6 +78,13 @@ impl<B: ParamBackend> SharedApp<B> {
             tab_row = tab_row.push(btn);
         }
 
+        // SS-1: the slot starts TAB_GAP after the last word (that word's padding) and fills
+        // the row; TR-3: the readouts end on the right edge, READOUT_GAP after it.
+        tab_row = tab_row.push(status_slot::view(&self.status, self.bar_state()));
+        if let Some(readouts) = self.engine_readouts() {
+            tab_row = tab_row.push(space().width(READOUT_GAP)).push(readouts);
+        }
+
         // H-11: the full-width hairline under the row; the open tab's underline sits on it.
         let hairline = column![
             space().height(TAB_ROW_HEIGHT - theme::HAIRLINE),
@@ -79,6 +92,26 @@ impl<B: ParamBackend> SharedApp<B> {
         ];
         // W-6: left-aligned on the column edge, like the labels and the chain.
         stack![hairline, tab_row].width(Length::Fill).into()
+    }
+
+    /// `xruns` and `CPU` on the tab words' line, for a host whose engine reports them (TR-3).
+    pub(super) fn engine_readouts(&self) -> Option<Element<'_, Message>> {
+        self.backend.capabilities().has_engine_status.then(|| {
+            container(self.peak_meter_display.view_status())
+                .height(TARGET_CELL)
+                .align_y(Alignment::Center)
+                .into()
+        })
+    }
+
+    /// What the bar and the sheets show now; a hint set under another state is stale (SS-7).
+    pub(super) const fn bar_state(&self) -> BarState {
+        BarState {
+            tab: self.active_tab,
+            sheet_open: self.show_settings || self.hotkey_handler.is_visible(),
+            save_field: self.preset_handler.is_save_input_visible(),
+            prompt: self.preset_handler.is_overwrite_confirmation_visible(),
+        }
     }
 
     pub(super) fn view_amp_tab(&self) -> Element<'_, Message> {

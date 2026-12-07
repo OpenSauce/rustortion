@@ -169,6 +169,7 @@ impl AmplifierApp {
             nam_browser: NamBrowser::default(),
             theme: settings.color_theme,
             show_settings: false,
+            status: rustortion_ui::components::status_slot::StatusSlot::default(),
         };
 
         Ok(Self {
@@ -767,6 +768,7 @@ mod tests {
             nam_browser: NamBrowser::default(),
             theme: rustortion_ui::theme::ColorTheme::default(),
             show_settings: false,
+            status: rustortion_ui::components::status_slot::StatusSlot::default(),
         }
     }
 

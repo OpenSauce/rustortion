@@ -19,10 +19,11 @@ use crate::components::nam_browser::selection::ChainEdit;
 use crate::components::peak_meter::PeakMeterDisplay;
 use crate::components::pitch_shift_control::PitchShiftControl;
 use crate::components::settings_sheet;
+use crate::components::status_slot::{self, StatusSlot};
 use crate::components::widgets::common::SPACING_NORMAL;
 use crate::handlers::hotkey::HotkeyHandler;
 use crate::handlers::preset::PresetHandler;
-use crate::messages::Message;
+use crate::messages::{Message, StatusMessage};
 use crate::stages::{ParamUpdate, StageCategory, StageConfig, StageType, apply_stage_config};
 use crate::tabs::Tab;
 use crate::theme::{ColorTheme, TOP_ROW_HEIGHT};
@@ -64,6 +65,8 @@ pub struct SharedApp<B: ParamBackend> {
     pub theme: ColorTheme,
     /// The plugin's ⚙ settings sheet is open.
     pub show_settings: bool,
+    /// The status and hint slot in the tab row; `status.report(..)` shows a result there.
+    pub status: StatusSlot,
 }
 
 impl<B: ParamBackend> SharedApp<B> {
@@ -251,6 +254,7 @@ impl<B: ParamBackend> SharedApp<B> {
                 self.show_settings = !self.backend.capabilities().has_settings_dialog;
             }
             Message::CloseSettingsSheet => self.show_settings = false,
+            Message::Status(msg) => self.status.update(msg, self.bar_state()),
             Message::Preset(msg) => {
                 let task = self.preset_handler.handle(
                     msg,
@@ -347,7 +351,14 @@ impl<B: ParamBackend> SharedApp<B> {
 
         let keyboard_sub = iced::event::listen_with(key_message);
 
-        Subscription::batch(vec![rebuild_sub, peak_meter_sub, keyboard_sub])
+        // F-12: only while a timed status line is live.
+        let status_sub = if self.status.needs_tick() {
+            time::every(status_slot::TICK).map(|now| Message::Status(StatusMessage::Tick(now)))
+        } else {
+            Subscription::none()
+        };
+
+        Subscription::batch(vec![rebuild_sub, peak_meter_sub, keyboard_sub, status_sub])
     }
 
     // -- Helpers -------------------------------------------------------------

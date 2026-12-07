@@ -8,7 +8,8 @@ use rustortion_core::preset::InputFilterConfig;
 use super::by_id;
 use super::render::{Rendered, click_at, click_then, press_at, render, render_element};
 use crate::components::input_filter_control;
-use crate::messages::{Message, SettingsMessage};
+use crate::components::status_slot::{self, BarState, StatusKind, StatusSlot};
+use crate::messages::{Message, SettingsMessage, StatusMessage};
 use crate::theme::{ColorTheme, GUTTER};
 
 fn rgb(color: Color) -> [u8; 3] {
@@ -420,4 +421,99 @@ fn confirm_mapping_waits_for_a_preset() {
     let app = unchosen.app();
     let messages = click_at(unchosen.root(&app), unchosen.size, at).expect("click");
     assert!(!messages.iter().any(confirm), "{messages:?}");
+}
+
+// -- Status slot (RL-3 §SS) -----------------------------------------------------
+
+const STATUS_SCENES: [&str; 7] = [
+    "standalone-status-hint-rail-800x600",
+    "standalone-status-info-rail-800x600",
+    "standalone-status-saved-rail-800x600",
+    "standalone-status-recorded-rail-800x600",
+    "standalone-status-clip-rail-800x600",
+    "standalone-status-error-rail-800x600",
+    "plugin-status-error-rail-900x700",
+];
+
+/// The tab row's height: words, gap and underline (RL-2 T-5).
+const TAB_ROW: u32 = 26;
+
+#[test]
+fn the_status_slot_never_moves_the_layout() {
+    // SS-1, SS-5: every line, however long, draws only inside the tab row between the tabs
+    // and the readouts; nothing above, below or beside it moves. Compared with the same
+    // scene and an empty slot.
+    for id in STATUS_SCENES {
+        let scene = by_id(id).expect("scene");
+        let p = scene.theme.palette();
+        let shown = render(&scene).expect("render");
+        let empty = render(&super::Scene {
+            prepare: None,
+            ..scene.clone()
+        })
+        .expect("render");
+
+        let edge = shown.width - GUTTER as u32 - 1;
+        let hairline = (0..empty.height)
+            .find(|&y| pixel(&empty, edge, y) == rgb(p.line))
+            .expect("tab hairline");
+        let band = hairline + 1 - TAB_ROW..hairline;
+        // The readouts' left end (standalone), else past the column's right edge.
+        let window = rgb(p.window);
+        let slot_end = (shown.width / 2..=edge)
+            .find(|&x| band.clone().any(|y| pixel(&empty, x, y) != window))
+            .unwrap_or(edge + 1);
+
+        let mut drawn = 0;
+        for y in 0..shown.height {
+            for x in 0..shown.width {
+                if pixel(&shown, x, y) != pixel(&empty, x, y) {
+                    assert!(
+                        band.contains(&y) && x < slot_end,
+                        "{id}: ({x}, {y}) changed outside the slot (rows {band:?}, x < {slot_end})"
+                    );
+                    drawn += 1;
+                }
+            }
+        }
+        assert!(drawn > 0, "{id}: the slot drew nothing");
+    }
+}
+
+#[test]
+fn hovering_a_slider_puts_its_hint_in_the_slot() {
+    // SS-7: sliders say what Ctrl-click does.
+    let messages =
+        press_at(filters(ColorTheme::Rail), FILTERS, Point::new(600.0, 11.0)).expect("press");
+    assert!(
+        messages.iter().any(|m| matches!(
+            m,
+            Message::Status(StatusMessage::Hint(text)) if text == crate::tr!(hint_slider)
+        )),
+        "no slider hint: {messages:?}"
+    );
+}
+
+#[test]
+fn the_x_dismisses_a_warning_and_a_timed_line_has_none() {
+    // SS-4: × at the right end of a warning or error; none on a timed line.
+    let size = Size::new(400.0, 24.0);
+    let at = Point::new(size.width - 12.0, 12.0);
+    let dismiss = |m: &Message| matches!(m, Message::Status(StatusMessage::Dismiss));
+    for (kind, has_x) in [
+        (StatusKind::Error, true),
+        (StatusKind::Warning, true),
+        (StatusKind::Success, false),
+        (StatusKind::Info, false),
+    ] {
+        let mut slot = StatusSlot::default();
+        slot.report(kind, "Could not save 'Lead': Permission denied", None);
+        let root = status_slot::view(&slot, BarState::default());
+        let messages = click_at(root, size, at).expect("click");
+        assert_eq!(
+            messages.iter().any(dismiss),
+            has_x,
+            "{kind:?}: {messages:?}"
+        );
+    }
 }

@@ -357,6 +357,9 @@ pub struct Translations {
     pub nam_rate_note: &'static str,
     pub nam_rate_bypassed: &'static str,
     pub recordings_dir: &'static str,
+
+    // Status slot hints (RL-3 §SS)
+    pub hint_slider: &'static str,
 }
 
 impl Translations {
@@ -653,6 +656,9 @@ pub static EN: Translations = Translations {
     nam_rate_note: "NAM models run only at their own rate.",
     nam_rate_bypassed: "NAM stages are bypassed at this rate.",
     recordings_dir: "Recordings Folder",
+
+    // Status slot hints (RL-3 §SS)
+    hint_slider: "Ctrl-click resets to the default",
 };
 
 pub static ZH_CN: Translations = Translations {
@@ -940,6 +946,9 @@ pub static ZH_CN: Translations = Translations {
     nam_rate_note: "NAM 模型只能在其自身的采样率下运行。",
     nam_rate_bypassed: "当前采样率下 NAM 级已被旁通。",
     recordings_dir: "录音文件夹",
+
+    // Status slot hints (RL-3 §SS)
+    hint_slider: "Ctrl+单击恢复默认值",
 };
 
 #[cfg(test)]
@@ -1091,6 +1100,12 @@ mod tests {
             (EN.general_section, ZH_CN.general_section),
             ("General", "通用")
         );
+    }
+
+    #[test]
+    fn status_slot_keys_match_rl3_section_l() {
+        assert_eq!(EN.hint_slider, "Ctrl-click resets to the default");
+        assert_eq!(ZH_CN.hint_slider, "Ctrl+单击恢复默认值");
     }
 
     #[test]

@@ -1,11 +1,9 @@
-use iced::widget::{container, row};
-use iced::{Alignment, Element};
+use iced::Element;
 
 use super::SharedApp;
 use crate::backend::ParamBackend;
 use crate::components::minimap;
 use crate::messages::Message;
-use crate::theme::SPACE_L;
 
 impl<B: ParamBackend> SharedApp<B> {
     /// The footer chain's blocks, from facts the GUI already holds (T-7).
@@ -24,17 +22,8 @@ impl<B: ParamBackend> SharedApp<B> {
         })
     }
 
-    /// The chain from the left edge; the readouts on the first line's right end (W-6, T-8).
+    /// The chain from the left edge (W-6); the readouts are in the tab row (TR-3).
     pub(super) fn view_footer(&self) -> Element<'_, Message> {
-        let chain = minimap::view(self.chain_blocks());
-        let mut footer = row![chain].spacing(SPACE_L).align_y(Alignment::Start);
-        if self.backend.capabilities().has_peak_meter {
-            footer = footer.push(
-                container(self.peak_meter_display.view_status())
-                    .height(minimap::CHAIN_LINE)
-                    .align_y(Alignment::Center),
-            );
-        }
-        footer.into()
+        minimap::view(self.chain_blocks())
     }
 }

@@ -13,6 +13,8 @@ pub struct Capabilities {
     /// Whether the backend actually publishes peak-meter data. When false the
     /// GUI neither renders the meter nor runs its polling subscription.
     pub has_peak_meter: bool,
+    /// Whether the tab row shows the engine's xrun and CPU readouts (TR-3).
+    pub has_engine_status: bool,
 }
 
 impl Capabilities {
@@ -24,6 +26,7 @@ impl Capabilities {
             has_midi_config: true,
             has_preset_management: true,
             has_peak_meter: true,
+            has_engine_status: true,
         }
     }
 
@@ -35,6 +38,7 @@ impl Capabilities {
             has_midi_config: false,
             has_preset_management: false,
             has_peak_meter: false,
+            has_engine_status: false,
         }
     }
 }

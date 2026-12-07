@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::stages::{StageConfig, StageType};
 use crate::tabs::Tab;
 use crate::theme::ColorTheme;
@@ -91,6 +93,28 @@ pub enum Message {
 
     // Peak meter messages
     PeakMeterUpdate,
+
+    /// The status and hint slot in the tab row.
+    Status(StatusMessage),
+}
+
+/// Messages to the status slot (RL-3 §SS); lines are shown with `StatusSlot::report`.
+#[derive(Debug, Clone)]
+pub enum StatusMessage {
+    /// The 1 s timer that ends timed lines.
+    Tick(iced::time::Instant),
+    /// × or Esc on a warning or error.
+    Dismiss,
+    /// The pointer entered a control with this hint.
+    Hint(Cow<'static, str>),
+    /// The pointer left a control with this hint.
+    HintEnd(Cow<'static, str>),
+}
+
+impl From<StatusMessage> for Message {
+    fn from(msg: StatusMessage) -> Self {
+        Self::Status(msg)
+    }
 }
 
 impl From<PresetMessage> for Message {
