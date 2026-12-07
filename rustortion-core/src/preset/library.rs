@@ -10,6 +10,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -122,8 +123,8 @@ pub struct PresetLibrary {
     user_dir: PathBuf,
     user: Manager,
     snapshot: Arc<PresetList>,
-    /// The folder fingerprint taken just before the last successful scan.
-    scanned: Option<u64>,
+    /// The folder fingerprint taken just before the last scan attempt.
+    scanned: u64,
 }
 
 impl PresetLibrary {
@@ -132,7 +133,7 @@ impl PresetLibrary {
         let factory: Arc<[Preset]> = load_factory_presets()?.into();
         let user_dir = user_dir.as_ref().to_path_buf();
         // A missing folder fingerprints like an empty one, so creating it is no change.
-        let scanned = Some(folder_fingerprint(&user_dir));
+        let scanned = folder_fingerprint(&user_dir);
         let user = Manager::new(&user_dir)?;
         let mut library = Self {
             factory,
@@ -146,14 +147,14 @@ impl PresetLibrary {
     }
 
     /// A cheap change check over the user folder's `*.json`: names, sizes, mtimes and,
-    /// on unix, inodes. Lists metadata only and parses nothing.
+    /// on unix, inodes and ctimes. Lists metadata only and parses nothing.
     pub fn fingerprint(&self) -> u64 {
         folder_fingerprint(&self.user_dir)
     }
 
     /// Rescan only if the folder's fingerprint moved since the last scan; returns whether it did.
     pub fn rescan_if_changed(&mut self) -> Result<bool, LibraryError> {
-        if self.scanned == Some(self.fingerprint()) {
+        if self.scanned == self.fingerprint() {
             return Ok(false);
         }
         self.rescan().map(|()| true)
@@ -167,17 +168,17 @@ impl PresetLibrary {
         Arc::clone(&self.snapshot)
     }
 
+    /// Reads the published list, which survives a failed scan; the Manager's may not.
     pub fn get(&self, preset_ref: &PresetRef) -> Option<&Preset> {
-        match preset_ref.source {
-            Source::Factory => self.factory_preset(&preset_ref.name),
-            Source::User => self.user.get_preset_by_name(&preset_ref.name),
-        }
+        let index = self.snapshot.host_index(preset_ref)?;
+        Some(&self.snapshot.entries[index].preset)
     }
 
     /// Resolve a bare name (hotkey, MIDI, settings): a user preset wins over a factory one.
     pub fn resolve_name(&self, name: &str) -> Option<PresetRef> {
-        if self.user.preset_exists(name) {
-            Some(PresetRef::user(name))
+        let user = PresetRef::user(name);
+        if self.snapshot.host_index(&user).is_some() {
+            Some(user)
         } else {
             self.factory_preset(name).map(|_| PresetRef::factory(name))
         }
@@ -204,7 +205,8 @@ impl PresetLibrary {
         // The reserved-name decision reads the list, so it must be current (PS-1b review m1).
         self.rescan_if_changed()?;
         let reserved = self.factory_preset(&preset.name).is_some();
-        if reserved && (mode == SaveMode::New || !self.user.preset_exists(&preset.name)) {
+        let user_copy = self.snapshot.host_index(&PresetRef::user(&preset.name));
+        if reserved && (mode == SaveMode::New || user_copy.is_none()) {
             return Err(LibraryError::NameReserved);
         }
         let result = self
@@ -228,13 +230,15 @@ impl PresetLibrary {
         result
     }
 
+    /// A failed rescan keeps the last good list. Its fingerprint is still recorded, so
+    /// `rescan_if_changed` retries only once the folder looks different (an unreadable
+    /// folder fingerprints by its error, so becoming readable again counts).
     pub fn rescan(&mut self) -> Result<(), LibraryError> {
         // Taken first, so a write landing mid-scan still reads as a change next time.
-        let fingerprint = self.fingerprint();
-        let result = self.user.load_presets().map_err(LibraryError::Scan);
-        self.scanned = result.is_ok().then_some(fingerprint);
+        self.scanned = self.fingerprint();
+        self.user.reload_presets().map_err(LibraryError::Scan)?;
         self.refresh_snapshot();
-        result
+        Ok(())
     }
 
     /// Rescan after a write: the write's own scan ran before any fingerprint could be taken.
@@ -267,44 +271,63 @@ impl PresetLibrary {
 }
 
 /// One `*.json` file as the fingerprint sees it.
-type FileStamp = (OsString, u64, Option<SystemTime>, u64);
+type FileStamp = (OsString, u64, Option<SystemTime>, UnixIds);
 
-/// Hash of the folder's sorted `*.json` stamps. An unreadable or missing folder hashes as empty,
-/// as the scan lists it. In-process only, so `DefaultHasher` is fine.
+/// Hash of the folder's sorted `*.json` stamps. A missing folder hashes as empty, as the scan
+/// lists it; an unreadable one hashes by its error kind. In-process only, so `DefaultHasher` is fine.
 fn folder_fingerprint(dir: &Path) -> u64 {
-    let mut stamps: Vec<FileStamp> = fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| entry.path().extension().and_then(|s| s.to_str()) == Some("json"))
-        // `fs::metadata` follows symlinks, as the scan's `fs::read` does.
-        .filter_map(|entry| {
-            let meta = fs::metadata(entry.path()).ok()?;
-            Some((
-                entry.file_name(),
-                meta.len(),
-                meta.modified().ok(),
-                file_id(&meta),
-            ))
-        })
-        .collect();
-    stamps.sort();
     let mut hasher = DefaultHasher::new();
-    for stamp in &stamps {
-        stamp.hash(&mut hasher);
+    match json_stamps(dir) {
+        Ok(stamps) => {
+            for stamp in &stamps {
+                stamp.hash(&mut hasher);
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            "unreadable".hash(&mut hasher);
+            e.kind().hash(&mut hasher);
+        }
     }
     hasher.finish()
 }
 
-/// Catches a same-size rewrite inside the mtime granularity (review m9): a replace gets a new inode.
+fn json_stamps(dir: &Path) -> io::Result<Vec<FileStamp>> {
+    let mut stamps = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.path().extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        // `fs::metadata` follows symlinks, as the scan's `fs::read` does. A file gone since
+        // the listing is skipped, as the scan would.
+        if let Ok(meta) = fs::metadata(entry.path()) {
+            let stamp = (
+                entry.file_name(),
+                meta.len(),
+                meta.modified().ok(),
+                unix_ids(&meta),
+            );
+            stamps.push(stamp);
+        }
+    }
+    stamps.sort();
+    Ok(stamps)
+}
+
+/// Inode, ctime seconds, ctime nanoseconds: a replace gets a new inode and an in-place
+/// rewrite moves ctime, even at the same size inside the mtime granularity (review m9, C1).
+type UnixIds = (u64, i64, i64);
+
 #[cfg(unix)]
-fn file_id(meta: &fs::Metadata) -> u64 {
-    std::os::unix::fs::MetadataExt::ino(meta)
+fn unix_ids(meta: &fs::Metadata) -> UnixIds {
+    use std::os::unix::fs::MetadataExt;
+    (meta.ino(), meta.ctime(), meta.ctime_nsec())
 }
 
 #[cfg(not(unix))]
-const fn file_id(_meta: &fs::Metadata) -> u64 {
-    0
+const fn unix_ids(_meta: &fs::Metadata) -> UnixIds {
+    (0, 0, 0)
 }
 
 /// The user preset folder: a non-empty `override_dir` wins, else `<config_dir>/rustortion/presets`.
@@ -523,6 +546,60 @@ mod tests {
             .unwrap();
         library.delete(&PresetRef::user("Ext")).unwrap();
         assert!(!library.rescan_if_changed().unwrap());
+    }
+
+    /// Restores a folder's permissions on drop, so the temp dir can be removed.
+    #[cfg(unix)]
+    struct Unlock<'a>(&'a Path);
+
+    #[cfg(unix)]
+    impl Drop for Unlock<'_> {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    /// Review C2: an unreadable folder must not wipe the user presets or fail on every poll.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_rescan_keeps_the_last_good_list() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        write_user_file(dir.path(), "Mine", &preset("Mine", 2));
+        let mut library = PresetLibrary::open(dir.path()).unwrap();
+        let has_mine = |library: &PresetLibrary| {
+            library
+                .list()
+                .host_index(&PresetRef::user("Mine"))
+                .is_some()
+                && library.get(&PresetRef::user("Mine")).is_some()
+                && library.resolve_name("Mine") == Some(PresetRef::user("Mine"))
+        };
+
+        let unlock = Unlock(dir.path());
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(dir.path()).is_ok() {
+            eprintln!("skipped: mode 000 does not block this user (root?)");
+            return;
+        }
+        assert!(library.rescan_if_changed().is_err());
+        assert!(has_mine(&library), "a failed poll dropped the user presets");
+        for _ in 0..3 {
+            assert!(
+                !library.rescan_if_changed().unwrap(),
+                "retried the same failure"
+            );
+        }
+        assert!(library.rescan().is_err());
+        assert!(
+            has_mine(&library),
+            "a failed rescan dropped the user presets"
+        );
+
+        drop(unlock);
+        assert!(library.rescan_if_changed().unwrap(), "recovery went unseen");
+        assert!(has_mine(&library));
     }
 
     #[test]

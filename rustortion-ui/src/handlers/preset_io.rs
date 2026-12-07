@@ -1,6 +1,7 @@
 //! The preset I/O worker: one thread owns the [`PresetLibrary`] so the GUI thread never
 //! touches the disk. Replies are `oneshot` futures, so any executor can await them.
 
+use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -20,10 +21,13 @@ pub struct Reply<T> {
     pub result: Result<T, LibraryError>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum Polled {
     Unchanged,
     Changed(Arc<PresetList>),
+    /// The folder changed but could not be read; the list stays as it was.
+    /// Reported once per failure: later polls reply `Unchanged` until the folder changes again.
+    Failed(LibraryError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +35,16 @@ pub enum IoError {
     /// The worker thread is gone (it panicked or never started).
     WorkerGone,
 }
+
+impl fmt::Display for IoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WorkerGone => f.write_str("the preset I/O worker has stopped"),
+        }
+    }
+}
+
+impl std::error::Error for IoError {}
 
 enum Request {
     Scan(oneshot::Sender<Reply<()>>),
@@ -133,9 +147,10 @@ fn run(mut library: PresetLibrary, inbox: &mpsc::Receiver<Request>) {
                 let polled = match library.rescan_if_changed() {
                     Ok(false) => Polled::Unchanged,
                     Ok(true) => Polled::Changed(library.list()),
+                    // Only the first poll of a failure gets here; the library keeps its last good list.
                     Err(e) => {
                         warn!("{e}");
-                        Polled::Changed(library.list())
+                        Polled::Failed(e)
                     }
                 };
                 let _ = reply.send(polled);
@@ -352,6 +367,85 @@ mod tests {
             };
             assert_eq!(listed(&list, "Ext").preset.pitch_shift_semitones, 2);
         }
+    }
+
+    /// Review C1: same inode, size and mtime; only ctime moves.
+    #[cfg(unix)]
+    #[test]
+    fn poll_sees_an_in_place_same_size_rewrite() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = TempDir::new();
+        let io = spawn(&dir);
+        let path = dir.path().join("Ext.json");
+        write_user_file(dir.path(), "Ext", &preset("Ext", 1));
+        assert!(matches!(wait(io.poll()).unwrap(), Polled::Changed(_)));
+
+        let before = fs::metadata(&path).unwrap();
+        // Let a coarse ctime clock tick past the first write.
+        thread::sleep(Duration::from_millis(20));
+        let json = serde_json::to_string_pretty(&preset("Ext", 2)).unwrap();
+        assert_eq!(json.len() as u64, before.len(), "test setup: sizes differ");
+        fs::write(&path, &json).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!(after.ino(), before.ino());
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        assert_ne!(
+            (after.ctime(), after.ctime_nsec()),
+            (before.ctime(), before.ctime_nsec()),
+            "test setup: ctime did not move"
+        );
+
+        let Polled::Changed(list) = wait(io.poll()).unwrap() else {
+            panic!("an in-place same-size rewrite went unseen");
+        };
+        assert_eq!(listed(&list, "Ext").preset.pitch_shift_semitones, 2);
+    }
+
+    /// Review C2: polls during a folder failure report it once and keep the user presets.
+    #[cfg(unix)]
+    #[test]
+    fn polls_during_a_folder_failure_keep_the_user_presets() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let io = spawn(&dir);
+        wait(io.save(preset("Mine", 3), SaveMode::New, None))
+            .unwrap()
+            .result
+            .unwrap();
+
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o000)).unwrap();
+        let unlock = || fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755));
+        if fs::read_dir(dir.path()).is_ok() {
+            unlock().unwrap();
+            eprintln!("skipped: mode 000 does not block this user (root?)");
+            return;
+        }
+        let first = wait(io.poll()).unwrap();
+        let repeats: Vec<Polled> = (0..3).map(|_| wait(io.poll()).unwrap()).collect();
+        let scan = wait(io.scan()).unwrap();
+        unlock().unwrap();
+
+        assert!(
+            matches!(first, Polled::Failed(LibraryError::Scan(_))),
+            "{first:?}"
+        );
+        for polled in repeats {
+            assert!(matches!(polled, Polled::Unchanged), "{polled:?}");
+        }
+        assert!(scan.result.is_err());
+        assert_eq!(user_names(&scan.list), ["Mine"]);
+
+        let Polled::Changed(list) = wait(io.poll()).unwrap() else {
+            panic!("recovery went unseen");
+        };
+        assert_eq!(listed(&list, "Mine").preset.pitch_shift_semitones, 3);
     }
 
     #[test]

@@ -164,14 +164,32 @@ impl Manager {
         self.presets_dir.as_os_str().is_empty()
     }
 
-    /// Re-read the folder. Files are visited in path order, so when two carry one
-    /// `name` the same one wins on every scan; the other is skipped, never attributed.
+    /// [`Self::load_presets`], but a failed read keeps the last good list instead of clearing it.
+    pub fn reload_presets(&mut self) -> Result<()> {
+        let (presets, preset_paths) = self.read_folder()?;
+        self.presets = presets;
+        self.preset_paths = preset_paths;
+        Ok(())
+    }
+
+    /// Re-read the folder; a failed read leaves the list empty.
     fn scan(&mut self) -> io::Result<()> {
         self.presets.clear();
         self.preset_paths.clear();
+        let (presets, preset_paths) = self.read_folder()?;
+        self.presets = presets;
+        self.preset_paths = preset_paths;
+        Ok(())
+    }
+
+    /// Files are visited in path order, so when two carry one `name` the same one
+    /// wins on every read; the other is skipped, never attributed.
+    fn read_folder(&self) -> io::Result<(Vec<Preset>, HashMap<String, LoadedFile>)> {
+        let mut presets = Vec::new();
+        let mut preset_paths: HashMap<String, LoadedFile> = HashMap::new();
 
         if !self.presets_dir.exists() {
-            return Ok(());
+            return Ok((presets, preset_paths));
         }
 
         atomic::remove_stale_temps(&self.presets_dir);
@@ -191,7 +209,7 @@ impl Manager {
                 .and_then(|bytes| parse_preset(&bytes).map(|preset| (preset, bytes)));
             match loaded {
                 Ok((preset, bytes)) => {
-                    if let Some(first) = self.preset_paths.get(&preset.name) {
+                    if let Some(first) = preset_paths.get(&preset.name) {
                         warn!(
                             "Ignoring {}: preset {:?} is already loaded from {}",
                             path.display(),
@@ -200,9 +218,8 @@ impl Manager {
                         );
                         continue;
                     }
-                    self.preset_paths
-                        .insert(preset.name.clone(), LoadedFile::new(path, &bytes));
-                    self.presets.push(preset);
+                    preset_paths.insert(preset.name.clone(), LoadedFile::new(path, &bytes));
+                    presets.push(preset);
                 }
                 Err(e) => {
                     warn!("Failed to load preset {}: {e}", path.display());
@@ -211,9 +228,9 @@ impl Manager {
         }
 
         // Sort presets by name
-        self.presets.sort_by(|a, b| a.name.cmp(&b.name));
+        presets.sort_by(|a, b| a.name.cmp(&b.name));
 
-        Ok(())
+        Ok((presets, preset_paths))
     }
 
     fn rescan(&mut self) -> Result<(), SaveError> {
