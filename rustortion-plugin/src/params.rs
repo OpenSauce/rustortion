@@ -1,4 +1,5 @@
 use nice_plug::prelude::*;
+use rustortion_core::audio::engine::{TRIM_MAX_DB, TRIM_MIN_DB};
 use rustortion_core::ir::cabinet::{DEFAULT_IR_GAIN, IR_GAIN_MAX_DB, IR_GAIN_MIN_DB};
 use rustortion_core::preset::InputFilterConfig;
 use rustortion_ui::tabs::Tab;
@@ -44,6 +45,10 @@ pub struct RustortionParams {
 
     #[id = "preset_idx"]
     pub preset_idx: IntParam,
+
+    /// Gain ahead of the engine. Declared last so no existing param index moves.
+    #[id = "input_level"]
+    pub input_level: FloatParam,
 
     #[persist = "oversampling_factor"]
     pub oversampling_factor: Arc<AtomicU32>,
@@ -160,6 +165,20 @@ impl Default for RustortionParams {
             preset_idx: IntParam::new("Preset", 0, IntRange::Linear { min: 0, max: 255 })
                 .non_automatable(),
 
+            input_level: FloatParam::new(
+                "Input Level",
+                util::db_to_gain(0.0),
+                FloatRange::Skewed {
+                    min: util::db_to_gain(TRIM_MIN_DB),
+                    max: util::db_to_gain(TRIM_MAX_DB),
+                    factor: FloatRange::gain_skew_factor(TRIM_MIN_DB, TRIM_MAX_DB),
+                },
+            )
+            .with_smoother(SmoothingStyle::Logarithmic(50.0))
+            .with_unit(" dB")
+            .with_value_to_string(formatters::v2s_f32_gain_to_db(2))
+            .with_string_to_value(formatters::s2v_f32_gain_to_db()),
+
             oversampling_factor: Arc::new(AtomicU32::new(1)), // 1 = 1x (no oversampling)
             ir_name: Arc::new(Mutex::new(None)),
             chain_state: PersistedChain::default(),
@@ -228,6 +247,7 @@ mod tests {
         let expected = [
             "hp_cutoff",
             "hp_enabled",
+            "input_level",
             "ir_bypass",
             "ir_level",
             "lp_cutoff",
@@ -237,6 +257,54 @@ mod tests {
             "preset_idx",
         ];
         assert_eq!(ids, expected);
+    }
+
+    /// `nice_plug::wrapper::util::hash_param_id` (nice-plug 0.4.2 `src/wrapper/util.rs:35-43`),
+    /// copied: hosts address a param by this hash, so two ids must never share one.
+    fn host_hash(id: &str) -> u32 {
+        let mut hash: u32 = 0;
+        for byte in id.bytes() {
+            hash = hash.wrapping_mul(31).wrapping_add(u32::from(byte));
+        }
+        hash & !(1 << 31)
+    }
+
+    #[test]
+    fn every_param_id_hashes_distinctly() {
+        let ids: Vec<String> = RustortionParams::default()
+            .param_map()
+            .into_iter()
+            .map(|(id, ..)| id)
+            .collect();
+        assert_eq!(ids.len(), 10);
+        let hashes: std::collections::BTreeSet<u32> = ids.iter().map(|id| host_hash(id)).collect();
+        assert_eq!(hashes.len(), ids.len(), "{ids:?}");
+    }
+
+    /// The existing indices stay put: `input_level` is the tenth param.
+    #[test]
+    fn input_level_is_appended_after_preset_idx() {
+        let ids: Vec<String> = RustortionParams::default()
+            .param_map()
+            .into_iter()
+            .map(|(id, ..)| id)
+            .collect();
+        assert_eq!(ids[8], "preset_idx");
+        assert_eq!(ids[9], "input_level");
+    }
+
+    /// SG-6: -30…+12 dB, unity default, automatable, two-decimal dB text.
+    #[test]
+    fn input_level_is_a_unity_host_param() {
+        let params = RustortionParams::default();
+        let p = &params.input_level;
+        assert!((p.value() - 1.0).abs() < f32::EPSILON);
+        assert!((p.preview_plain(0.0) - 0.031_622_8).abs() < 1e-5);
+        assert!((p.preview_plain(1.0) - 3.981_07).abs() < 1e-4);
+        let at = p.preview_normalized(util::db_to_gain(-12.5));
+        assert_eq!(p.normalized_value_to_string(at, true), "-12.50 dB");
+        assert!(!p.flags().contains(ParamFlags::NON_AUTOMATABLE));
+        assert_eq!(p.name(), "Input Level");
     }
 
     /// Q3: the range stays 0..=255, and the host-number rule stops where it does.

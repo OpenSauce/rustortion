@@ -41,7 +41,7 @@ impl Capabilities {
             has_recorder: false,
             has_midi_config: false,
             has_preset_management: false,
-            has_peak_meter: false,
+            has_peak_meter: true,
             has_engine_status: false,
             has_stage_meters: true,
         }
@@ -57,6 +57,13 @@ pub enum ExternalEvent {
         cpu_load: f32,
     },
     ParamsChanged,
+}
+
+/// Which level trim a whole-drag gesture belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trim {
+    Input,
+    Output,
 }
 
 /// Trait abstracting how the GUI communicates with the audio engine.
@@ -112,6 +119,9 @@ pub trait ParamBackend: Send + Sync + 'static {
     fn output_trim_db(&self) -> f32 {
         0.0
     }
+    /// A trim drag starts: the setters that follow are one host gesture until `end_trim_edit`.
+    fn begin_trim_edit(&self, _trim: Trim) {}
+    fn end_trim_edit(&self, _trim: Trim) {}
     /// Input level after the input trim, if the backend meters it.
     fn get_input_peak_info(&self) -> Option<PeakMeterInfo> {
         None
@@ -134,5 +144,12 @@ mod tests {
     fn both_hosts_have_stage_meters() {
         assert!(Capabilities::standalone().has_stage_meters);
         assert!(Capabilities::plugin().has_stage_meters);
+    }
+
+    /// RL-3j2 test 15: both hosts meter, so both show the level block (SG-18).
+    #[test]
+    fn both_hosts_have_peak_meters() {
+        assert!(Capabilities::standalone().has_peak_meter);
+        assert!(Capabilities::plugin().has_peak_meter);
     }
 }
