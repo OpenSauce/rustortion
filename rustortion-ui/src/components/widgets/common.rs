@@ -3,7 +3,7 @@ use crate::messages::Message;
 use crate::theme::{
     self, BODY_INSET, ColorTheme, GLYPH_OVERHANG, GLYPH_SIZE, GUTTER, HEADER_HEIGHT, ICON_CELL,
     ICON_FONT_SIZE, LABEL_COLUMN, RAIL_GAP, RAIL_WIDTH, ROW_GAP, ROW_HEIGHT, SLIDER_HEIGHT,
-    SPACE_L, SPACE_M, SPACE_S, SPACE_XS, TITLE_EDGE, TYPE_BODY, TYPE_HEAD, TYPE_META, TYPE_TITLE,
+    SPACE_M, SPACE_S, SPACE_XS, TITLE_EDGE, TYPE_BODY, TYPE_HEAD, TYPE_META, TYPE_TITLE,
     VALUE_COLUMN,
 };
 use crate::tr;
@@ -15,23 +15,17 @@ use iced::widget::{
 use iced::{Alignment, Element, Length, Padding};
 
 // ── Older token names, kept as aliases of the theme tokens ──────────────────
-pub const TEXT_SIZE_SECTION_TITLE: f32 = TYPE_BODY;
-pub const TEXT_SIZE_LABEL: f32 = TYPE_BODY;
 pub const TEXT_SIZE_TAB: f32 = TYPE_TITLE;
 pub const TEXT_SIZE_INFO: f32 = TYPE_BODY;
-pub const TEXT_SIZE_SMALL: f32 = TYPE_META;
 
 pub const SPACING_TIGHT: f32 = ROW_GAP;
 pub const SPACING_NORMAL: f32 = SPACE_M;
-pub const SPACING_WIDE: f32 = SPACE_L;
 pub const SPACING_SECTION: f32 = GUTTER;
 
 pub const PADDING_SMALL: f32 = SPACE_XS;
 pub const PADDING_NORMAL: f32 = SPACE_M;
-pub const PADDING_LARGE: f32 = GUTTER;
 
 pub const BORDER_RADIUS_CARD: f32 = theme::RADIUS;
-pub const BORDER_RADIUS_DIALOG: f32 = theme::RADIUS;
 
 pub const TAB_BUTTON_PADDING: [f32; 2] = [SPACE_XS, SPACE_M];
 

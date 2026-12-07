@@ -122,6 +122,7 @@ pub struct Sheet<'a, M> {
     parts: Vec<Element<'a, M>>,
     natural: f32,
     has_list: bool,
+    has_flowing: bool,
 }
 
 impl<'a, M: Clone + 'a> Sheet<'a, M> {
@@ -131,6 +132,7 @@ impl<'a, M: Clone + 'a> Sheet<'a, M> {
             parts: Vec::new(),
             natural: 0.0,
             has_list: false,
+            has_flowing: false,
         };
         // The title row alone reaches the sheet's padding edge, so Close ends on it.
         sheet
@@ -157,6 +159,7 @@ impl<'a, M: Clone + 'a> Sheet<'a, M> {
     /// which are as tall as their content anyway.
     pub fn flowing(mut self, part: impl Into<Element<'a, M>>) -> Self {
         debug_assert!(!self.has_list, "a list would take the slack");
+        self.has_flowing = true;
         self.parts.push(
             container(part)
                 .width(Length::Fill)
@@ -247,6 +250,11 @@ impl<'a, M: Clone + 'a> Sheet<'a, M> {
 
     /// A list that scrolls, shown whole when it fits and giving up height first when not.
     pub fn list(mut self, list: impl Into<Element<'a, M>>, natural: f32) -> Self {
+        // A flowing part has no known height, so the sheet's cap would squeeze the list.
+        debug_assert!(
+            !self.has_flowing,
+            "a flowing part makes the content height unknown"
+        );
         let list = scrollable(list)
             .direction(theme::scrollbar(SPACE_XS))
             .style(theme::scrollable)

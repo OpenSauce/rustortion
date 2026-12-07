@@ -738,17 +738,6 @@ pub fn sheet(theme: &Theme) -> container::Style {
         })
 }
 
-/// A warning box: the warning colour faintly over the window.
-pub fn warning_panel(theme: &Theme) -> container::Style {
-    let p = Palette::of(theme);
-    container::Style::default()
-        .background(Color {
-            a: 0.1,
-            ..p.warning
-        })
-        .border(square())
-}
-
 // ── Text ────────────────────────────────────────────────────────────────────
 
 const fn text_in(color: Color) -> text::Style {
