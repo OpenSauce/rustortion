@@ -196,11 +196,21 @@ const NO_FOLDER: &str = "no configuration folder";
 const NO_BOOTSTRAP: &str = "the preset thread could not start";
 
 /// What the bootstrap thread hands the editor: its own worker and that worker's first list.
+/// The worker is guarded, so a `Ready` dropped on any path (the editor gone before or after
+/// delivery) shuts it down and joins it.
 pub struct Ready {
-    pub io: PresetIo,
+    worker: WorkerGuard,
     pub list: Arc<PresetList>,
     /// The seed pass's `status_seed_failed` reason, if it has one.
     pub seed_failure: Option<String>,
+}
+
+#[cfg(test)]
+impl Ready {
+    /// The worker, while this answer holds it (a test's probe).
+    pub const fn io(&self) -> Option<&PresetIo> {
+        self.worker.io.as_ref()
+    }
 }
 
 /// The bootstrap's answer; `Err` keeps the embedded read-only list.
@@ -217,7 +227,7 @@ impl std::fmt::Debug for ReadyMessage {
 }
 
 impl ReadyMessage {
-    fn new(ready: ReadyResult) -> Self {
+    pub(crate) fn new(ready: ReadyResult) -> Self {
         Self(Arc::new(Mutex::new(Some(ready))))
     }
 
@@ -301,10 +311,9 @@ pub fn spawn_bootstrap(
     let spawned = std::thread::Builder::new()
         .name("preset-bootstrap".into())
         .spawn(move || {
-            // The editor is gone: this thread ends its worker, so joining it joins both.
-            if let Err(Ok(ready)) = tx.send(bootstrap(&dir, seed)) {
-                ready.io.shutdown();
-            }
+            // The editor is gone: the returned `Ready` shuts its worker down here, so joining
+            // this thread joins both.
+            let _ = tx.send(bootstrap(&dir, seed));
         });
     match spawned {
         Ok(handle) => {
@@ -323,7 +332,9 @@ fn bootstrap(dir: &Path, seed: impl FnOnce(&Path) -> SeedReport) -> ReadyResult 
     let library = PresetLibrary::open(dir).map_err(|e| format!("{e:#}"))?;
     let list = library.list();
     Ok(Ready {
-        io: PresetIo::spawn(library),
+        worker: WorkerGuard {
+            io: Some(PresetIo::spawn(library)),
+        },
         list,
         seed_failure: report.failure().map(str::to_owned),
     })
@@ -358,13 +369,18 @@ pub fn presets_ready(
 ) {
     let failure = match ready {
         Ok(Ready {
-            io,
+            worker,
             list,
             seed_failure,
         }) => {
+            // The editor's guard takes the worker over; it shuts down when the editor closes.
+            *guard = worker;
+            let Some(io) = guard.io.clone() else {
+                return;
+            };
             let params = app.backend.params().clone();
             let target = shown_target(&params, app.backend.shared_state());
-            app.preset_handler = PresetHandler::shared(io.clone(), list, target.clone());
+            app.preset_handler = PresetHandler::shared(io, list, target.clone());
             if let Some(target) = &target {
                 app.preset_handler.show_selected(target);
             }
@@ -372,7 +388,6 @@ pub fn presets_ready(
             app.history.clear();
             app.status.withdraw(rustortion_ui::history::UNDO_LINE);
             app.backend.set_manages_presets(true);
-            guard.io = Some(io);
             app.refresh_edited();
             seed_failure
         }

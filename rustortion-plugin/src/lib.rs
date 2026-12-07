@@ -2687,7 +2687,7 @@ mod tests {
         assert!(same_filters(&applied, &plugin.params.input_filters()));
 
         host.block(&mut plugin);
-        host.take_tasks();
+        assert!(host.take_tasks().is_empty());
         plugin.deactivate();
     }
 
@@ -3200,7 +3200,7 @@ mod tests {
         gui_pick(&backend, "Clean");
         gui.flush();
         host.block(&mut plugin);
-        host.take_tasks();
+        assert!(host.take_tasks().is_empty());
 
         host_sets(&plugin.params.preset_idx, i32::try_from(other).unwrap());
         host.block(&mut plugin);
@@ -5949,6 +5949,24 @@ mod tests {
         assert!(shared.preset_threads().join(Duration::from_secs(20)));
     }
 
+    /// K1: an answer delivered but never handled (the editor closed with `PresetsReady` still
+    /// queued) shuts its worker down and joins it as it drops.
+    #[test]
+    fn an_unhandled_ready_message_shuts_its_worker_down() {
+        let dir = seeded_folder("ready-unhandled");
+        let plugin = folder_instance(&dir, base_param());
+        let answer = ready(spawn_bootstrap(&plugin.shared, real_seed));
+        let probe = answer.as_ref().ok().and_then(|r| r.io().cloned()).unwrap();
+        drop(editor::ReadyMessage::new(answer));
+        assert!(
+            matches!(
+                wait_for(probe.poll()),
+                Err(rustortion_ui::handlers::preset_io::IoError::WorkerGone)
+            ),
+            "the worker outlived its answer"
+        );
+    }
+
     /// C3: the editor's drop joins both threads. Its worker is shut down with a save in flight,
     /// which is written first; the bootstrap thread is joined as before.
     #[test]
@@ -5959,7 +5977,7 @@ mod tests {
         let mut app = editor_on(&plugin, &gui);
         let mut guard = WorkerGuard::default();
         let answer = ready(spawn_bootstrap(&plugin.shared, real_seed));
-        let probe = answer.as_ref().map(|r| r.io.clone()).ok().unwrap();
+        let probe = answer.as_ref().ok().and_then(|r| r.io().cloned()).unwrap();
         presets_ready(&mut app, &mut guard, answer, &AtomicBool::new(false));
         // The request is queued at once; its reply is never read.
         let _ = editor::apply_ui(
