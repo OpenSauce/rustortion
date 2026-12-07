@@ -1,4 +1,5 @@
 use crate::components::status_slot::HintKey;
+use crate::components::widgets::gate_dot::{self, DotState};
 use crate::font::{EMBEDDED_FONT, HEAD_FONT, Icon, icon};
 use crate::messages::{Message, StatusMessage};
 use crate::theme::{
@@ -270,6 +271,8 @@ pub struct StageViewState {
     pub theme: ColorTheme,
     /// Device rate × oversampling, 0 while unknown: what a NAM stage's status is judged against.
     pub engine_rate: u32,
+    /// A noise gate's activity dot (NG-4), `None` when it shows none.
+    pub gate_dot: Option<DotState>,
 }
 
 // ── Bypass dimming (Design A K-5) ───────────────────────────────────────────
@@ -417,14 +420,20 @@ pub fn tip<'a>(
     .into()
 }
 
-/// The title in natural case, 14 px SemiBold (H-2), then "BYPASSED" in the meta colour.
-fn stage_title<'a>(title: &str, bypassed: bool, theme: ColorTheme) -> Element<'a, Message> {
+/// The title in natural case, 14 px SemiBold (H-2), then "BYPASSED" in the meta colour or the
+/// gate dot of the stage at the given position.
+fn stage_title<'a>(
+    title: &str,
+    bypassed: bool,
+    theme: ColorTheme,
+    dot: Option<(usize, DotState)>,
+) -> Element<'a, Message> {
     let name = text(title.to_owned())
         .size(TYPE_HEAD)
         .font(HEAD_FONT)
         .style(theme::text_title)
         .wrapping(Wrapping::WordOrGlyph);
-    titled(name, bypassed, theme)
+    titled_with(name, bypassed, stage_tag(bypassed, dot), theme)
 }
 
 /// The "BYPASSED" tag shown after a bypassed stage's title, so bypass is not colour alone.
@@ -437,6 +446,8 @@ fn bypassed_tag(bypassed: bool) -> Option<String> {
 enum TitleTag {
     Bypassed(String),
     Warning(String),
+    /// A gate's activity dot: its chain position and state (D-1).
+    Dot(usize, DotState),
 }
 
 /// Bypassed wins: a stage out of the signal path shows only `BYPASSED` (AM-5, SG-11).
@@ -448,13 +459,13 @@ fn title_tag(bypassed: bool, warning: Option<String>) -> Option<TitleTag> {
     }
 }
 
-/// `name` (dimmed if bypassed) then the bypassed tag in the meta colour; fills the row.
-fn titled<'a>(
-    name: impl Into<Element<'a, Message>>,
-    bypassed: bool,
-    theme: ColorTheme,
-) -> Element<'a, Message> {
-    titled_with(name, bypassed, title_tag(bypassed, None), theme)
+/// Bypassed wins over the gate dot as well (D-4).
+fn stage_tag(bypassed: bool, dot: Option<(usize, DotState)>) -> Option<TitleTag> {
+    if bypassed {
+        bypassed_tag(true).map(TitleTag::Bypassed)
+    } else {
+        dot.map(|(stage, state)| TitleTag::Dot(stage, state))
+    }
 }
 
 /// `name` (dimmed if bypassed) then `tag`, meta for bypassed and warning colour for a warning.
@@ -468,16 +479,19 @@ fn titled_with<'a>(
         .spacing(SPACE_M)
         .align_y(Alignment::Center);
     if let Some(tag) = tag {
-        let (words, style): (String, fn(&iced::Theme) -> text::Style) = match tag {
-            TitleTag::Bypassed(words) => (words, theme::text_meta),
-            TitleTag::Warning(words) => (words, theme::text_warning),
-        };
-        title_row = title_row.push(
+        let words = |words: String, style: fn(&iced::Theme) -> text::Style| {
             text(words)
                 .size(TYPE_META)
                 .style(style)
-                .wrapping(Wrapping::None),
-        );
+                .wrapping(Wrapping::None)
+                .into()
+        };
+        let tag: Element<'a, Message> = match tag {
+            TitleTag::Bypassed(w) => words(w, theme::text_meta),
+            TitleTag::Warning(w) => words(w, theme::text_warning),
+            TitleTag::Dot(stage, state) => gate_dot::view(stage, state),
+        };
+        title_row = title_row.push(tag);
     }
     container(title_row).width(Length::Fill).into()
 }
@@ -501,7 +515,12 @@ fn header_slot<'a>(
         HeaderSlot::Bypass => bypass_button(idx, state.bypassed),
         HeaderSlot::Title => row![
             Space::new().width(SPACE_S),
-            stage_title(title, state.bypassed, state.theme)
+            stage_title(
+                title,
+                state.bypassed,
+                state.theme,
+                state.gate_dot.map(|d| (idx, d))
+            )
         ]
         .align_y(Alignment::Center)
         .into(),
@@ -620,7 +639,7 @@ pub fn rail_unit<'a>(
         Space::new().width(ICON_CELL),
         power_button(bypassed, on_power, label),
         Space::new().width(SPACE_S),
-        stage_title(title, bypassed, theme),
+        stage_title(title, bypassed, theme, None),
     ]
     .height(ICON_CELL)
     .align_y(Alignment::Center);

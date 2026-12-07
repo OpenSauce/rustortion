@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use rustortion_core::amp::stages::StageMeter;
 use rustortion_core::audio::peak_meter::PeakMeterInfo;
 use rustortion_core::preset::InputFilterConfig;
 use rustortion_core::preset::stage_config::StageConfig;
@@ -27,6 +28,8 @@ pub const SCENE_PEAK_DB: f32 = -12.5;
 pub struct SceneBackend {
     capabilities: Capabilities,
     models_dir: &'static str,
+    /// Readings every take returns, by chain position (NG-4).
+    stage_meters: &'static [Option<StageMeter>],
 }
 
 impl SceneBackend {
@@ -35,7 +38,9 @@ impl SceneBackend {
         Self {
             capabilities: Capabilities::plugin(),
             models_dir: "~/.config/rustortion/nam",
+            stage_meters: &[],
         }
+        .without_stage_meters()
     }
 
     /// The standalone's capabilities and its default (CWD-relative) NAM folder.
@@ -43,7 +48,21 @@ impl SceneBackend {
         Self {
             capabilities: Capabilities::standalone(),
             models_dir: "./nam",
+            stage_meters: &[],
         }
+        .without_stage_meters()
+    }
+
+    /// No gate dot unless a scene sets readings (DESIGN D-4), so other scenes draw no dot.
+    const fn without_stage_meters(mut self) -> Self {
+        self.capabilities.has_stage_meters = false;
+        self
+    }
+
+    /// Every take from now on returns `readings`, by chain position; empty entries are no data.
+    pub const fn set_stage_meters(&mut self, readings: &'static [Option<StageMeter>]) {
+        self.capabilities.has_stage_meters = true;
+        self.stage_meters = readings;
     }
 }
 
@@ -99,5 +118,14 @@ impl ParamBackend for SceneBackend {
 
     fn rescan_nam_models(&self) -> Result<usize, String> {
         Err("scene backend has no models folder".to_owned())
+    }
+
+    /// The fixed readings, never consumed; the generation never moves.
+    fn take_stage_meters(&self, out: &mut [Option<StageMeter>]) -> Option<u32> {
+        out.fill(None);
+        for (slot, reading) in out.iter_mut().zip(self.stage_meters) {
+            *slot = *reading;
+        }
+        Some(0)
     }
 }

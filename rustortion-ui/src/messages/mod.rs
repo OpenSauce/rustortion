@@ -94,6 +94,8 @@ pub enum Message {
 
     // Peak meter messages
     PeakMeterUpdate,
+    /// The stage-meter poll's tick (NG-4), at the time it fired.
+    StageMeterPoll(iced::time::Instant),
 
     /// The status and hint slot in the tab row.
     Status(StatusMessage),

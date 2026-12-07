@@ -49,6 +49,12 @@ font): render them by id with `--system-fonts --out-dir <dir>`.
 `standalone-amp-nam-tags-800x600` is the AMP tab with five NAM link rows, one per tag state (RL-3
 AM-5): loaded (no tag), model missing, empty (`NAM 3` alone), at another rate, and missing but
 bypassed (only `BYPASSED`); the chain's NAM words warn for the same three.
+`standalone-gate-*` and `plugin-gate-*` are the noise gate's activity dot (NG-4,
+`claude/design/ng-gate`), the only scenes whose `SceneBackend` returns stage readings (every
+other scene has no stage meters, so no dot): closed at rest (grey ring), open (green disc, in Rail
+with the pointer's hint and in Tokyo Night), closing (green ring), collapsed and open, bypassed
+(`BYPASSED`, no dot), and the plugin with no reading (dash, its hint) and open. `zh_cn()` adds
+`standalone-gate-zh-rail-800x600`, closed with its hint.
 `standalone-chain-wrap-800x600` loads a 20-stage chain (24 footer blocks) so the chain wraps to a
 second line; it has bypassed stages (struck through), a NAM stage whose model is not in the registry (warning colour and "!")
 and the IR bypassed (CAB struck through).
@@ -85,5 +91,5 @@ it tests the widget's clip rectangle (the scrollable's viewport) against the lay
 and draws with no mask, where `Text::Paragraph` (`engine.rs:343-356`) tests the text's own bounds.
 Wrapping the pick list in a clipping container does not help: the clipped viewport is still inside
 the layer. A real window hits it only when iced falls back to tiny-skia (no GPU adapter).
-`standalone-picklist-clip-800x590` is `standalone-chain-wrap-800x600` 10 px shorter, so Tone Stack's
+`standalone-picklist-clip-800x612` is `standalone-chain-wrap-800x600` 12 px taller, so Tone Stack's
 pick list straddles the list's bottom edge and its "Modern" draws over "+ Add Stage". It shows the bug (iced_tiny_skia draws cached text without the clip mask; wgpu clips) — it does not guard against it: a layout change can move the pick list off the edge.

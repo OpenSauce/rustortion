@@ -306,6 +306,7 @@ pub fn startup(
             .map_or(ColorTheme::DEFAULT, |t| *t),
         show_settings: false,
         status: rustortion_ui::components::status_slot::StatusSlot::default(),
+        gate_meters: rustortion_ui::app::gate_meters::GateMeters::default(),
     }
 }
 
