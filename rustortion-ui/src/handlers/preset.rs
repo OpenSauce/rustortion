@@ -21,7 +21,7 @@ use crate::stages::StageConfig;
 use crate::tr;
 use rustortion_core::preset::manager::Baseline;
 use rustortion_core::preset::{
-    InputFilterConfig, LibraryError, Manager, Preset, PresetList, PresetRef, SaveMode, Source,
+    InputFilterConfig, Manager, Preset, PresetList, PresetRef, SaveMode, Source,
 };
 
 /// The status line an overwrite prompt raised by a save elsewhere carries; it goes when the
@@ -902,28 +902,9 @@ fn report_failure(status: &mut StatusSlot, failure: &StoreFailure, doing: Doing<
         (StoreFailure::WorkerGone, _) => {
             (StatusKind::Error, tr!(status_preset_io_stopped).to_owned())
         }
-        // The library's own refusals (gone with PS-SEED, or its read-only fallback): its reason.
-        (StoreFailure::NameReserved, Doing::Saving(name)) => (
-            StatusKind::Error,
-            fill(
-                tr!(status_save_failed),
-                &[name, &LibraryError::NameReserved.to_string()],
-            ),
-        ),
-        (StoreFailure::ReadOnly, Doing::Saving(name)) => (
-            StatusKind::Error,
-            fill(
-                tr!(status_save_failed),
-                &[name, &LibraryError::ReadOnly.to_string()],
-            ),
-        ),
-        (StoreFailure::ReadOnly, Doing::Deleting(name)) => (
-            StatusKind::Error,
-            fill(
-                tr!(status_delete_failed),
-                &[name, &LibraryError::ReadOnly.to_string()],
-            ),
-        ),
+        (StoreFailure::ReadOnly, Doing::Saving(name) | Doing::Deleting(name)) => {
+            (StatusKind::Warning, fill(tr!(status_read_only), &[name]))
+        }
         // A scan that failed before a write is that write's reason.
         (StoreFailure::Scan(reason), Doing::Polling) => (
             StatusKind::Error,
@@ -1882,26 +1863,20 @@ mod tests {
         })
     }
 
-    /// One A-Z list, shipped and the player's together; of two with one name, the player's
-    /// comes first. The first is selected.
+    /// One A-Z list, shipped and the player's together; the first is selected. Unseeded, so
+    /// the shipped names not on disk are the fallback, and a user file takes its name from
+    /// the fallback entry (PS-SEED C1).
     #[test]
     fn list_order_is_one_a_to_z_list() {
         let dir = ScratchDir::new("shared-order");
         let handler = shared_with(&dir, &[("Zed", 0), ("Crunch", 0), ("Alpha", 0)], None);
-        let mut expected: Vec<PresetRef> = FACTORY_A_Z.map(PresetRef::factory).to_vec();
+        let fallback = FACTORY_A_Z.into_iter().filter(|n| *n != "Crunch");
+        let mut expected: Vec<PresetRef> = fallback.map(PresetRef::factory).collect();
         expected.extend(["Alpha", "Crunch", "Zed"].map(PresetRef::user));
-        expected.sort_by(|a, b| {
-            (&a.name, a.source == Source::Factory).cmp(&(&b.name, b.source == Source::Factory))
-        });
+        expected.sort_by(|a, b| a.name.cmp(&b.name));
         assert_eq!(expected[0], PresetRef::user("Alpha"));
-        let crunch = expected.iter().position(|r| r.name == "Crunch").unwrap();
-        assert_eq!(
-            expected[crunch],
-            PresetRef::user("Crunch"),
-            "the player's first"
-        );
-        assert_eq!(expected[crunch + 1], PresetRef::factory("Crunch"));
         assert_eq!(expected.last(), Some(&PresetRef::user("Zed")));
+        assert!(!expected.contains(&PresetRef::factory("Crunch")));
         assert_eq!(handler.refs, expected);
         assert_eq!(handler.selected_ref(), Some(&PresetRef::user("Alpha")));
         let crunch = handler.get_available_presets().iter();
@@ -1910,7 +1885,7 @@ mod tests {
         assert!(!PresetHandler::new_from_presets(Vec::new()).polls());
     }
 
-    /// Hotkeys and MIDI send a bare name: the user preset wins; the list reaches either by ref.
+    /// Hotkeys and MIDI send a bare name: the user preset wins, else a fallback entry.
     #[test]
     fn hotkey_name_resolves_user_first() {
         let dir = ScratchDir::new("shared-resolve");
@@ -1927,11 +1902,6 @@ mod tests {
         let pitch = |p: Option<&Preset>| p.unwrap().pitch_shift_semitones;
         assert_eq!(pitch(handler.get_selected_preset().as_ref()), -3);
         assert_eq!(pitch(handler.get_preset_by_name("Crunch")), -3);
-
-        let pick = PresetMessage::Pick(PresetRef::factory("Crunch"));
-        drive(&mut handler, &mut status, pick, &rig(0));
-        assert_eq!(handler.selected_ref(), Some(&PresetRef::factory("Crunch")));
-        assert_ne!(pitch(handler.get_selected_preset().as_ref()), -3);
 
         let select = PresetMessage::Select("Clean".into());
         drive(&mut handler, &mut status, select, &rig(0));
@@ -2022,8 +1992,7 @@ mod tests {
         );
     }
 
-    /// A rescan keeps the selection by ref: its row moves, a user copy of a selected shipped
-    /// name does not take it over, and nothing is loaded.
+    /// A rescan keeps the selection by ref: its row moves and nothing is loaded.
     #[test]
     fn rescan_keeps_selection_by_ref() {
         let dir = ScratchDir::new("shared-rescan");
@@ -2038,16 +2007,6 @@ mod tests {
         assert_eq!(handler.selected_ref(), Some(&PresetRef::user("Mine")));
         assert_eq!(handler.selected_preset_index(), Some(at + 1));
         assert!(!handler.is_edited(&rig(1)));
-
-        let clean = PresetMessage::Pick(PresetRef::factory("Clean"));
-        drive(&mut handler, &mut status, clean, &rig(1));
-        write_user(&dir, "Clean", 5);
-        drive(&mut handler, &mut status, PresetMessage::Poll, &rig(1));
-        assert!(
-            handler.refs.contains(&PresetRef::user("Clean")),
-            "the poll saw it"
-        );
-        assert_eq!(handler.selected_ref(), Some(&PresetRef::factory("Clean")));
     }
 
     /// M1: Update checks the file against the bytes this window loaded, not the last scan, so
@@ -2115,30 +2074,48 @@ mod tests {
         );
     }
 
-    /// §7: a name the library still refuses (until PS-SEED) is a save error with its reason,
-    /// never the overwrite prompt; the name field stays open and nothing moves.
+    /// PS-SEED: no name is reserved. Saving under a shipped name writes a user preset, which
+    /// takes the name over from the fallback entry.
     #[test]
-    fn name_reserved_reply_is_a_save_error_without_the_prompt() {
+    fn a_shipped_name_saves_as_a_user_preset() {
         crate::i18n::set_language(crate::i18n::Language::English);
-        let dir = ScratchDir::new("shared-reserved");
+        let dir = ScratchDir::new("shared-shipped-name");
         let mut handler = shared_with(&dir, &[], None);
-        let selected = handler.selected_ref().cloned();
         type_name(&mut handler, "Crunch");
         let mut status = StatusSlot::default();
         let save = PresetMessage::Save("Crunch".into());
-        drive(&mut handler, &mut status, save, &rig(0));
+        drive(&mut handler, &mut status, save, &rig(3));
 
         assert_eq!(handler.prompt(), None);
-        assert!(handler.is_save_input_visible());
-        assert_eq!(handler.selected_ref(), selected.as_ref());
+        assert_eq!(handler.selected_ref(), Some(&PresetRef::user("Crunch")));
+        assert!(!handler.refs.contains(&PresetRef::factory("Crunch")));
+        assert_eq!(stored(&dir, "Crunch").pitch_shift_semitones, 3);
+        assert_eq!(
+            shown(&status),
+            Some((StatusKind::Success, "Saved 'Crunch'".to_owned()))
+        );
+    }
+
+    /// M1: a read-only fallback entry cannot be deleted, and says why in the status slot.
+    #[test]
+    fn deleting_a_fallback_entry_reports_read_only() {
+        crate::i18n::set_language(crate::i18n::Language::English);
+        let dir = ScratchDir::new("shared-read-only");
+        let start = Some(PresetRef::factory("Bitey"));
+        let mut handler = shared_with(&dir, &[], start.clone());
+        let mut status = StatusSlot::default();
+        let delete = PresetMessage::Delete("Bitey".into());
+        let sent = drive(&mut handler, &mut status, delete, &rig(0));
+
+        assert_eq!(sent, 0, "nothing loaded");
+        assert_eq!(handler.selected_ref(), start.as_ref());
         assert_eq!(
             shown(&status),
             Some((
-                StatusKind::Error,
-                "Could not save 'Crunch': a factory preset already has this name".to_owned()
+                StatusKind::Warning,
+                "'Bitey' is read-only: the preset folder could not be written.".to_owned()
             ))
         );
-        assert!(!dir.0.join("Crunch.json").exists());
     }
 
     /// TB-15 over the worker: deleting the selected preset loads the next in display order.
@@ -2396,26 +2373,38 @@ mod tests {
         assert_eq!(empty.save_name(), "", "nothing selected");
     }
 
-    /// A shipped preset is an ordinary preset: Update and Delete go to the store, and the
-    /// delete prompt opens.
+    /// A shipped preset is an ordinary preset: Update on its fallback entry writes a user
+    /// file under its name (PS-SEED: no name is reserved), which then takes Delete.
     #[test]
     fn a_shipped_preset_takes_update_and_delete() {
         use crate::messages::PresetGuiMessage;
+        crate::i18n::set_language(crate::i18n::Language::English);
         let dir = ScratchDir::new("shared-shipped");
-        let crunch = PresetRef::factory("Crunch");
-        let mut handler = shared_with(&dir, &[("A", 1)], Some(crunch.clone()));
+        let start = Some(PresetRef::factory("Crunch"));
+        let mut handler = shared_with(&dir, &[("A", 1)], start);
         let mut status = StatusSlot::default();
         assert_eq!(handler.share_looks(), ShareLooks::default());
 
-        let (_, update) = handler.step(PresetMessage::Update, &mut status, rig(7));
-        assert!(update.is_some(), "Update was refused");
-        let _ = wait(update.unwrap());
-        let mut handler = shared_with(&dir, &[], Some(crunch));
+        drive(&mut handler, &mut status, PresetMessage::Update, &rig(7));
+        assert_eq!(stored(&dir, "Crunch").pitch_shift_semitones, 7);
+        assert_eq!(handler.selected_ref(), Some(&PresetRef::user("Crunch")));
+        assert!(!handler.refs.contains(&PresetRef::factory("Crunch")));
+        assert_eq!(
+            shown(&status),
+            Some((StatusKind::Success, "Saved 'Crunch'".to_owned()))
+        );
+
         let ask = gui(PresetGuiMessage::AskDelete("Crunch".into()));
-        let _ = handler.step(ask, &mut status, rig(0));
+        let _ = handler.step(ask, &mut status, rig(7));
         assert_eq!(handler.prompt(), Some(&Prompt::Delete("Crunch".into())));
-        let (_, delete) = handler.step(PresetMessage::Delete("Crunch".into()), &mut status, rig(0));
-        assert!(delete.is_some(), "Delete was refused");
+        let _ = handler.step(gui(PresetGuiMessage::CancelOverwrite), &mut status, rig(7));
+        let delete = PresetMessage::Delete("Crunch".into());
+        drive(&mut handler, &mut status, delete, &rig(7));
+        assert!(!dir.0.join("Crunch.json").exists(), "Delete was refused");
+        assert_eq!(
+            shown(&status),
+            Some((StatusKind::Success, "Deleted 'Crunch'".to_owned()))
+        );
     }
 
     /// TB-15a: the selected file deleted elsewhere keeps the rig and the name, takes the

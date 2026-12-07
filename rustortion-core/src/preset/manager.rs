@@ -145,6 +145,50 @@ impl Manager {
         Ok(manager)
     }
 
+    /// A manager over `preset_dir` that has not read it yet: no filesystem access, so an
+    /// uncreatable folder still opens (PS-SEED C1). Writes fail until the folder exists.
+    pub(crate) fn unscanned(preset_dir: &Path) -> Self {
+        Self {
+            presets_dir: preset_dir.to_path_buf(),
+            presets: Vec::new(),
+            preset_paths: HashMap::new(),
+        }
+    }
+
+    /// Seeding: put `bytes` verbatim under `name`, never replacing anything. A file already
+    /// carrying `name` is [`SaveError::NameTaken`]. Needs a current scan.
+    pub(crate) fn place_raw(&mut self, name: &str, bytes: &[u8]) -> Result<(), SaveError> {
+        if self.is_read_only() {
+            return Err(SaveError::ReadOnly);
+        }
+        self.place(name, bytes, IfPresent::NameTaken, &PlaceIo::production())
+    }
+
+    /// Seeding: replace `name`'s file with `bytes` if `replace_if` accepts the bytes it holds
+    /// now. Returns whether it replaced. A file gone since the scan stays gone.
+    pub(crate) fn refresh_raw(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        replace_if: impl FnOnce(&[u8]) -> bool,
+    ) -> Result<bool, SaveError> {
+        if self.is_read_only() {
+            return Err(SaveError::ReadOnly);
+        }
+        let Some(loaded) = self.preset_paths.get(name) else {
+            return Ok(false);
+        };
+        // Accepted TOCTOU, as in `update`: a write landing between this read and the rename is lost.
+        match fs::read(&loaded.path) {
+            Ok(current) if replace_if(&current) => {
+                Self::replace(&loaded.path, bytes, &PlaceIo::production()).map(|()| true)
+            }
+            Ok(_) => Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(SaveError::WriteFailed(e)),
+        }
+    }
+
     /// Create a manager from an in-memory list of presets (no filesystem).
     /// Save/delete operations will return errors.
     #[allow(clippy::missing_const_for_fn)] // Vec::new() is not const-stable
@@ -1541,5 +1585,81 @@ mod tests {
         assert!(filters.hp_enabled);
         assert!((filters.hp_cutoff - 100.0).abs() < f32::EPSILON); // default cutoff
         assert!(!filters.lp_enabled);
+    }
+
+    /// Seeding never re-creates a file the player deleted after the scan (PS-SEED C3).
+    #[test]
+    fn refresh_raw_leaves_a_vanished_file_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("Old.json"),
+            r#"{"name":"Old","stages":[],"ir_name":null}"#,
+        )
+        .unwrap();
+        let manager = Manager::new(dir.path()).unwrap();
+        fs::remove_file(dir.path().join("Old.json")).unwrap();
+
+        let replaced = manager.refresh_raw("Old", b"new", |_| true).unwrap();
+        assert!(!replaced);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn refresh_raw_replaces_only_what_the_predicate_accepts() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = r#"{"name":"Old","stages":[],"ir_name":null}"#;
+        fs::write(dir.path().join("Old.json"), old).unwrap();
+        let manager = Manager::new(dir.path()).unwrap();
+
+        assert!(!manager.refresh_raw("Old", b"new", |_| false).unwrap());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("Old.json")).unwrap(),
+            old
+        );
+        let seen = std::cell::RefCell::new(Vec::new());
+        let replaced = manager
+            .refresh_raw("Old", b"new", |bytes| {
+                seen.borrow_mut().extend_from_slice(bytes);
+                true
+            })
+            .unwrap();
+        assert!(replaced);
+        assert_eq!(
+            seen.into_inner(),
+            old.as_bytes(),
+            "the predicate saw other bytes"
+        );
+        assert_eq!(fs::read(dir.path().join("Old.json")).unwrap(), b"new");
+        assert!(!manager.refresh_raw("Nobody", b"x", |_| true).unwrap());
+    }
+
+    /// Raw placement writes the bytes verbatim and never replaces a file carrying the name.
+    #[test]
+    fn place_raw_is_verbatim_and_no_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = Manager::new(dir.path()).unwrap();
+        let raw = "{\"name\":\"Raw\",  \"stages\":[],\"ir_name\":null}";
+        manager.place_raw("Raw", raw.as_bytes()).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("Raw.json")).unwrap(),
+            raw
+        );
+
+        manager.reload_presets().unwrap();
+        let err = manager.place_raw("Raw", b"other").unwrap_err();
+        assert!(matches!(err, SaveError::NameTaken), "{err}");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("Raw.json")).unwrap(),
+            raw
+        );
+    }
+
+    #[test]
+    fn unscanned_touches_no_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let manager = Manager::unscanned(&missing);
+        assert!(manager.get_presets().is_empty());
+        assert!(!missing.exists());
     }
 }

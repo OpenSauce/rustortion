@@ -5,6 +5,7 @@ pub mod factory;
 pub mod library;
 pub mod manager;
 pub mod migrate;
+pub mod seed;
 pub mod stage_config;
 
 use crate::amp::stages::common::finite_or;
@@ -17,6 +18,7 @@ pub use library::{
 };
 pub use manager::{Manager, SaveError, SaveMode};
 pub use migrate::{MigrationReport, default_sources, migrate};
+pub use seed::{SeedError, SeedReport, seed};
 pub use stage_config::{StageCategory, StageConfig, StageType};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
