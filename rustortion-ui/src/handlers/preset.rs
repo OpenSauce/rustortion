@@ -29,6 +29,8 @@ use rustortion_core::preset::{
 const CHANGED_ELSEWHERE: &str = "preset-changed-elsewhere";
 /// `Saving...` (TB-5a): withdrawn when the write's reply comes back.
 const SAVING: &str = "preset-saving";
+/// The vanished selection's warning (TB-15a): withdrawn when another preset is selected.
+const DELETED_ELSEWHERE: &str = "preset-deleted-elsewhere";
 
 /// A request on its way to the preset I/O worker; resolves to the `Stored` reply.
 pub type StoreFuture = Pin<Box<dyn Future<Output = PresetMessage> + Send>>;
@@ -349,10 +351,10 @@ impl PresetHandler {
             }
             PresetMessage::Select(name) => {
                 if let Some(preset_ref) = self.resolve_name(&name) {
-                    return (self.pick(preset_ref), None);
+                    return (self.pick(preset_ref, status), None);
                 }
             }
-            PresetMessage::Pick(preset_ref) => return (self.pick(preset_ref), None),
+            PresetMessage::Pick(preset_ref) => return (self.pick(preset_ref, status), None),
             // TB-5a: one write at a time.
             PresetMessage::Save(_)
             | PresetMessage::SaveConfirmed(_)
@@ -431,7 +433,7 @@ impl PresetHandler {
     }
 
     /// Select `preset_ref` and load it, unless it is already selected or not listed.
-    fn pick(&mut self, preset_ref: PresetRef) -> Task<Message> {
+    fn pick(&mut self, preset_ref: PresetRef, status: &mut StatusSlot) -> Task<Message> {
         if self.selected.as_ref() == Some(&preset_ref) {
             return Task::none();
         }
@@ -440,6 +442,7 @@ impl PresetHandler {
         };
         debug!("Loaded preset: {}", preset_ref.name);
         self.select(Some(preset_ref));
+        self.forget_gone(status);
         self.send_load(preset_load_messages(preset))
     }
 
@@ -490,7 +493,7 @@ impl PresetHandler {
     /// Warn once that the selected file went (TB-15a); the rig and the selection stay.
     fn warn_if_gone(&mut self, status: &mut StatusSlot) {
         if !self.selection_gone() {
-            self.gone_warned = None;
+            self.forget_gone(status);
             return;
         }
         if self.gone_warned == self.selected {
@@ -498,9 +501,16 @@ impl PresetHandler {
         }
         if let Some(selected) = &self.selected {
             let text = fill(tr!(status_deleted_elsewhere), &[&selected.name]);
-            status.report(StatusKind::Warning, text, None);
+            status.report_as(DELETED_ELSEWHERE, StatusKind::Warning, text, None);
         }
         self.gone_warned.clone_from(&self.selected);
+    }
+
+    /// The vanished preset is no longer selected: its warning goes with its look (TB-15a).
+    fn forget_gone(&mut self, status: &mut StatusSlot) {
+        if self.gone_warned.take().is_some() {
+            status.withdraw(DELETED_ELSEWHERE);
+        }
     }
 
     const fn writing(&self) -> bool {
@@ -2521,6 +2531,44 @@ mod tests {
             shown(&status),
             Some((StatusKind::Success, "Saved 'A'".to_owned()))
         );
+    }
+
+    /// TB-15a: picking another preset drops the vanished one for good: its warning goes with
+    /// its Deleted look, whether the pick comes from the list or a bare name.
+    #[test]
+    fn picking_another_preset_withdraws_the_deleted_warning() {
+        crate::i18n::set_language(crate::i18n::Language::English);
+        for pick in [
+            PresetMessage::Pick(PresetRef::user("B")),
+            PresetMessage::Select("B".into()),
+        ] {
+            let dir = ScratchDir::new("shared-gone-pick");
+            let mut handler = shared_with(&dir, &[("A", 1), ("B", 2)], None);
+            let mut status = StatusSlot::default();
+            std::fs::remove_file(dir.0.join("A.json")).unwrap();
+            drive(&mut handler, &mut status, PresetMessage::Poll, &rig(1));
+            assert_eq!(
+                shown(&status),
+                warning("'A' was deleted in another window. It is still loaded.")
+            );
+
+            drive(&mut handler, &mut status, pick.clone(), &rig(1));
+            assert_eq!(handler.selected_ref(), Some(&PresetRef::user("B")));
+            assert!(!handler.share_looks().gone, "{pick:?}");
+            assert_eq!(shown(&status), None, "{pick:?}: the warning stayed");
+        }
+    }
+
+    /// A pick while an unrelated warning shows leaves that warning alone.
+    #[test]
+    fn picking_keeps_other_warnings() {
+        let dir = ScratchDir::new("shared-pick-other");
+        let mut handler = shared_with(&dir, &[("A", 1), ("B", 2)], None);
+        let mut status = StatusSlot::default();
+        status.report(StatusKind::Warning, "Input clipped.", None);
+        let pick = PresetMessage::Pick(PresetRef::user("B"));
+        drive(&mut handler, &mut status, pick, &rig(1));
+        assert_eq!(shown(&status), warning("Input clipped."));
     }
 
     /// TB-5a: a save or delete still out at the 1 s tick says `Saving...`; its reply takes the
