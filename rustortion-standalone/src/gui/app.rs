@@ -11,7 +11,7 @@ use crate::audio::manager::Manager;
 use crate::backend::StandaloneBackend;
 use crate::gui::components::dialogs::settings::{JackStatus, SheetContext};
 use crate::gui::handlers::midi::MidiHandler;
-use crate::gui::handlers::settings::{LiveHost, SettingsHandler, SettingsHost};
+use crate::gui::handlers::settings::{LiveHost, SettingsHandler, SettingsHost, Unapplied};
 use crate::gui::handlers::tuner::TunerHandler;
 use crate::midi::start_midi_manager;
 use crate::settings::{AudioSettings, Settings, TrimDebounce};
@@ -408,11 +408,17 @@ impl AmplifierApp {
                 );
             }
             Message::Settings(msg) => {
+                let discards =
+                    discards_edits(&msg, self.settings_handler.unapplied(&self.settings));
                 let mut host = Rescans::new(LiveHost(self.shared.backend.manager_mut()));
                 let task = self
                     .settings_handler
                     .handle(msg, &mut self.settings, &mut host);
                 report_rescan(&mut self.shared.status, host.result);
+                if discards {
+                    let line = tr!(status_settings_discarded);
+                    self.shared.status.report(StatusKind::Info, line, None);
+                }
                 return task;
             }
             Message::Tuner(msg) => {
@@ -764,6 +770,16 @@ impl<H: SettingsHost> SettingsHost for Rescans<H> {
     }
     fn open_folder(&mut self, path: &str) {
         self.host.open_folder(path);
+    }
+}
+
+/// Whether `message` closes Settings with something still unsaved (SE-9): Close (also Esc and
+/// the scrim) drops Audio edits and a typed path; Apply applies the Audio rows, not the path.
+const fn discards_edits(message: &SettingsMessage, unapplied: Option<Unapplied>) -> bool {
+    match (message, unapplied) {
+        (SettingsMessage::Close, Some(u)) => u.audio || u.models_path,
+        (SettingsMessage::Apply, Some(u)) => u.models_path,
+        _ => false,
     }
 }
 
@@ -1390,6 +1406,48 @@ mod tests {
                 None
             ))
         );
+    }
+
+    /// SE-9: closing with Audio edits or a typed path drops them, and says so; Apply applies
+    /// the Audio rows, so only an uncommitted path makes it say so.
+    #[test]
+    fn closing_settings_with_unapplied_edits_says_they_were_dropped() {
+        let mut handler = SettingsHandler::new(&AudioSettings::default());
+        let mut settings = Settings::default();
+        let mut host = FakeHost::default();
+        assert_eq!(handler.unapplied(&settings), None, "closed");
+        assert!(!discards_edits(&SettingsMessage::Close, None));
+
+        let _ = handler.handle(SettingsMessage::Open, &mut settings, &mut host);
+        let clean = handler.unapplied(&settings);
+        assert!(!discards_edits(&SettingsMessage::Close, clean));
+        assert!(!discards_edits(&SettingsMessage::Apply, clean));
+
+        let other = settings.audio.buffer_size * 2;
+        let _ = handler.handle(
+            SettingsMessage::BufferSizeChanged(other),
+            &mut settings,
+            &mut host,
+        );
+        let audio = handler.unapplied(&settings);
+        assert!(discards_edits(&SettingsMessage::Close, audio));
+        assert!(!discards_edits(&SettingsMessage::Apply, audio));
+        assert!(!discards_edits(&SettingsMessage::RefreshPorts, audio));
+
+        let _ = handler.handle(
+            SettingsMessage::NamDirChanged("/typed".into()),
+            &mut settings,
+            &mut host,
+        );
+        let path = handler.unapplied(&settings);
+        assert_eq!(
+            path,
+            Some(Unapplied {
+                audio: true,
+                models_path: true
+            })
+        );
+        assert!(discards_edits(&SettingsMessage::Apply, path));
     }
 
     /// SE-10: Rescan Models in Settings says how many models it found; a failure stays a log line.

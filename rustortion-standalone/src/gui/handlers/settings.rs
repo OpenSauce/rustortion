@@ -62,6 +62,13 @@ impl SettingsHost for LiveHost<'_> {
     }
 }
 
+/// See [`SettingsHandler::unapplied`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unapplied {
+    pub audio: bool,
+    pub models_path: bool,
+}
+
 pub struct SettingsHandler {
     dialog: SettingsDialog,
 }
@@ -163,6 +170,15 @@ impl SettingsHandler {
 
     pub const fn is_visible(&self) -> bool {
         self.dialog.is_visible()
+    }
+
+    /// What the open sheet holds that `settings` does not: Audio edits not applied, and a
+    /// models path typed but not committed (SE-9). `None` while the sheet is closed.
+    pub fn unapplied(&self, settings: &Settings) -> Option<Unapplied> {
+        self.is_visible().then(|| Unapplied {
+            audio: self.dialog.audio_dirty(&settings.audio),
+            models_path: self.dialog.nam_dir() != settings.nam_dir,
+        })
     }
 
     #[cfg(test)]
