@@ -182,6 +182,8 @@ pub mod tests {
         pub saved: Vec<Settings>,
         pub scanned: Vec<String>,
         pub opened: Vec<String>,
+        /// Every rescan fails, as on a path that is not a folder.
+        pub rescan_fails: bool,
     }
 
     impl SettingsHost for FakeHost {
@@ -199,7 +201,11 @@ pub mod tests {
         }
         fn rescan_nam_models(&mut self, dir: &str) -> Result<usize, String> {
             self.scanned.push(dir.to_owned());
-            Ok(3)
+            if self.rescan_fails {
+                Err(format!("Failed to rescan NAM directory '{dir}'"))
+            } else {
+                Ok(3)
+            }
         }
         fn save(&mut self, settings: &Settings) {
             self.saved.push(settings.clone());
@@ -337,6 +343,35 @@ pub mod tests {
         );
         assert_eq!(handler.dialog().pending().sample_rate, 96_000);
         assert!(host.applied.is_empty());
+    }
+
+    #[test]
+    fn a_failed_rescan_stores_nothing() {
+        let mut settings = saved_settings();
+        let mut host = FakeHost {
+            rescan_fails: true,
+            ..FakeHost::default()
+        };
+        let mut handler = SettingsHandler::new(&settings.audio);
+        send(
+            &mut handler,
+            &mut settings,
+            &mut host,
+            [
+                SettingsMessage::Open,
+                SettingsMessage::NamDirChanged("/bad".into()),
+                SettingsMessage::RescanNamModels,
+            ],
+        );
+        assert_eq!(host.scanned, ["/bad"], "the rescan was tried");
+        assert_eq!(settings.nam_dir, "/saved/nam");
+        assert!(host.saved.is_empty(), "nothing written");
+        assert!(handler.is_visible(), "the sheet stays open");
+        assert_eq!(
+            handler.dialog().nam_dir(),
+            "/bad",
+            "the typed path stays to fix"
+        );
     }
 
     #[test]

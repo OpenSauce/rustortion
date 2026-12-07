@@ -306,6 +306,26 @@ fn the_jack_warning_box_is_34_px() {
 }
 
 #[test]
+fn pending_audio_rows_do_not_raise_the_jack_warning() {
+    // `settings-unapplied`: buffer 128 picked, 256 applied and running. JACK is compared with
+    // the applied request, so no warning box and no band moves; the sheet still says the row
+    // is not applied.
+    let plain = by_id("standalone-settings-rail-800x600").expect("scene");
+    let unapplied = by_id("standalone-settings-unapplied-rail-800x600").expect("scene");
+    let p = plain.theme.palette();
+    let r = render(&unapplied).expect("render");
+    assert_eq!(
+        band_tops(&r, p.band),
+        band_tops(&render(&plain).expect("render"), p.band)
+    );
+    // The JACK rows (103–145) hold success green and no warning colour.
+    let row_has =
+        |color: Color| (103..146).any(|y| (280..640).any(|x| pixel(&r, x, y) == rgb(color)));
+    assert!(row_has(p.success), "JACK values match the applied request");
+    assert!(!row_has(p.warning), "no mismatch shown for a pending row");
+}
+
+#[test]
 fn a_tall_window_shows_the_whole_settings_sheet() {
     // SE-11: nothing scrolls at 1280×800; the sheet is its content plus title and padding
     // (668 there with the Zoom row).
