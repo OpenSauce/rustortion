@@ -48,14 +48,4 @@ impl<B: ParamBackend> SharedApp<B> {
         .align_y(Alignment::Center)
         .into()
     }
-
-    /// Row 2 until the chain moves there (RL-3g): the built OUT meter, right-aligned.
-    pub(super) fn view_meter_row(&self) -> Option<Element<'_, Message>> {
-        self.backend.capabilities().has_peak_meter.then(|| {
-            row![space::horizontal(), self.peak_meter_display.view()]
-                .height(TOP_ROW_HEIGHT)
-                .align_y(Alignment::Center)
-                .into()
-        })
-    }
 }
