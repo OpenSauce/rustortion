@@ -2,12 +2,17 @@
 //! Plain sync std I/O; never touched on the audio thread.
 
 use super::factory::load_factory_presets;
+use super::manager::Baseline;
 use super::{Manager, Preset, SaveError, SaveMode};
+use log::warn;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fmt;
+use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 /// Overrides [`user_preset_dir`] (tests, portable installs).
 pub const PRESET_DIR_ENV: &str = "RUSTORTION_PRESET_DIR";
@@ -45,6 +50,8 @@ impl PresetRef {
 pub struct PresetEntry {
     pub preset_ref: PresetRef,
     pub preset: Preset,
+    /// The file's bytes as listed (user presets only): what an `Update` save passes back.
+    pub baseline: Option<Baseline>,
 }
 
 /// Snapshot in host order: factory presets in manifest order, then user presets by name.
@@ -112,22 +119,44 @@ impl std::error::Error for LibraryError {
 
 pub struct PresetLibrary {
     factory: Arc<[Preset]>,
+    user_dir: PathBuf,
     user: Manager,
     snapshot: Arc<PresetList>,
+    /// The folder fingerprint taken just before the last successful scan.
+    scanned: Option<u64>,
 }
 
 impl PresetLibrary {
     /// Open with the user folder `user_dir` (created if missing). Reads no env or `dirs`.
     pub fn open(user_dir: impl AsRef<Path>) -> anyhow::Result<Self> {
         let factory: Arc<[Preset]> = load_factory_presets()?.into();
-        let user = Manager::new(user_dir)?;
+        let user_dir = user_dir.as_ref().to_path_buf();
+        // A missing folder fingerprints like an empty one, so creating it is no change.
+        let scanned = Some(folder_fingerprint(&user_dir));
+        let user = Manager::new(&user_dir)?;
         let mut library = Self {
             factory,
+            user_dir,
             user,
             snapshot: Arc::default(),
+            scanned,
         };
         library.refresh_snapshot();
         Ok(library)
+    }
+
+    /// A cheap change check over the user folder's `*.json`: names, sizes, mtimes and,
+    /// on unix, inodes. Lists metadata only and parses nothing.
+    pub fn fingerprint(&self) -> u64 {
+        folder_fingerprint(&self.user_dir)
+    }
+
+    /// Rescan only if the folder's fingerprint moved since the last scan; returns whether it did.
+    pub fn rescan_if_changed(&mut self) -> Result<bool, LibraryError> {
+        if self.scanned == Some(self.fingerprint()) {
+            return Ok(false);
+        }
+        self.rescan().map(|()| true)
     }
 
     pub fn factory(&self) -> &[Preset] {
@@ -164,16 +193,25 @@ impl PresetLibrary {
 
     /// Save into the user folder. A save that would create a user preset under a
     /// factory name is refused; a user preset already holding one may be re-saved.
-    pub fn save(&mut self, preset: &Preset, mode: SaveMode) -> Result<(), LibraryError> {
+    /// `Update` checks the file against `baseline`, the bytes the caller loaded
+    /// (`None`: no file). Returns the baseline of the bytes written.
+    pub fn save(
+        &mut self,
+        preset: &Preset,
+        mode: SaveMode,
+        baseline: Option<Baseline>,
+    ) -> Result<Baseline, LibraryError> {
+        // The reserved-name decision reads the list, so it must be current (PS-1b review m1).
+        self.rescan_if_changed()?;
         let reserved = self.factory_preset(&preset.name).is_some();
         if reserved && (mode == SaveMode::New || !self.user.preset_exists(&preset.name)) {
             return Err(LibraryError::NameReserved);
         }
         let result = self
             .user
-            .save_preset(preset, mode)
+            .save_preset_against(preset, mode, baseline)
             .map_err(LibraryError::Save);
-        self.refresh_snapshot();
+        self.resync();
         result
     }
 
@@ -181,18 +219,29 @@ impl PresetLibrary {
         if preset_ref.source == Source::Factory {
             return Err(LibraryError::ReadOnly);
         }
+        self.rescan_if_changed()?;
         let result = self
             .user
             .delete_preset(&preset_ref.name)
             .map_err(LibraryError::Delete);
-        self.refresh_snapshot();
+        self.resync();
         result
     }
 
     pub fn rescan(&mut self) -> Result<(), LibraryError> {
+        // Taken first, so a write landing mid-scan still reads as a change next time.
+        let fingerprint = self.fingerprint();
         let result = self.user.load_presets().map_err(LibraryError::Scan);
+        self.scanned = result.is_ok().then_some(fingerprint);
         self.refresh_snapshot();
         result
+    }
+
+    /// Rescan after a write: the write's own scan ran before any fingerprint could be taken.
+    fn resync(&mut self) {
+        if let Err(e) = self.rescan() {
+            warn!("{e}");
+        }
     }
 
     fn factory_preset(&self, name: &str) -> Option<&Preset> {
@@ -203,16 +252,59 @@ impl PresetLibrary {
         let factory = self.factory.iter().map(|preset| PresetEntry {
             preset_ref: PresetRef::factory(preset.name.clone()),
             preset: preset.clone(),
+            baseline: None,
         });
         // Manager keeps its list sorted by name.
         let user = self.user.get_presets().iter().map(|preset| PresetEntry {
             preset_ref: PresetRef::user(preset.name.clone()),
             preset: preset.clone(),
+            baseline: self.user.baseline(&preset.name),
         });
         self.snapshot = Arc::new(PresetList {
             entries: factory.chain(user).collect(),
         });
     }
+}
+
+/// One `*.json` file as the fingerprint sees it.
+type FileStamp = (OsString, u64, Option<SystemTime>, u64);
+
+/// Hash of the folder's sorted `*.json` stamps. An unreadable or missing folder hashes as empty,
+/// as the scan lists it. In-process only, so `DefaultHasher` is fine.
+fn folder_fingerprint(dir: &Path) -> u64 {
+    let mut stamps: Vec<FileStamp> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().extension().and_then(|s| s.to_str()) == Some("json"))
+        // `fs::metadata` follows symlinks, as the scan's `fs::read` does.
+        .filter_map(|entry| {
+            let meta = fs::metadata(entry.path()).ok()?;
+            Some((
+                entry.file_name(),
+                meta.len(),
+                meta.modified().ok(),
+                file_id(&meta),
+            ))
+        })
+        .collect();
+    stamps.sort();
+    let mut hasher = DefaultHasher::new();
+    for stamp in &stamps {
+        stamp.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// Catches a same-size rewrite inside the mtime granularity (review m9): a replace gets a new inode.
+#[cfg(unix)]
+fn file_id(meta: &fs::Metadata) -> u64 {
+    std::os::unix::fs::MetadataExt::ino(meta)
+}
+
+#[cfg(not(unix))]
+const fn file_id(_meta: &fs::Metadata) -> u64 {
+    0
 }
 
 /// The user preset folder: a non-empty `override_dir` wins, else `<config_dir>/rustortion/presets`.
@@ -236,7 +328,6 @@ pub fn user_preset_dir() -> Option<PathBuf> {
 mod tests {
     use super::*;
     use crate::preset::InputFilterConfig;
-    use std::fs;
 
     /// Today's host order, from the plugin's name-sorted factory list.
     const FACTORY_NAMES: [&str; 12] = [
@@ -278,6 +369,11 @@ mod tests {
             .collect()
     }
 
+    fn baseline_of(list: &PresetList, name: &str) -> Option<Baseline> {
+        let index = list.host_index(&PresetRef::user(name))?;
+        list.entries()[index].baseline
+    }
+
     fn file_count(dir: &Path) -> usize {
         fs::read_dir(dir).unwrap().count()
     }
@@ -286,8 +382,12 @@ mod tests {
     fn merged_list_is_factory_then_user() {
         let dir = tempfile::tempdir().unwrap();
         let mut library = PresetLibrary::open(dir.path()).unwrap();
-        library.save(&preset("Zed", 0), SaveMode::New).unwrap();
-        library.save(&preset("Alpha", 0), SaveMode::New).unwrap();
+        library
+            .save(&preset("Zed", 0), SaveMode::New, None)
+            .unwrap();
+        library
+            .save(&preset("Alpha", 0), SaveMode::New, None)
+            .unwrap();
 
         let mut expected: Vec<PresetRef> = FACTORY_NAMES.map(PresetRef::factory).to_vec();
         expected.push(PresetRef::user("Alpha"));
@@ -300,7 +400,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut library = PresetLibrary::open(dir.path()).unwrap();
         let before = library.list();
-        library.save(&preset("Mine", 0), SaveMode::New).unwrap();
+        library
+            .save(&preset("Mine", 0), SaveMode::New, None)
+            .unwrap();
         assert_eq!(before.len(), 12);
         assert_eq!(library.list().len(), 13);
     }
@@ -335,7 +437,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut library = PresetLibrary::open(dir.path()).unwrap();
         for name in FACTORY_NAMES {
-            let err = library.save(&preset(name, 0), SaveMode::New).unwrap_err();
+            let err = library
+                .save(&preset(name, 0), SaveMode::New, None)
+                .unwrap_err();
             assert!(matches!(err, LibraryError::NameReserved), "{name}: {err}");
         }
         assert_eq!(file_count(dir.path()), 0);
@@ -348,7 +452,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut library = PresetLibrary::open(dir.path()).unwrap();
         for mode in [SaveMode::ConfirmedOverwrite, SaveMode::Update] {
-            let err = library.save(&preset("Crunch", 0), mode).unwrap_err();
+            let err = library.save(&preset("Crunch", 0), mode, None).unwrap_err();
             assert!(matches!(err, LibraryError::NameReserved), "{mode:?}: {err}");
         }
         assert_eq!(file_count(dir.path()), 0);
@@ -361,8 +465,9 @@ mod tests {
         write_user_file(dir.path(), "Crunch", &preset("Crunch", -3));
         let mut library = PresetLibrary::open(dir.path()).unwrap();
 
+        let loaded = baseline_of(&library.list(), "Crunch");
         library
-            .save(&preset("Crunch", 5), SaveMode::Update)
+            .save(&preset("Crunch", 5), SaveMode::Update, loaded)
             .unwrap();
         let user = library.get(&PresetRef::user("Crunch")).unwrap();
         assert_eq!(user.pitch_shift_semitones, 5);
@@ -370,11 +475,73 @@ mod tests {
     }
 
     #[test]
+    fn listed_baseline_is_the_written_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut library = PresetLibrary::open(dir.path()).unwrap();
+        let written = library
+            .save(&preset("Mine", 0), SaveMode::New, None)
+            .unwrap();
+        assert_eq!(baseline_of(&library.list(), "Mine"), Some(written));
+        assert_eq!(library.list().entries()[0].baseline, None);
+    }
+
+    #[test]
+    fn fingerprint_tracks_json_files_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = PresetLibrary::open(dir.path().join("created")).unwrap();
+        let empty = library.fingerprint();
+        assert_eq!(empty, folder_fingerprint(&dir.path().join("missing")));
+
+        let user_dir = dir.path().join("created");
+        fs::write(user_dir.join("notes.txt"), "x").unwrap();
+        fs::write(user_dir.join(".Lead.1.0.tmp"), "x").unwrap();
+        assert_eq!(library.fingerprint(), empty, "non-json files count");
+
+        write_user_file(&user_dir, "A", &preset("A", 0));
+        let one = library.fingerprint();
+        assert_ne!(one, empty);
+        assert_eq!(library.fingerprint(), one, "not deterministic");
+
+        fs::rename(user_dir.join("A.json"), user_dir.join("B.json")).unwrap();
+        assert_ne!(library.fingerprint(), one, "a rename went unseen");
+    }
+
+    #[test]
+    fn rescan_if_changed_scans_only_on_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut library = PresetLibrary::open(dir.path()).unwrap();
+        assert!(!library.rescan_if_changed().unwrap());
+
+        write_user_file(dir.path(), "Ext", &preset("Ext", 0));
+        assert!(library.rescan_if_changed().unwrap());
+        assert!(library.get(&PresetRef::user("Ext")).is_some());
+        assert!(!library.rescan_if_changed().unwrap());
+
+        // Our own writes resync, so they are no change either.
+        library
+            .save(&preset("Mine", 0), SaveMode::New, None)
+            .unwrap();
+        library.delete(&PresetRef::user("Ext")).unwrap();
+        assert!(!library.rescan_if_changed().unwrap());
+    }
+
+    #[test]
+    fn library_moves_to_a_worker_thread() {
+        const fn assert_send<T: Send + 'static>() {}
+        assert_send::<PresetLibrary>();
+        assert_send::<LibraryError>();
+    }
+
+    #[test]
     fn user_save_errors_are_wrapped() {
         let dir = tempfile::tempdir().unwrap();
         let mut library = PresetLibrary::open(dir.path()).unwrap();
-        library.save(&preset("Mine", 0), SaveMode::New).unwrap();
-        let err = library.save(&preset("Mine", 1), SaveMode::New).unwrap_err();
+        library
+            .save(&preset("Mine", 0), SaveMode::New, None)
+            .unwrap();
+        let err = library
+            .save(&preset("Mine", 1), SaveMode::New, None)
+            .unwrap_err();
         assert!(
             matches!(err, LibraryError::Save(SaveError::NameTaken)),
             "{err}"
@@ -412,8 +579,12 @@ mod tests {
         check_factory(&library);
 
         // "Aardvark" sorts before every factory name; user rows still follow.
-        library.save(&preset("Aardvark", 0), SaveMode::New).unwrap();
-        library.save(&preset("Zulu", 0), SaveMode::New).unwrap();
+        library
+            .save(&preset("Aardvark", 0), SaveMode::New, None)
+            .unwrap();
+        library
+            .save(&preset("Zulu", 0), SaveMode::New, None)
+            .unwrap();
         check_factory(&library);
         assert_eq!(library.host_index(&PresetRef::user("Aardvark")), Some(12));
         assert_eq!(library.host_index(&PresetRef::user("Zulu")), Some(13));
@@ -432,7 +603,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_user_file(dir.path(), "Crunch", &preset("Crunch", -3));
         let mut library = PresetLibrary::open(dir.path()).unwrap();
-        library.save(&preset("Mine", 0), SaveMode::New).unwrap();
+        library
+            .save(&preset("Mine", 0), SaveMode::New, None)
+            .unwrap();
 
         let len = library.list().len();
         assert_eq!(len, 14);

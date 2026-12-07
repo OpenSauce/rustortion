@@ -51,25 +51,40 @@ impl std::error::Error for SaveError {
     }
 }
 
-/// Where a loaded preset came from, and a fingerprint of the bytes read.
+/// The bytes of a preset file as a caller loaded or wrote them (length and hash).
+/// `Update` compares the file against it to detect a change made elsewhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Baseline {
+    len: usize,
+    hash: u64,
+}
+
+impl Baseline {
+    fn of(bytes: &[u8]) -> Self {
+        Self {
+            len: bytes.len(),
+            hash: stable_hash(bytes),
+        }
+    }
+
+    fn matches(self, bytes: &[u8]) -> bool {
+        self == Self::of(bytes)
+    }
+}
+
+/// Where a loaded preset came from, and the baseline of the bytes read.
 #[derive(Debug, Clone)]
 struct LoadedFile {
     path: PathBuf,
-    len: usize,
-    hash: u64,
+    baseline: Baseline,
 }
 
 impl LoadedFile {
     fn new(path: PathBuf, bytes: &[u8]) -> Self {
         Self {
             path,
-            len: bytes.len(),
-            hash: stable_hash(bytes),
+            baseline: Baseline::of(bytes),
         }
-    }
-
-    fn matches(&self, bytes: &[u8]) -> bool {
-        self.len == bytes.len() && self.hash == stable_hash(bytes)
     }
 }
 
@@ -206,16 +221,36 @@ impl Manager {
     }
 
     /// Write `preset` crash-safely: a synced temp file, then an atomic placement.
+    /// `Update` compares the file against the last scan.
     pub fn save_preset(&mut self, preset: &Preset, mode: SaveMode) -> Result<(), SaveError> {
-        self.save_with(preset, mode, &PlaceIo::production())
+        let baseline = self.baseline(&preset.name);
+        self.save_with(preset, mode, baseline, &PlaceIo::production())
+            .map(drop)
+    }
+
+    /// [`Self::save_preset`], but `Update` compares the file against the caller's
+    /// `baseline` (`None`: it loaded no file). Returns the baseline of the bytes written.
+    pub fn save_preset_against(
+        &mut self,
+        preset: &Preset,
+        mode: SaveMode,
+        baseline: Option<Baseline>,
+    ) -> Result<Baseline, SaveError> {
+        self.save_with(preset, mode, baseline, &PlaceIo::production())
+    }
+
+    /// The baseline of `name`'s file as of the last scan.
+    pub fn baseline(&self, name: &str) -> Option<Baseline> {
+        self.preset_paths.get(name).map(|loaded| loaded.baseline)
     }
 
     fn save_with(
         &mut self,
         preset: &Preset,
         mode: SaveMode,
+        baseline: Option<Baseline>,
         io: &PlaceIo<'_>,
-    ) -> Result<(), SaveError> {
+    ) -> Result<Baseline, SaveError> {
         if self.is_read_only() {
             return Err(SaveError::ReadOnly);
         }
@@ -233,23 +268,29 @@ impl Manager {
                 self.rescan()?;
                 self.place(name, bytes, IfPresent::Replace, io)?;
             }
-            SaveMode::Update => self.update(name, bytes, io)?,
+            SaveMode::Update => self.update(name, bytes, baseline, io)?,
         }
 
         // Reload presets to include the new/updated one
-        self.rescan()
+        self.rescan()?;
+        Ok(Baseline::of(bytes))
     }
 
-    /// Overwrite the loaded file only if it still holds the bytes we loaded.
-    fn update(&mut self, name: &str, bytes: &[u8], io: &PlaceIo<'_>) -> Result<(), SaveError> {
+    /// Overwrite the loaded file only if it still holds the `baseline` bytes.
+    fn update(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+        baseline: Option<Baseline>,
+        io: &PlaceIo<'_>,
+    ) -> Result<(), SaveError> {
         let Some(loaded) = self.preset_paths.get(name) else {
             self.rescan()?;
             return self.place(name, bytes, IfPresent::ChangedElsewhere, io);
         };
         // Accepted TOCTOU: a write landing between this compare and the rename is lost.
-        // The baseline is the last scan's, not the rig-load's (review M1, a later PS task).
         match fs::read(&loaded.path) {
-            Ok(current) if loaded.matches(&current) => {
+            Ok(current) if baseline.is_some_and(|b| b.matches(&current)) => {
                 let target = loaded.path.clone();
                 Self::replace(&target, bytes, io)
             }
@@ -1018,8 +1059,9 @@ mod tests {
             rename: &failing,
         };
         for mode in [SaveMode::Update, SaveMode::ConfirmedOverwrite] {
+            let baseline = manager.baseline("Lead");
             let err = manager
-                .save_with(&preset_with_pitch("Lead", -5), mode, &io)
+                .save_with(&preset_with_pitch("Lead", -5), mode, baseline, &io)
                 .unwrap_err();
             assert!(matches!(err, SaveError::WriteFailed(_)), "{mode:?}: {err}");
             assert_eq!(
@@ -1088,7 +1130,7 @@ mod tests {
         };
 
         let err = loser
-            .save_with(&preset_with_pitch("Lead", 2), SaveMode::New, &io)
+            .save_with(&preset_with_pitch("Lead", 2), SaveMode::New, None, &io)
             .unwrap_err();
         assert!(matches!(err, SaveError::NameTaken), "{err}");
         assert!(raced.get(), "the link hook never ran");
@@ -1214,6 +1256,49 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{mode:?} after own save: {e}"));
             assert_eq!(stored(&path).pitch_shift_semitones, pitch, "{mode:?}");
         }
+    }
+
+    /// A rescan refreshes the scan's baseline but never the caller's (PS-1a review M1).
+    #[test]
+    fn update_against_the_callers_baseline_survives_a_rescan() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Lead.json");
+        let mut a = Manager::new(dir.path()).unwrap();
+        let loaded = a
+            .save_preset_against(&preset_with_pitch("Lead", 1), SaveMode::New, None)
+            .unwrap();
+        assert_eq!(a.baseline("Lead"), Some(loaded));
+
+        // Another writer changes the file; A rescans and now lists the new bytes.
+        let other = serde_json::to_string_pretty(&preset_with_pitch("Lead", 2)).unwrap();
+        fs::write(&path, &other).unwrap();
+        a.load_presets().unwrap();
+        assert_ne!(a.baseline("Lead"), Some(loaded));
+
+        for baseline in [Some(loaded), None] {
+            let err = a
+                .save_preset_against(&preset_with_pitch("Lead", 3), SaveMode::Update, baseline)
+                .unwrap_err();
+            assert!(
+                matches!(err, SaveError::ChangedElsewhere),
+                "{baseline:?}: {err}"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), other);
+        }
+
+        // The written bytes become the next baseline.
+        let current = a.baseline("Lead");
+        let written = a
+            .save_preset_against(&preset_with_pitch("Lead", 4), SaveMode::Update, current)
+            .unwrap();
+        assert_eq!(written, Baseline::of(&fs::read(&path).unwrap()));
+        a.save_preset_against(
+            &preset_with_pitch("Lead", 5),
+            SaveMode::Update,
+            Some(written),
+        )
+        .unwrap();
+        assert_eq!(stored(&path).pitch_shift_semitones, 5);
     }
 
     #[test]
