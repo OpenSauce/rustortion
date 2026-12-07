@@ -1126,30 +1126,52 @@ fn switching_presets_while_edited_loads_without_a_prompt() {
     assert!(!edited(&app), "Crunch's stored state, not its edits");
 }
 
-/// UN-7: Update writes the rig and makes it the baseline, so the mark clears.
-#[test]
-fn update_clears_the_mark_and_a_later_change_sets_it_again() {
-    use rustortion_core::preset::{Manager, SaveMode};
+/// A folder of user presets `(name, pitch)` beside the test binary (on disk), cleared first.
+fn preset_dir(tag: &str, presets: &[(&str, i32)]) -> std::path::PathBuf {
     let exe = std::env::current_exe().unwrap();
     let dir = exe
         .parent()
         .unwrap()
-        .join(format!("app-edited-update-{}", std::process::id()));
+        .join(format!("app-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    Manager::new(&dir)
-        .unwrap()
-        .save_preset(&crunch(), SaveMode::New)
-        .unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, pitch) in presets {
+        let preset = rustortion_core::preset::Preset {
+            pitch_shift_semitones: *pitch,
+            ..preset_named(name)
+        };
+        let json = serde_json::to_string_pretty(&preset).unwrap();
+        std::fs::write(dir.join(format!("{name}.json")), json).unwrap();
+    }
+    dir
+}
+
+/// The shared library over `dir`, `selected` selected.
+fn shared_store(dir: &std::path::Path, selected: &str) -> PresetHandler {
+    use rustortion_core::preset::{PresetLibrary, PresetRef};
+    let library = PresetLibrary::open(dir).unwrap();
+    let list = library.list();
+    let io = crate::handlers::preset_io::PresetIo::spawn(library);
+    PresetHandler::shared(io, list, Some(PresetRef::user(selected)))
+}
+
+/// UN-7: Update writes the rig and makes it the baseline, so the mark clears.
+#[test]
+fn update_clears_the_mark_and_a_later_change_sets_it_again() {
+    use rustortion_core::preset::Manager;
+    let dir = preset_dir("edited-update", &[]);
+    let crunch_json = serde_json::to_string_pretty(&crunch()).unwrap();
+    std::fs::write(dir.join("Crunch.json"), crunch_json).unwrap();
 
     let mut app = standalone_app();
-    app.preset_handler = PresetHandler::new(&dir).unwrap();
+    app.preset_handler = shared_store(&dir, "Crunch");
     for m in crate::handlers::preset::preset_load_messages(crunch()) {
         let _ = app.update(m);
     }
     assert!(!edited(&app));
     let _ = app.update(Message::PitchShiftChanged(4));
     assert!(edited(&app));
-    let _ = app.update(Message::Preset(PresetMessage::Update));
+    app.update_preset_and_wait(PresetMessage::Update);
     let stored = Manager::new(&dir)
         .unwrap()
         .get_preset_by_name("Crunch")
@@ -1159,6 +1181,36 @@ fn update_clears_the_mark_and_a_later_change_sets_it_again() {
     assert!(!edited(&app), "Update moved the baseline");
     let _ = app.update(Message::PitchShiftChanged(0));
     assert!(edited(&app), "the stored state is now 4");
+}
+
+/// PS-4c review m2: a load by name (the plugin's host sync calls it outside `update`) also
+/// takes the vanished preset's warning down, when the next update ends.
+#[test]
+fn loading_by_name_withdraws_the_deleted_warning() {
+    use crate::messages::{StoreOp, StoreOutcome};
+    use rustortion_core::preset::PresetLibrary;
+    crate::i18n::set_language(crate::i18n::Language::English);
+    let dir = preset_dir("gone-by-name", &[("A", 1), ("B", 2)]);
+    let mut app = standalone_app();
+    app.preset_handler = shared_store(&dir, "A");
+    std::fs::remove_file(dir.join("A.json")).unwrap();
+    let list = PresetLibrary::open(&dir).unwrap().list();
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = app.update(Message::Preset(PresetMessage::Stored(StoreOutcome {
+        seq: 1,
+        op: StoreOp::Poll,
+        list: Some(list),
+        result: Ok(None),
+    })));
+    assert_eq!(
+        status_text(&app).as_deref(),
+        Some("'A' was deleted in another window. It is still loaded.")
+    );
+
+    app.preset_handler.load_preset_by_name("B");
+    let _ = app.update(Message::RebuildTick);
+    assert_eq!(app.preset_handler.selected_preset_name(), Some("B"));
+    assert_eq!(status_text(&app), None);
 }
 
 /// The load after a switch arrives after the next redraw: the mark stays off meanwhile, so no

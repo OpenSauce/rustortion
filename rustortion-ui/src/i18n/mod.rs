@@ -407,6 +407,9 @@ pub struct Translations {
     pub status_deleted_elsewhere: &'static str,
     pub preset_copy_name: &'static str,
     pub status_read_only: &'static str,
+    pub status_imported: &'static str,
+    pub status_unreadable: &'static str,
+    pub status_seed_failed: &'static str,
     pub status_removed: &'static str,
     pub status_reverted: &'static str,
     pub status_recorded: &'static str,
@@ -744,6 +747,9 @@ pub static EN: Translations = Translations {
     status_deleted_elsewhere: "'{}' was deleted in another window. It is still loaded.",
     preset_copy_name: "{} copy",
     status_read_only: "'{}' is read-only: the preset folder could not be written.",
+    status_imported: "Imported {} presets from {}",
+    status_unreadable: "{} preset files could not be read. See the log.",
+    status_seed_failed: "Could not set up the preset folder: {}",
     status_removed: "Removed {}",
     status_reverted: "Reverted to '{}'",
     status_recorded: "Recorded {} to {}",
@@ -1072,6 +1078,9 @@ pub static ZH_CN: Translations = Translations {
     status_deleted_elsewhere: "'{}' 已在另一个窗口中被删除，但仍处于载入状态。",
     preset_copy_name: "{} 副本",
     status_read_only: "'{}' 为只读：无法写入预设文件夹。",
+    status_imported: "已导入 {} 个预设（来自 {}）",
+    status_unreadable: "{} 个预设文件无法读取，详见日志。",
+    status_seed_failed: "无法初始化预设文件夹：{}",
     status_removed: "已移除 {}",
     status_reverted: "已还原为 '{}'",
     status_recorded: "已录制 {}，保存到 {}",
@@ -1311,6 +1320,32 @@ mod tests {
                 |t| t.status_read_only,
                 "'{}' is read-only: the preset folder could not be written.",
                 "'{}' 为只读：无法写入预设文件夹。",
+            ),
+        ];
+        for (get, en, zh) in keys {
+            assert_eq!((get(&EN), get(&ZH_CN)), (en, zh));
+        }
+    }
+
+    /// PS-4b: the start-up lines. §L's ZH for `status_imported` puts the folder first, but
+    /// `fill` is positional, so the count comes first (Q1); `status_seed_failed` has no §L row.
+    #[test]
+    fn preset_setup_keys() {
+        let keys: [(Getter, &str, &str); 3] = [
+            (
+                |t| t.status_imported,
+                "Imported {} presets from {}",
+                "已导入 {} 个预设（来自 {}）",
+            ),
+            (
+                |t| t.status_unreadable,
+                "{} preset files could not be read. See the log.",
+                "{} 个预设文件无法读取，详见日志。",
+            ),
+            (
+                |t| t.status_seed_failed,
+                "Could not set up the preset folder: {}",
+                "无法初始化预设文件夹：{}",
             ),
         ];
         for (get, en, zh) in keys {

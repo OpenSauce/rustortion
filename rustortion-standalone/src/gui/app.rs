@@ -1,11 +1,12 @@
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use iced::keyboard::Key;
 use iced::keyboard::key::Named;
 use iced::widget::container;
 use iced::{Element, Length, Subscription, Task, Theme, time, time::Duration, time::Instant};
-use log::{debug, error, warn};
+use log::{debug, error, info, warn};
 
 use crate::audio::manager::Manager;
 use crate::backend::StandaloneBackend;
@@ -16,6 +17,10 @@ use crate::gui::handlers::tuner::TunerHandler;
 use crate::midi::start_midi_manager;
 use crate::settings::{AudioSettings, Settings, TrimDebounce};
 use rustortion_core::audio::engine::{newly_rejected, rejected_messages_warning};
+use rustortion_core::preset::{
+    FACTORY_MANIFEST, MigrationReport, PresetLibrary, SeedReport, default_sources, migrate, seed,
+    user_preset_dir,
+};
 use rustortion_ui::app::{SharedApp, UpdateResult};
 use rustortion_ui::backend::ParamBackend;
 use rustortion_ui::components::dialogs;
@@ -26,11 +31,12 @@ use rustortion_ui::components::pitch_shift_control::PitchShiftControl;
 use rustortion_ui::components::preset_bar::{Recording, elapsed_label};
 use rustortion_ui::components::status_slot::{StatusAction, StatusKind, StatusSlot};
 use rustortion_ui::handlers::hotkey::HotkeyHandler;
-use rustortion_ui::handlers::preset::PresetHandler;
+use rustortion_ui::handlers::preset::{PresetHandler, report_preset_setup};
+use rustortion_ui::handlers::preset_io::PresetIo;
 use rustortion_ui::i18n;
 use rustortion_ui::messages::{
-    HotkeyMessage, Message, MidiMessage, NamTabMessage, PresetMessage, SettingsMessage,
-    TunerMessage,
+    HotkeyMessage, Message, MidiMessage, NamTabMessage, PresetMessage, SettingsMessage, StoreOp,
+    StoreOutcome, TunerMessage,
 };
 use rustortion_ui::stages::StageType;
 use rustortion_ui::theme::ColorTheme;
@@ -60,13 +66,42 @@ impl AmplifierApp {
     /// as a clean error, not as a panic inside the boot closure.
     pub fn new(settings: Settings) -> Result<Self> {
         let audio_manager = Manager::new(settings.clone())?;
-        let mut preset_handler = PresetHandler::new(&settings.preset_dir)
-            .with_context(|| format!("failed to open preset directory {}", settings.preset_dir))?;
+        let mut settings = settings;
 
-        // Try and load the last opened preset
-        if let Some(last_opened_preset) = settings.selected_preset.as_deref() {
-            preset_handler.load_preset_by_name(last_opened_preset);
+        // After JACK, so a launch that fails writes nothing.
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let exe = std::env::current_exe().ok();
+        let opened = open_presets(
+            user_preset_dir().as_deref(),
+            Path::new(&settings.preset_dir),
+            &settings.migrated_from,
+            &cwd,
+            exe.as_deref().and_then(Path::parent),
+        )?;
+        if opened.migrated_from != settings.migrated_from {
+            settings.migrated_from.clone_from(&opened.migrated_from);
+            if let Err(e) = settings.save() {
+                error!("Failed to save settings: {e}");
+            }
         }
+        let OpenedPresets {
+            library,
+            migration,
+            seed,
+            ..
+        } = opened;
+        // The last opened preset by name, a user preset first.
+        let selected = settings
+            .selected_preset
+            .as_deref()
+            .and_then(|name| library.resolve_name(name));
+        let list = library.list();
+        let mut preset_ir_names: Vec<String> = list
+            .entries()
+            .iter()
+            .filter_map(|e| e.preset.ir_name.clone())
+            .collect();
+        let preset_handler = PresetHandler::shared(PresetIo::spawn(library), list, selected);
 
         let preset = preset_handler.get_selected_preset().unwrap_or_default();
 
@@ -88,6 +123,8 @@ impl AmplifierApp {
             .engine()
             .set_pitch_shift(preset.pitch_shift_semitones);
 
+        // `ir_name: None` (an old preset, or one saved with no IR) names no IR, so nothing
+        // changes; at start-up nothing is loaded yet, so the first IR plays. Never `set_ir("")`.
         if let Some(ir_name) = preset.ir_name {
             ir_cabinet_control.set_selected_ir(Some(ir_name.clone()));
             audio_manager.request_ir_load(&ir_name);
@@ -96,21 +133,10 @@ impl AmplifierApp {
             audio_manager.request_ir_load(&first_ir);
         }
 
-        // Preload IRs referenced by presets
-        {
-            let mut preset_ir_names: Vec<String> = preset_handler
-                .get_available_presets()
-                .iter()
-                .filter_map(|name| {
-                    preset_handler
-                        .get_preset_by_name(name)
-                        .and_then(|p| p.ir_name.clone())
-                })
-                .collect();
-            preset_ir_names.sort();
-            preset_ir_names.dedup();
-            audio_manager.preload_irs(&preset_ir_names);
-        }
+        // Preload the IRs the listed presets name.
+        preset_ir_names.sort();
+        preset_ir_names.dedup();
+        audio_manager.preload_irs(&preset_ir_names);
 
         // Initialize MIDI
         let midi_handle = start_midi_manager();
@@ -131,8 +157,7 @@ impl AmplifierApp {
         let hotkey_handler = HotkeyHandler::new(settings.hotkeys.clone());
 
         // Sync settings with the actually loaded preset so collapse keys stay consistent
-        let mut settings = settings;
-        settings.selected_preset = Some(preset.name.clone());
+        settings.selected_preset = preset_handler.selected_preset_name().map(str::to_owned);
         // Keep the "last IR state" in step with what is playing; saved with the next settings write.
         settings.ir_bypassed = ir_bypassed;
 
@@ -154,7 +179,7 @@ impl AmplifierApp {
         backend.set_amp_chain(&preset.stages);
 
         let oversampling_factor = backend.oversampling_factor();
-        let shared = SharedApp {
+        let mut shared = SharedApp {
             backend,
             stages: preset.stages,
             collapsed_stages,
@@ -175,6 +200,11 @@ impl AmplifierApp {
             status: rustortion_ui::components::status_slot::StatusSlot::default(),
             gate_meters: rustortion_ui::app::gate_meters::GateMeters::default(),
         };
+        report_preset_setup(
+            &mut shared.status,
+            &migration,
+            seed.as_ref().and_then(SeedReport::failure),
+        );
 
         Ok(Self {
             shared,
@@ -263,19 +293,7 @@ impl AmplifierApp {
 
         let is_meter_tick = matches!(message, Message::PeakMeterUpdate);
 
-        // Clone preset name for persistence if needed
-        let preset_name_for_persist = match &message {
-            Message::Preset(
-                PresetMessage::Select(name)
-                | PresetMessage::Save(name)
-                | PresetMessage::SaveConfirmed(name),
-            ) => Some(name.clone()),
-            _ => None,
-        };
-        let deleted_preset_name = match &message {
-            Message::Preset(PresetMessage::Delete(name)) => Some(name.clone()),
-            _ => None,
-        };
+        let deleted_preset = deleted_by(&message);
 
         if let Message::KeyPressed(key, _) = &message {
             match route_key(
@@ -341,22 +359,11 @@ impl AmplifierApp {
             self.save_settings();
         }
 
-        // Persist the selection only when the message actually moved it. `Save`
-        // may do nothing but raise the overwrite prompt, and writing the new
-        // name to settings.json before the user answers means cancelling still
-        // leaves the next launch opening a preset that was never saved. The
-        // handler advances its own selection only when the work really
-        // happened, so mirror that rather than guessing from the message.
-        if let Some(name) = preset_name_for_persist
-            && self.shared.preset_handler.selected_preset_name() == Some(name.as_str())
-        {
-            self.settings.selected_preset = Some(name);
-            self.save_settings();
-        }
-
-        if let Some(deleted) = deleted_preset_name
-            && settle_delete(&mut self.settings, &self.shared.preset_handler, &deleted)
-        {
+        if settle_presets(
+            &mut self.settings,
+            &self.shared.preset_handler,
+            deleted_preset.as_deref(),
+        ) {
             self.save_settings();
         }
 
@@ -771,16 +778,121 @@ impl<H: SettingsHost> SettingsHost for Rescans<H> {
     }
 }
 
-/// After a Delete: a preset still listed was not deleted, so settings stay as they are (SS-8);
-/// one that is gone loses its collapse state and the selection follows the bar (TB-15).
-/// Returns whether `settings` changed.
-fn settle_delete(settings: &mut Settings, presets: &PresetHandler, deleted: &str) -> bool {
-    if presets.get_preset_by_name(deleted).is_some() {
-        return false;
+/// The standalone's presets as start-up opened them, and what start-up reports (PS-4).
+struct OpenedPresets {
+    library: PresetLibrary,
+    migration: MigrationReport,
+    /// `None` without a user folder: nothing is seeded.
+    seed: Option<SeedReport>,
+    /// `migrated_from` plus the folders this launch read in full.
+    migrated_from: Vec<PathBuf>,
+}
+
+/// Start-up, before the window: import the old folders once, seed the shipped presets, then
+/// open the user folder. Migrating first keeps an edited shipped preset under its own name.
+/// Without a user folder the configured one is the store, and nothing is imported or seeded.
+fn open_presets(
+    user_dir: Option<&Path>,
+    preset_dir: &Path,
+    migrated_from: &[PathBuf],
+    cwd: &Path,
+    exe_dir: Option<&Path>,
+) -> Result<OpenedPresets> {
+    let mut migrated = migrated_from.to_vec();
+    let Some(user_dir) = user_dir else {
+        let dir = cwd.join(preset_dir);
+        warn!("No config folder: presets are read from {}", dir.display());
+        return Ok(OpenedPresets {
+            library: open_library(&dir)?,
+            migration: MigrationReport::default(),
+            seed: None,
+            migrated_from: migrated,
+        });
+    };
+    // Created first so the containment check compares canonical paths.
+    if let Err(e) = std::fs::create_dir_all(user_dir) {
+        warn!(
+            "Cannot create the preset folder {}: {e}",
+            user_dir.display()
+        );
     }
-    settings.collapsed_stages.remove(deleted);
-    settings.selected_preset = presets.selected_preset_name().map(str::to_owned);
-    true
+    let sources: Vec<PathBuf> = default_sources(cwd, exe_dir, Some(preset_dir))
+        .into_iter()
+        .filter(|source| {
+            let holds_user_dir = contains_dir(source, user_dir);
+            if holds_user_dir {
+                warn!(
+                    "Not importing presets from {}: it holds the preset folder",
+                    source.display()
+                );
+            }
+            !holds_user_dir
+        })
+        .collect();
+    let migration = migrate(&sources, user_dir, migrated_from);
+    for (from, to) in &migration.imported {
+        info!("Imported preset '{from}' as '{to}'");
+    }
+    for source in &migration.sources_read {
+        if !migrated.contains(source) {
+            migrated.push(source.clone());
+        }
+    }
+    let seed = seed(user_dir, FACTORY_MANIFEST);
+    if let Some(e) = &seed.error {
+        warn!("Seeding {} skipped: {e}", user_dir.display());
+    }
+    for (name, why) in &seed.failed {
+        warn!("Could not seed '{name}': {why}");
+    }
+    Ok(OpenedPresets {
+        library: open_library(user_dir)?,
+        migration,
+        seed: Some(seed),
+        migrated_from: migrated,
+    })
+}
+
+/// Fails only on a broken build (an embedded preset that does not parse).
+fn open_library(dir: &Path) -> Result<PresetLibrary> {
+    PresetLibrary::open(dir)
+        .with_context(|| format!("failed to open the preset folder {}", dir.display()))
+}
+
+/// `outer` is `inner` or holds it, compared canonically where the paths exist.
+fn contains_dir(outer: &Path, inner: &Path) -> bool {
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    canonical(inner).starts_with(canonical(outer))
+}
+
+/// The preset a `Stored` reply says was deleted.
+fn deleted_by(message: &Message) -> Option<String> {
+    match message {
+        Message::Preset(PresetMessage::Stored(StoreOutcome {
+            op: StoreOp::Delete { target, .. },
+            result: Ok(_),
+            ..
+        })) => Some(target.name.clone()),
+        _ => None,
+    }
+}
+
+/// After every message: settings follow the selection wherever it moved (a pick, a save or
+/// delete reply, a rescan), and a deleted preset's collapse state goes unless a preset of
+/// that name is still listed. Returns whether `settings` changed.
+fn settle_presets(settings: &mut Settings, presets: &PresetHandler, deleted: Option<&str>) -> bool {
+    let mut changed = false;
+    if let Some(name) = deleted
+        && presets.get_preset_by_name(name).is_none()
+    {
+        changed |= settings.collapsed_stages.remove(name).is_some();
+    }
+    let selected = presets.selected_preset_name();
+    if settings.selected_preset.as_deref() != selected {
+        settings.selected_preset = selected.map(str::to_owned);
+        changed = true;
+    }
+    changed
 }
 
 /// Whether `message` closes Settings with something still unsaved (SE-9): Close (also Esc and
@@ -1492,29 +1604,272 @@ mod tests {
         assert_eq!(slot_line(&idle), None, "no rescan, no line");
     }
 
-    /// Presets "A", "B", "C" saved in `dir`, "B" selected, and settings to match.
-    fn deleting_setup(dir: &std::path::Path) -> (SharedApp<NullBackend>, Settings) {
-        use rustortion_core::preset::{Manager, Preset, SaveMode};
+    // -- Presets: start-up and the settle after every message (PS-4b) ----------------------
+
+    use rustortion_core::preset::{
+        FACTORY_MANIFEST, Manager, Preset, PresetLibrary, PresetRef, SaveMode, Source,
+        load_factory_presets,
+    };
+    use rustortion_ui::handlers::preset_io::PresetIo;
+    use rustortion_ui::messages::{PresetGuiMessage, StoreFailure, StoreOp, StoreOutcome};
+
+    /// A first launch's folders: `cwd` (its `presets/` the old folder) and the user folder.
+    struct Launch {
+        root: tempfile::TempDir,
+    }
+
+    impl Launch {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(root.path().join("cwd")).unwrap();
+            Self { root }
+        }
+
+        fn cwd(&self) -> PathBuf {
+            self.root.path().join("cwd")
+        }
+
+        fn old(&self) -> PathBuf {
+            self.cwd().join("presets")
+        }
+
+        fn user(&self) -> PathBuf {
+            self.root.path().join("config/rustortion/presets")
+        }
+
+        fn open(&self, migrated_from: &[PathBuf]) -> OpenedPresets {
+            let configured = Path::new("./presets");
+            open_presets(
+                Some(&self.user()),
+                configured,
+                migrated_from,
+                &self.cwd(),
+                None,
+            )
+            .unwrap()
+        }
+    }
+
+    fn write_preset(dir: &Path, name: &str, pitch: i32) {
+        let preset = Preset {
+            name: name.to_owned(),
+            pitch_shift_semitones: pitch,
+            ..Preset::default()
+        };
+        std::fs::create_dir_all(dir).unwrap();
+        let json = serde_json::to_string_pretty(&preset).unwrap();
+        std::fs::write(dir.join(format!("{name}.json")), json).unwrap();
+    }
+
+    /// The `*.json` file in `dir` whose preset is called `name`.
+    fn file_of(dir: &Path, name: &str) -> PathBuf {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .find(|p| {
+                serde_json::from_slice::<Preset>(&std::fs::read(p).unwrap())
+                    .is_ok_and(|preset| preset.name == name)
+            })
+            .unwrap()
+    }
+
+    /// Every file in `dir` and its bytes, sorted by name.
+    fn files(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .map(|p| {
+                let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                (name, std::fs::read(&p).unwrap())
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// The listed presets as `(ref, pitch)`.
+    fn listed(opened: &OpenedPresets) -> Vec<(PresetRef, i32)> {
+        opened
+            .library
+            .list()
+            .entries()
+            .iter()
+            .map(|e| (e.preset_ref.clone(), e.preset.pitch_shift_semitones))
+            .collect()
+    }
+
+    fn listed_names(opened: &OpenedPresets) -> Vec<String> {
+        listed(opened).into_iter().map(|(r, _)| r.name).collect()
+    }
+
+    fn shipped_count() -> usize {
+        load_factory_presets().unwrap().len()
+    }
+
+    /// PS-4: the old folder's own presets come over once, untouched shipped copies stay
+    /// behind (seeding supplies them), the source is never written, and its canonical path
+    /// is recorded so a later launch never imports again.
+    #[test]
+    fn first_launch_imports_once_and_records_sources() {
+        let launch = Launch::new();
+        write_preset(&launch.old(), "Mine", 3);
+        let crunch = FACTORY_MANIFEST
+            .iter()
+            .find(|f| f.stem == "Crunch")
+            .unwrap();
+        std::fs::write(launch.old().join("Crunch.json"), crunch.json).unwrap();
+        let before = files(&launch.old());
+
+        let opened = launch.open(&[]);
+        assert_eq!(
+            opened.migration.imported,
+            [("Mine".to_owned(), "Mine".to_owned())]
+        );
+        let old = std::fs::canonicalize(launch.old()).unwrap();
+        assert_eq!(opened.migrated_from, std::slice::from_ref(&old));
+        let listed = listed(&opened);
+        assert!(listed.contains(&(PresetRef::user("Mine"), 3)));
+        assert_eq!(listed.len(), shipped_count() + 1, "{listed:?}");
+        assert!(listed.iter().all(|(r, _)| r.source == Source::User));
+        assert_eq!(files(&launch.old()), before, "the source was written");
+
+        // The player deletes the import; the next launch does not bring it back.
+        std::fs::remove_file(file_of(&launch.user(), "Mine")).unwrap();
+        let again = launch.open(&opened.migrated_from);
+        assert!(again.migration.imported.is_empty());
+        assert_eq!(again.migrated_from, [old]);
+        assert!(!listed_names(&again).contains(&"Mine".to_owned()));
+    }
+
+    /// A folder that is not there is not "imported": once it appears, it is read.
+    #[test]
+    fn missing_source_does_not_mark_migrated() {
+        let launch = Launch::new();
+        let opened = launch.open(&[]);
+        assert!(opened.migrated_from.is_empty());
+        assert!(opened.migration.imported.is_empty());
+
+        write_preset(&launch.old(), "Mine", 3);
+        let later = launch.open(&opened.migrated_from);
+        assert_eq!(
+            later.migration.imported,
+            [("Mine".to_owned(), "Mine".to_owned())]
+        );
+        assert_eq!(
+            later.migrated_from,
+            [std::fs::canonicalize(launch.old()).unwrap()]
+        );
+    }
+
+    /// PS-2 review m2: a source that holds the user folder is never read (its presets
+    /// would be written under it); a sibling source still is.
+    #[test]
+    fn source_containing_user_dir_is_rejected() {
+        let launch = Launch::new();
+        let home = launch.root.path().join("home");
+        let user = home.join(".config/rustortion/presets");
+        write_preset(&home, "Parent", 1);
+        write_preset(&launch.old(), "Sibling", 2);
+
+        let opened = open_presets(Some(&user), &home, &[], &launch.cwd(), None).unwrap();
+        let imported: Vec<&str> = opened
+            .migration
+            .imported
+            .iter()
+            .map(|(from, _)| from.as_str())
+            .collect();
+        assert_eq!(imported, ["Sibling"]);
+        assert!(!listed_names(&opened).contains(&"Parent".to_owned()));
+        assert_eq!(
+            opened.migrated_from,
+            [std::fs::canonicalize(launch.old()).unwrap()]
+        );
+    }
+
+    /// Amendment (2): migrate runs before seed, so an edited shipped preset keeps its name
+    /// and seeding keeps it rather than pushing it aside as "Crunch (imported)".
+    #[test]
+    fn migrated_edit_survives_seeding() {
+        let launch = Launch::new();
+        let mut crunch = load_factory_presets()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.name == "Crunch")
+            .unwrap();
+        crunch.pitch_shift_semitones = 5;
+        std::fs::create_dir_all(launch.old()).unwrap();
+        let json = serde_json::to_string_pretty(&crunch).unwrap();
+        std::fs::write(launch.old().join("Crunch.json"), json).unwrap();
+
+        let opened = launch.open(&[]);
+        let crunches: Vec<(PresetRef, i32)> = listed(&opened)
+            .into_iter()
+            .filter(|(r, _)| r.name.starts_with("Crunch"))
+            .collect();
+        assert_eq!(crunches, [(PresetRef::user("Crunch"), 5)]);
+        let seed = opened.seed.as_ref().unwrap();
+        assert_eq!(seed.kept, ["Crunch"]);
+        assert_eq!(seed.seeded.len(), shipped_count() - 1);
+    }
+
+    /// No config folder: the configured folder is the store, and nothing is imported or seeded.
+    #[test]
+    fn without_a_user_folder_the_configured_folder_is_used_and_left_alone() {
+        let launch = Launch::new();
+        write_preset(&launch.old(), "Mine", 3);
+        let before = files(&launch.old());
+        let opened = open_presets(None, Path::new("./presets"), &[], &launch.cwd(), None).unwrap();
+        assert!(listed(&opened).contains(&(PresetRef::user("Mine"), 3)));
+        assert!(opened.seed.is_none() && opened.migrated_from.is_empty());
+        assert_eq!(files(&launch.old()), before, "start-up wrote to the folder");
+    }
+
+    /// Presets "Zone A", "Zone B", "Zone C" in `dir` (after every shipped name, so they
+    /// neighbour each other), "Zone B" selected, and settings to match.
+    fn deleting_setup(dir: &Path) -> (SharedApp<NullBackend>, Settings) {
         let mut manager = Manager::new(dir).unwrap();
-        for name in ["A", "B", "C"] {
+        for name in ["Zone A", "Zone B", "Zone C"] {
             let preset = Preset {
                 name: name.to_owned(),
                 ..Preset::default()
             };
             manager.save_preset(&preset, SaveMode::New).unwrap();
         }
+        let library = PresetLibrary::open(dir).unwrap();
+        let list = library.list();
         let mut app = shared_with_k_mapped();
-        app.preset_handler = PresetHandler::new(dir).unwrap();
-        let _ = app.update(Message::Preset(PresetMessage::Select("B".to_owned())));
+        app.preset_handler = PresetHandler::shared(
+            PresetIo::spawn(library),
+            list,
+            Some(PresetRef::user("Zone B")),
+        );
         let mut settings = Settings {
-            selected_preset: Some("B".to_owned()),
+            selected_preset: Some("Zone B".to_owned()),
             ..Settings::default()
         };
-        settings.collapsed_stages.insert("B".to_owned(), vec![true]);
         settings
             .collapsed_stages
-            .insert("C".to_owned(), vec![false, true]);
+            .insert("Zone B".to_owned(), vec![true]);
+        settings
+            .collapsed_stages
+            .insert("Zone C".to_owned(), vec![false, true]);
         (app, settings)
+    }
+
+    /// The worker's reply to deleting "Zone B" (selected, "Zone C" next): `result`, and the
+    /// folder's list as it is now.
+    fn delete_reply(dir: &Path, result: Result<(), StoreFailure>) -> Message {
+        let list = PresetLibrary::open(dir).unwrap().list();
+        Message::Preset(PresetMessage::Stored(StoreOutcome {
+            seq: 1,
+            op: StoreOp::Delete {
+                target: PresetRef::user("Zone B"),
+                next: Some(PresetRef::user("Zone C")),
+            },
+            list: Some(list),
+            result: result.map(|()| None),
+        }))
     }
 
     /// TB-15: a delete that worked stores the preset the bar moved to, so a restart opens it
@@ -1523,44 +1878,63 @@ mod tests {
     fn a_delete_stores_the_preset_the_bar_moved_to() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, mut settings) = deleting_setup(dir.path());
-        let _ = app.update(Message::Preset(PresetMessage::Delete("B".to_owned())));
-        assert_eq!(app.preset_handler.selected_preset_name(), Some("C"));
+        std::fs::remove_file(file_of(dir.path(), "Zone B")).unwrap();
+        let reply = delete_reply(dir.path(), Ok(()));
+        let deleted = deleted_by(&reply);
+        let _ = app.update(reply);
+        assert_eq!(app.preset_handler.selected_preset_name(), Some("Zone C"));
 
-        assert!(settle_delete(&mut settings, &app.preset_handler, "B"));
-        assert_eq!(settings.selected_preset.as_deref(), Some("C"));
-        assert!(!settings.collapsed_stages.contains_key("B"));
-        assert_eq!(settings.collapsed_stages["C"], [false, true]);
+        assert!(settle_presets(
+            &mut settings,
+            &app.preset_handler,
+            deleted.as_deref()
+        ));
+        assert_eq!(settings.selected_preset.as_deref(), Some("Zone C"));
+        assert!(!settings.collapsed_stages.contains_key("Zone B"));
+        assert_eq!(settings.collapsed_stages["Zone C"], [false, true]);
     }
 
     /// SS-8: a failed delete keeps the selection on screen, so settings keep it too.
-    /// (A file already gone counts as deleted, so the failure is a folder in its place.)
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_failed_delete_leaves_the_settings_alone() {
-        use rustortion_core::preset::Preset;
         let dir = tempfile::tempdir().unwrap();
         let (mut app, mut settings) = deleting_setup(dir.path());
-        let file = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| {
-                serde_json::from_slice::<Preset>(&std::fs::read(path).unwrap())
-                    .is_ok_and(|preset| preset.name == "B")
-            })
-            .unwrap();
-        std::fs::remove_file(&file).unwrap();
-        std::fs::create_dir(&file).unwrap();
         let before = (
             settings.selected_preset.clone(),
             settings.collapsed_stages.clone(),
         );
-        let _ = app.update(Message::Preset(PresetMessage::Delete("B".to_owned())));
-        assert_eq!(app.preset_handler.selected_preset_name(), Some("B"));
+        let reply = delete_reply(dir.path(), Err(StoreFailure::Delete("busy".into())));
+        let deleted = deleted_by(&reply);
+        let _ = app.update(reply);
+        assert_eq!(app.preset_handler.selected_preset_name(), Some("Zone B"));
 
-        assert!(!settle_delete(&mut settings, &app.preset_handler, "B"));
+        assert!(!settle_presets(
+            &mut settings,
+            &app.preset_handler,
+            deleted.as_deref()
+        ));
         assert_eq!(
             (settings.selected_preset, settings.collapsed_stages),
             before
         );
+    }
+
+    /// The selection is stored when it moved (a pick), not when a message only asked: Save
+    /// over an existing name raises the prompt and moves nothing.
+    #[test]
+    fn the_selection_is_stored_only_when_it_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut settings) = deleting_setup(dir.path());
+        let _ = app.update(Message::Preset(PresetMessage::Save("Zone A".to_owned())));
+        assert!(app.preset_handler.is_overwrite_confirmation_visible());
+        assert!(!settle_presets(&mut settings, &app.preset_handler, None));
+        assert_eq!(settings.selected_preset.as_deref(), Some("Zone B"));
+
+        let no = PresetGuiMessage::CancelOverwrite;
+        let _ = app.update(Message::Preset(PresetMessage::Gui(no)));
+        let pick = PresetMessage::Pick(PresetRef::user("Zone A"));
+        let _ = app.update(Message::Preset(pick));
+        assert!(settle_presets(&mut settings, &app.preset_handler, None));
+        assert_eq!(settings.selected_preset.as_deref(), Some("Zone A"));
     }
 }

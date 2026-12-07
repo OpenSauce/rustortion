@@ -430,7 +430,7 @@ fn confirm_mapping_waits_for_a_preset() {
 
 // -- Status slot (RL-3 §SS) -----------------------------------------------------
 
-const STATUS_SCENES: [&str; 7] = [
+const STATUS_SCENES: [&str; 8] = [
     "standalone-status-hint-rail-800x600",
     "standalone-status-info-rail-800x600",
     "standalone-status-saved-rail-800x600",
@@ -438,6 +438,7 @@ const STATUS_SCENES: [&str; 7] = [
     "standalone-status-clip-rail-800x600",
     "standalone-status-error-rail-800x600",
     "plugin-status-error-rail-900x700",
+    "standalone-status-imported-rail-800x600",
 ];
 
 /// The tab row's height: words, gap and underline (RL-2 T-5).

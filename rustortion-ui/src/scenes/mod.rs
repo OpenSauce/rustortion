@@ -22,7 +22,9 @@ use rustortion_core::amp::stages::StageMeter;
 use rustortion_core::amp::stages::nam::NamConfig;
 use rustortion_core::ir::cabinet::DEFAULT_IR_GAIN;
 use rustortion_core::nam::{NamLoader, registry};
-use rustortion_core::preset::{InputFilterConfig, Preset, PresetLibrary, PresetRef};
+use rustortion_core::preset::{
+    InputFilterConfig, MigrationReport, Preset, PresetLibrary, PresetRef,
+};
 
 use crate::app::SharedApp;
 use crate::app::gate_meters::GateMeters;
@@ -37,7 +39,7 @@ use crate::components::preset_bar::{Recording, ShareLooks};
 use crate::components::status_slot::{HintKey, StatusAction, StatusKind, StatusSlot};
 use crate::font::EMBEDDED_FONT;
 use crate::handlers::hotkey::HotkeyHandler;
-use crate::handlers::preset::PresetHandler;
+use crate::handlers::preset::{PresetHandler, report_preset_setup};
 use crate::handlers::preset_io::PresetIo;
 use crate::hotkey::HotkeySettings;
 use crate::i18n::{self, Language};
@@ -538,6 +540,12 @@ pub fn all() -> Vec<Scene> {
             app.status
                 .report(StatusKind::Error, SCENE_SAVE_FAILED, None);
         }),
+        // PS-4b: the first launch's one-time import, as start-up reports it.
+        status(
+            "standalone-status-imported-rail-800x600",
+            Shell::Standalone,
+            |app| report_preset_setup(&mut app.status, &scene_import(), None),
+        ),
     ];
     scenes.extend(gate_scenes());
     scenes.extend(bar_scenes());
@@ -845,6 +853,20 @@ const SCENE_DESCRIPTION: &str = "Plexi crunch: push Gain for rhythm, back it off
 const SCENE_RECORDED: &str = "Recorded 0:42 to ~/Music/rustortion/2026-12-07_14-32-08.wav";
 const SCENE_CLIPPED: &str = "Input clipped. Lower IN, then click the meter to clear.";
 const SCENE_SAVE_FAILED: &str = "Could not save 'Dual Rectifier': Permission denied (os error 13)";
+
+/// A first launch that imported four presets from the old folder.
+fn scene_import() -> MigrationReport {
+    let imported = ["6505", "Dual Rectifier", "Jazz", "NAM"]
+        .map(|name| (name.to_owned(), name.to_owned()))
+        .to_vec();
+    MigrationReport {
+        imported,
+        sources_read: vec![PathBuf::from(SCENE_OLD_PRESETS)],
+        ..MigrationReport::default()
+    }
+}
+
+const SCENE_OLD_PRESETS: &str = "/home/player/rustortion/presets";
 
 /// The AMP tab in Rail with the status slot put in a state by `prepare`.
 const fn status(
@@ -1228,6 +1250,10 @@ mod tests {
                 Some(StatusKind::Error),
             ),
             ("plugin-status-error-rail-900x700", Some(StatusKind::Error)),
+            (
+                "standalone-status-imported-rail-800x600",
+                Some(StatusKind::Info),
+            ),
         ] {
             let app = by_id(id).unwrap_or_else(|| panic!("missing {id}")).app();
             let shown = app.status.shown(crate::components::status_slot::BarState {
