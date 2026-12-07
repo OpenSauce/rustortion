@@ -29,6 +29,13 @@ tab row's status slot showing each kind (RL-3 §SS): a hint, an info line, a sav
 its Open Folder action, a clip warning and a save error; the recording and error lines are cut at
 the slot's edge. `src/scenes/checks.rs` checks against the same scene with an empty slot that only
 the slot's pixels change.
+`standalone-bar-*-rail-800x600` are the preset bar's states (RL-3 §TB, rows of `states.png`): the
+first preset (‹ off), no preset, Save As empty and typed, the overwrite prompt (and a name cut at
+240 px), the delete prompt, recording under and past an hour, and the looks PS-SHARE adds, drawn
+through `PresetHandler::set_share_looks`: factory, a save in flight, changed and deleted elsewhere, a
+factory preset's copy and its refused name. `plugin-amp-900x700` is the plugin's bar before it can
+save (row A6). `scenes::zh_cn()` holds ZH_CN bar states that are never hashed (CJK needs a system
+font): render them by id with `--system-fonts --out-dir <dir>`.
 `standalone-amp-1700x800` shows the content column stopping at 1040 px and centring (330–1370).
 `standalone-amp-nam-tags-800x600` is the AMP tab with five NAM link rows, one per tag state (RL-3
 AM-5): loaded (no tag), model missing, empty (`NAM 3` alone), at another rate, and missing but

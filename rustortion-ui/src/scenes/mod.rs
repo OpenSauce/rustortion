@@ -30,13 +30,14 @@ use crate::components::ir_cabinet_control::IrCabinetControl;
 use crate::components::nam_browser::NamBrowser;
 use crate::components::peak_meter::PeakMeterDisplay;
 use crate::components::pitch_shift_control::PitchShiftControl;
+use crate::components::preset_bar::{Recording, ShareLooks};
 use crate::components::status_slot::{HintKey, StatusAction, StatusKind, StatusSlot};
 use crate::font::EMBEDDED_FONT;
 use crate::handlers::hotkey::HotkeyHandler;
 use crate::handlers::preset::PresetHandler;
 use crate::hotkey::HotkeySettings;
 use crate::i18n::{self, Language};
-use crate::messages::{Message, NamTabMessage, StatusMessage};
+use crate::messages::{Message, NamTabMessage, PresetGuiMessage, PresetMessage, StatusMessage};
 use crate::stages::{NamMessage, StageConfig, StageMessage, StageType};
 use crate::tabs::Tab;
 use crate::theme::ColorTheme;
@@ -86,6 +87,8 @@ pub struct Scene {
     pub overlay: Option<dialogs::Overlay>,
     /// The scrollable with this id is scrolled to its end before drawing.
     pub scrolled_to_end: Option<&'static str>,
+    /// The process-wide language `app` sets: English except the [`zh_cn`] scenes.
+    pub language: Language,
 }
 
 impl Scene {
@@ -105,7 +108,13 @@ impl Scene {
             prepare: None,
             overlay: None,
             scrolled_to_end: None,
+            language: Language::English,
         }
+    }
+
+    const fn in_zh_cn(mut self) -> Self {
+        self.language = Language::ZhCn;
+        self
     }
 
     const fn with_overlay(mut self, overlay: dialogs::Overlay) -> Self {
@@ -131,7 +140,7 @@ impl Scene {
     }
 
     pub fn app(&self) -> SharedApp<SceneBackend> {
-        i18n::set_language(Language::English);
+        i18n::set_language(self.language);
         let backend = match self.shell {
             Shell::Plugin => SceneBackend::plugin(),
             Shell::Standalone => SceneBackend::standalone(),
@@ -183,7 +192,7 @@ fn tab(tab: Tab) -> Vec<Message> {
 /// Every scene, in `--list` order.
 pub fn all() -> Vec<Scene> {
     use Shell::{Plugin, Standalone};
-    vec![
+    let mut scenes = vec![
         Scene::new("plugin-amp-900x700", Plugin, (900.0, 700.0), || {
             tab(Tab::Amp)
         }),
@@ -523,7 +532,154 @@ pub fn all() -> Vec<Scene> {
             app.status
                 .report(StatusKind::Error, SCENE_SAVE_FAILED, None);
         }),
+    ];
+    scenes.extend(bar_scenes());
+    scenes
+}
+
+/// The preset bar's states (RL-3 §TB; rows of `states.png`, A1–A5 with the PS-SHARE looks).
+fn bar_scenes() -> Vec<Scene> {
+    vec![
+        // Row 7: the first preset, so ‹ is off.
+        bar("standalone-bar-first-rail-800x600", |app| {
+            send_preset(app, PresetMessage::Select("Scene Clean".into()));
+        }),
+        // Row 8: no preset: the placeholder, only Save As... acts.
+        bar("standalone-bar-empty-rail-800x600", |app| {
+            app.preset_handler = PresetHandler::new_from_presets(Vec::new());
+        }),
+        // Rows 9 and 10: the name field, empty then typed.
+        bar("standalone-bar-save-rail-800x600", |app| {
+            send_gui(app, PresetGuiMessage::ShowSave);
+        }),
+        bar("standalone-bar-save-typed-rail-800x600", |app| {
+            type_name(app, "Scene Crunch Lead");
+        }),
+        // Rows 11 and 12: the overwrite prompt locks the list; a long name is cut at 240 px.
+        bar("standalone-bar-overwrite-rail-800x600", |app| {
+            type_name(app, "Scene Lead");
+            send_preset(app, PresetMessage::Save("Scene Lead".into()));
+        }),
+        bar("standalone-bar-overwrite-long-rail-800x600", |app| {
+            let mut presets = scene_presets();
+            presets.push(Preset {
+                name: SCENE_LONG_NAME.to_owned(),
+                ..Preset::default()
+            });
+            app.preset_handler = PresetHandler::new_from_presets(presets);
+            app.preset_handler.load_preset_by_name(SCENE_PRESET);
+            type_name(app, SCENE_LONG_NAME);
+            send_preset(app, PresetMessage::Save(SCENE_LONG_NAME.into()));
+        }),
+        // Row 13: Delete asks in place.
+        bar("standalone-bar-delete-rail-800x600", |app| {
+            send_gui(app, PresetGuiMessage::AskDelete(SCENE_PRESET.into()));
+        }),
+        // Rows 14 and 15: the elapsed time, under and past an hour; the button keeps its width.
+        bar("standalone-bar-recording-rail-800x600", |app| {
+            record_for(app, 42);
+        }),
+        bar("standalone-bar-recording-hour-rail-800x600", |app| {
+            record_for(app, 3723);
+        }),
+        // Row 5: a factory preset (PS-SHARE look).
+        bar("standalone-bar-factory-rail-800x600", |app| {
+            looks(app, |l| l.factory = true);
+        }),
+        // A1: a save in flight.
+        bar("standalone-bar-busy-rail-800x600", |app| {
+            looks(app, |l| l.busy = true);
+        }),
+        // A2: Update on a file changed elsewhere: the overwrite prompt, the slot says why.
+        bar("standalone-bar-changed-elsewhere-rail-800x600", |app| {
+            type_name(app, SCENE_PRESET);
+            send_preset(app, PresetMessage::Save(SCENE_PRESET.into()));
+            let why = i18n::fill(crate::tr!(status_changed_elsewhere), &[SCENE_PRESET]);
+            app.status.report(StatusKind::Warning, why, None);
+        }),
+        // A3: the selected preset's file was deleted elsewhere.
+        bar("standalone-bar-gone-rail-800x600", |app| {
+            looks(app, |l| l.gone = true);
+        }),
+        // A4 and A5: Save As on a factory preset, then its own name refused.
+        bar("standalone-bar-factory-copy-rail-800x600", |app| {
+            looks(app, |l| l.factory = true);
+            type_name(app, "Scene Crunch copy");
+        }),
+        bar("standalone-bar-factory-refused-rail-800x600", |app| {
+            looks(app, |l| l.factory = true);
+            type_name(app, SCENE_PRESET);
+            let why = i18n::fill(crate::tr!(save_factory_name), &[SCENE_PRESET]);
+            app.status.report(StatusKind::Warning, why, None);
+        }),
     ]
+}
+
+/// ZH_CN bar states (Z-1, rows 24–28, A7). Not in [`all`]: CJK needs a system font and the
+/// language is process-wide, so they are rendered by hand with `--system-fonts --out-dir`.
+pub fn zh_cn() -> Vec<Scene> {
+    let zh = |id, prepare| bar(id, prepare).in_zh_cn();
+    vec![
+        zh("standalone-bar-zh-rail-800x600", |_| {}),
+        zh("standalone-bar-zh-factory-rail-800x600", |app| {
+            looks(app, |l| l.factory = true);
+        }),
+        zh("standalone-bar-zh-overwrite-rail-800x600", |app| {
+            type_name(app, "Scene Lead");
+            send_preset(app, PresetMessage::Save("Scene Lead".into()));
+        }),
+        zh("standalone-bar-zh-delete-rail-800x600", |app| {
+            send_gui(app, PresetGuiMessage::AskDelete(SCENE_PRESET.into()));
+        }),
+        zh("standalone-bar-zh-recording-rail-800x600", |app| {
+            record_for(app, 42);
+        }),
+        zh("standalone-bar-zh-gone-rail-800x600", |app| {
+            looks(app, |l| l.gone = true);
+        }),
+        Scene::new(
+            "plugin-amp-zh-900x700",
+            Shell::Plugin,
+            (900.0, 700.0),
+            || tab(Tab::Amp),
+        )
+        .in_zh_cn(),
+    ]
+}
+
+/// A name longer than the prompt's 240 px (row 12).
+const SCENE_LONG_NAME: &str = "Dual Rectifier Lead Scooped Mids Drop C Rhythm Left";
+
+/// The AMP tab in Rail, standalone at 800×600, with the bar put in a state by `prepare`.
+const fn bar(id: &'static str, prepare: fn(&mut SharedApp<SceneBackend>)) -> Scene {
+    status(id, Shell::Standalone, prepare)
+}
+
+fn send_preset(app: &mut SharedApp<SceneBackend>, message: PresetMessage) {
+    let _ = app.update(Message::Preset(message));
+}
+
+fn send_gui(app: &mut SharedApp<SceneBackend>, message: PresetGuiMessage) {
+    send_preset(app, PresetMessage::Gui(message));
+}
+
+fn type_name(app: &mut SharedApp<SceneBackend>, name: &str) {
+    send_gui(app, PresetGuiMessage::ShowSave);
+    send_gui(app, PresetGuiMessage::NameChanged(name.to_owned()));
+}
+
+fn looks(app: &mut SharedApp<SceneBackend>, set: fn(&mut ShareLooks)) {
+    let mut looks = ShareLooks::default();
+    set(&mut looks);
+    app.preset_handler.set_share_looks(looks);
+}
+
+/// A recording `secs` in, as of the last tick.
+fn record_for(app: &mut SharedApp<SceneBackend>, secs: u64) {
+    let start = iced::time::Instant::now();
+    let mut recording = Recording::started(start);
+    recording.tick(start + iced::time::Duration::from_secs(secs));
+    app.recording = Some(recording);
 }
 
 /// A preset description long enough to fill most of the slot (TB-18).
@@ -609,9 +765,9 @@ fn amp_stage_second(stage: StageType) -> Vec<Message> {
     ]
 }
 
-/// The scene called `id`.
+/// The scene called `id`, the [`zh_cn`] ones included.
 pub fn by_id(id: &str) -> Option<Scene> {
-    all().into_iter().find(|s| s.id == id)
+    all().into_iter().chain(zh_cn()).find(|s| s.id == id)
 }
 
 /// The scene chain: five amp stages (one NAM) and two effects, all at their defaults.
@@ -713,7 +869,7 @@ fn scene_app(backend: SceneBackend) -> SharedApp<SceneBackend> {
         peak_meter_display: PeakMeterDisplay::new(),
         hotkey_handler: HotkeyHandler::new(HotkeySettings::default()),
         input_filter_config: InputFilterConfig::default(),
-        is_recording: false,
+        recording: None,
         nam_browser: NamBrowser::default(),
         theme: ColorTheme::default(),
         show_settings: false,
@@ -926,6 +1082,56 @@ mod tests {
             };
             assert_eq!(kind, want, "{id}");
         }
+    }
+
+    #[test]
+    fn bar_scenes_put_the_bar_in_the_state_they_name() {
+        use crate::components::preset_bar::Prompt;
+        let app = |id: &str| by_id(id).unwrap_or_else(|| panic!("missing {id}")).app();
+        let bar = |id: &str| app(id).preset_handler;
+        assert_eq!(
+            bar("standalone-bar-first-rail-800x600").selected_preset_name(),
+            Some("Scene Clean")
+        );
+        assert_eq!(
+            bar("standalone-bar-empty-rail-800x600").selected_preset_name(),
+            None
+        );
+        assert!(bar("standalone-bar-save-rail-800x600").is_save_input_visible());
+        assert_eq!(
+            bar("standalone-bar-overwrite-rail-800x600").prompt(),
+            Some(&Prompt::Overwrite("Scene Lead".into()))
+        );
+        assert_eq!(
+            bar("standalone-bar-overwrite-long-rail-800x600").prompt(),
+            Some(&Prompt::Overwrite(SCENE_LONG_NAME.into()))
+        );
+        assert_eq!(
+            bar("standalone-bar-delete-rail-800x600").prompt(),
+            Some(&Prompt::Delete(SCENE_PRESET.into()))
+        );
+        let elapsed = |id: &str| app(id).recording.map(|r| r.elapsed().as_secs());
+        assert_eq!(elapsed("standalone-bar-recording-rail-800x600"), Some(42));
+        assert_eq!(
+            elapsed("standalone-bar-recording-hour-rail-800x600"),
+            Some(3723)
+        );
+        let looks = |id: &str| bar(id).share_looks();
+        assert!(looks("standalone-bar-factory-rail-800x600").factory);
+        assert!(looks("standalone-bar-busy-rail-800x600").busy);
+        assert!(looks("standalone-bar-gone-rail-800x600").gone);
+    }
+
+    /// ZH scenes are drawn by hand with system fonts; none is hashed, and building one here
+    /// would switch the process-wide language under the other tests.
+    #[test]
+    fn zh_scenes_are_chinese_and_kept_out_of_the_hashed_set() {
+        let hashed: Vec<&str> = all().iter().map(|s| s.id).collect();
+        for s in zh_cn() {
+            assert_eq!(s.language, Language::ZhCn, "{}", s.id);
+            assert!(!hashed.contains(&s.id), "{}", s.id);
+        }
+        assert!(all().iter().all(|s| s.language == Language::English));
     }
 
     #[test]
