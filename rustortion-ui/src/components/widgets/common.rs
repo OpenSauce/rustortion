@@ -640,15 +640,44 @@ pub fn rail_unit<'a>(
         power_button(bypassed, on_power, label),
         Space::new().width(SPACE_S),
         stage_title(title, bypassed, theme, None),
-    ]
-    .height(ICON_CELL)
-    .align_y(Alignment::Center);
+    ];
+    unit_on_rail(header, bypassed, dimmed_if(bypassed, theme, body))
+}
+
+/// A rail unit whose body holds its own switch (Pitch Shift, Input Filters, IN-2, IN-4).
+///
+/// The collapse and power cells stay empty; an `off` unit has a grey rail and a dim title but
+/// no `BYPASSED` tag, and the body never dims.
+pub fn switchless_rail_unit<'a>(
+    title: &str,
+    off: bool,
+    theme: ColorTheme,
+    body: Element<'a, Message>,
+) -> Element<'a, Message> {
+    let name = text(title.to_owned())
+        .size(TYPE_HEAD)
+        .font(HEAD_FONT)
+        .style(theme::text_title)
+        .wrapping(Wrapping::WordOrGlyph);
+    let header = row![
+        Space::new().width(ICON_CELL + ICON_CELL + SPACE_S),
+        titled_with(name, off, None, theme),
+    ];
+    unit_on_rail(header, off, body)
+}
+
+/// `header` on the band and `body` on the text edge below it, all on the rail.
+fn unit_on_rail<'a>(
+    header: iced::widget::Row<'a, Message>,
+    off: bool,
+    body: Element<'a, Message>,
+) -> Element<'a, Message> {
     let content = column![
-        on_stage_band(header),
-        container(dimmed_if(bypassed, theme, body)).padding(body_padding()),
+        on_stage_band(header.height(ICON_CELL).align_y(Alignment::Center)),
+        container(body).padding(body_padding()),
     ]
     .spacing(SPACE_XS);
-    with_rail(bypassed, content)
+    with_rail(off, content)
 }
 
 /// A stage: rail, the K-2 header on its band, then the body unless collapsed (K-4). A
@@ -754,6 +783,36 @@ where
         }))
         .style(theme::pick_list)
         .menu_style(theme::menu)
+}
+
+/// A [`styled_pick_list`] that takes no input, drawn by hand (F-5: `pick_list` has no
+/// disabled state): the same box, `label` and the handle in the disabled colour.
+pub fn locked_pick<'a>(label: &str, width: f32) -> Element<'a, Message> {
+    container(
+        row![
+            text(label.to_owned())
+                .size(TYPE_BODY)
+                .wrapping(Wrapping::None)
+                .style(theme::text_disabled),
+            Space::new().width(Length::Fill),
+            text("\u{2304}")
+                .size(GLYPH_SIZE)
+                .font(EMBEDDED_FONT)
+                .style(theme::text_disabled),
+        ]
+        .align_y(Alignment::Center),
+    )
+    .width(width)
+    .height(theme::FIELD_HEIGHT)
+    .padding([PICK_LIST_PAD_Y, SPACE_M])
+    .align_y(Alignment::Center)
+    .clip(true)
+    .style(|t: &iced::Theme| {
+        container::Style::default()
+            .background(theme::Palette::of(t).field)
+            .border(iced::Border::default().rounded(theme::RADIUS))
+    })
+    .into()
 }
 
 /// Labeled pick list on the same columns as `labeled_slider`; the field runs to the value edge.

@@ -128,8 +128,8 @@ fn app(stages: Vec<StageConfig>) -> SharedApp<MockBackend> {
         collapsed_stages: vec![false; stages.len()],
         stages,
         dirty_params: HashMap::new(),
-        active_tab: Tab::default(),
-        selected_stage_type: StageType::default(),
+        // As a shell restoring a saved tab; a fresh install opens on NAM (TR-2).
+        active_tab: Tab::Amp,
         ir_cabinet_control: IrCabinetControl::default(),
         pitch_shift_control: PitchShiftControl::new(0),
         preset_handler: PresetHandler::new_from_presets(Vec::new()),
@@ -356,10 +356,104 @@ fn rescan_works_with_no_nam_stage_and_rebuilds_the_live_ones() {
 #[test]
 fn add_stage_still_adds_an_empty_nam_stage_from_the_amp_tab() {
     let mut app = app(vec![stage(StageType::Level)]);
-    app.update(Message::StageTypeSelected(StageType::Nam));
-    app.update(Message::AddStage);
+    app.update(Message::AddStage(StageType::Nam));
     assert_eq!(model_at(&app, 1), None);
     assert_eq!(calls(&app), [Call::AddStage(1)]);
+}
+
+/// AM-3: the picked type is added at once, at the end of its tab's stages.
+#[test]
+fn picking_a_type_adds_it_at_the_end_of_its_tab() {
+    use StageType::{Compressor, Delay, Preamp, Reverb};
+    let mut app = app(vec![stage(Preamp), stage(Reverb)]);
+    app.update(Message::AddStage(Delay));
+    app.update(Message::AddStage(Compressor));
+    let types: Vec<StageType> = app.stages.iter().map(StageConfig::stage_type).collect();
+    assert_eq!(types, [Preamp, Compressor, Reverb, Delay]);
+    assert_eq!(calls(&app), [Call::AddStage(2), Call::AddStage(1)]);
+    assert_eq!(app.collapsed_stages.len(), 4);
+}
+
+/// AM-3 / AM-4: the add control lists this tab's types, and nothing once the chain holds 64.
+#[test]
+fn the_add_control_offers_this_tabs_types_until_the_chain_holds_64() {
+    let mut app = app(vec![stage(StageType::Preamp); 63]);
+    for (category, member, other) in [
+        (StageCategory::Amp, StageType::Preamp, StageType::Delay),
+        (StageCategory::Effect, StageType::Delay, StageType::Preamp),
+    ] {
+        let types = app.add_choices(category).expect("room for one more");
+        assert!(types.iter().all(|t| t.category() == category), "{types:?}");
+        assert!(
+            types.contains(&member) && !types.contains(&other),
+            "{types:?}"
+        );
+    }
+    app.update(Message::AddStage(StageType::Delay));
+    assert_eq!(app.stages.len(), 64);
+    assert_eq!(app.add_choices(StageCategory::Amp), None);
+    assert_eq!(app.add_choices(StageCategory::Effect), None);
+    app.update(Message::AddStage(StageType::Preamp));
+    assert_eq!(app.stages.len(), 64, "a full chain takes no more");
+}
+
+/// Clicks on a tab's own element, measured from its top, so nothing above the tab moves them.
+#[cfg(feature = "render")]
+mod tab_content {
+    use iced::{Point, Size};
+
+    use super::*;
+    use crate::scenes::render::click_at;
+
+    const PANEL: Size = Size::new(760.0, 400.0);
+    /// On the Collapse All words (AM-1: the row at the top of the tab).
+    const COLLAPSE_ALL: Point = Point::new(80.0, 12.0);
+    /// On the add control (AM-1: the row at the bottom of the tab).
+    const ADD_CONTROL: Point = Point::new(60.0, PANEL.height - 11.0);
+
+    fn toggles_all(messages: &[Message]) -> bool {
+        messages
+            .iter()
+            .any(|m| matches!(m, Message::ToggleAllStagesCollapse))
+    }
+
+    fn chain_full_hint(messages: &[Message]) -> bool {
+        messages.iter().any(|m| {
+            matches!(
+                m,
+                Message::Status(StatusMessage::Hint {
+                    key: HintKey::Named("chain_full"),
+                    ..
+                })
+            )
+        })
+    }
+
+    #[test]
+    fn collapse_all_does_nothing_on_an_empty_tab() {
+        // AM-4: an empty tab disables Collapse All; the tab with a stage keeps it.
+        let app = app(vec![stage(StageType::Delay)]);
+        let empty = click_at(app.view_amp_tab(), PANEL, COLLAPSE_ALL).expect("click");
+        assert!(!toggles_all(&empty), "{empty:?}");
+        let effects = click_at(app.view_effects_tab(), PANEL, COLLAPSE_ALL).expect("click");
+        assert!(toggles_all(&effects), "{effects:?}");
+    }
+
+    #[test]
+    fn a_full_chain_locks_the_add_control_and_says_why() {
+        // AM-4: the look-alike takes no pick; the pointer on it gives `nam_chain_full`.
+        let full = app(vec![stage(StageType::Preamp); DEFAULT_CHAIN_CAPACITY]);
+        let messages = click_at(full.view_amp_tab(), PANEL, ADD_CONTROL).expect("click");
+        assert!(chain_full_hint(&messages), "{messages:?}");
+        assert!(
+            !messages.iter().any(|m| matches!(m, Message::AddStage(_))),
+            "{messages:?}"
+        );
+
+        let room = app(vec![stage(StageType::Preamp)]);
+        let messages = click_at(room.view_amp_tab(), PANEL, ADD_CONTROL).expect("click");
+        assert!(!chain_full_hint(&messages), "{messages:?}");
+    }
 }
 
 fn chain_state(app: &SharedApp<MockBackend>, label: &str) -> minimap::BlockState {
@@ -967,7 +1061,11 @@ fn each_preset_change_marks_edited_and_setting_it_back_clears_it() {
             Message::ToggleStageBypass(1),
             Message::ToggleStageBypass(1),
         ),
-        ("add a stage", Message::AddStage, Message::RemoveStage(3)),
+        (
+            "add a stage",
+            Message::AddStage(StageType::Preamp),
+            Message::RemoveStage(3),
+        ),
         (
             "move a stage",
             Message::MoveStageDown(0),
@@ -1063,7 +1161,7 @@ fn revert_restores_the_stored_state_exactly() {
         preamp_gain(9.0),
         Message::ToggleStageBypass(1),
         Message::MoveStageDown(0),
-        Message::AddStage,
+        Message::AddStage(StageType::Preamp),
         Message::Nam(NamTabMessage::ModelClicked("b".into())),
         Message::IrSelected("other.wav".into()),
         Message::IrGainChanged(0.9),

@@ -31,14 +31,14 @@ pub enum Message {
     TabSelected(Tab),
 
     // App-level messages
-    AddStage,
+    /// Add a stage of this type at the end of its tab's stages (AM-3).
+    AddStage(StageType),
     RemoveStage(usize),
     MoveStageUp(usize),
     MoveStageDown(usize),
     ToggleStageCollapse(usize),
     ToggleAllStagesCollapse,
     ToggleStageBypass(usize),
-    StageTypeSelected(StageType),
     RebuildTick,
     SetStages(Vec<StageConfig>),
 

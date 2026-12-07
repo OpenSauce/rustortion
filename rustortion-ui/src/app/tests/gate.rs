@@ -5,7 +5,7 @@ use rustortion_core::amp::stages::StageMeter;
 use rustortion_core::amp::stages::noise_gate::NoiseGateConfig;
 
 use super::*;
-use crate::components::status_slot::{BarState, HintKey, Shown};
+use crate::components::status_slot::{HintKey, Shown};
 use crate::components::widgets::gate_dot::DotState;
 
 const OPEN: StageMeter = StageMeter {
@@ -50,7 +50,7 @@ fn showing_open(t0: Instant) -> SharedApp<MockBackend> {
 }
 
 fn hint_text(app: &SharedApp<MockBackend>) -> Option<&str> {
-    match app.status.shown(BarState::default())? {
+    match app.status.shown(app.bar_state())? {
         Shown::Hint(text) => Some(text),
         Shown::Line { .. } => None,
     }

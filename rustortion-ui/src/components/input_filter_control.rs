@@ -4,7 +4,9 @@ use iced::widget::text::Wrapping;
 use iced::widget::{checkbox, column, row};
 use iced::{Alignment, Element};
 
-use crate::components::widgets::common::{SliderSpec, dimmed_if, slider_with_value};
+use crate::components::widgets::common::{
+    SliderSpec, dimmed_if, slider_with_value, switchless_rail_unit,
+};
 use crate::messages::Message;
 use crate::theme::{self, ColorTheme, FIELD_HEIGHT, LABEL_COLUMN, ROW_GAP};
 use crate::tr;
@@ -75,9 +77,38 @@ pub fn view<'a>(config: &InputFilterConfig, theme: ColorTheme) -> Element<'a, Me
         .into()
 }
 
+/// Both filters off: the unit is out of the signal path (IN-4).
+pub const fn is_off(config: &InputFilterConfig) -> bool {
+    !config.hp_enabled && !config.lp_enabled
+}
+
+/// The Input Filters rail unit: no power glyph, the two rows as built (IN-4).
+pub fn unit<'a>(config: &InputFilterConfig, theme: ColorTheme) -> Element<'a, Message> {
+    switchless_rail_unit(
+        tr!(input_filters),
+        is_off(config),
+        theme,
+        view(config, theme),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_unit_is_off_only_while_both_filters_are() {
+        // IN-4: accent while either filter is on, grey with a dim title when both are off.
+        let with = |hp_enabled, lp_enabled| InputFilterConfig {
+            hp_enabled,
+            lp_enabled,
+            ..InputFilterConfig::default()
+        };
+        assert!(is_off(&with(false, false)));
+        assert!(!is_off(&with(true, false)));
+        assert!(!is_off(&with(false, true)));
+        assert!(!is_off(&with(true, true)));
+    }
 
     #[test]
     fn cutoffs_reset_to_the_shipped_defaults_whatever_the_current_config() {

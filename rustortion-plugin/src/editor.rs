@@ -37,7 +37,6 @@ use rustortion_ui::handlers::preset_io::PresetIo;
 use rustortion_ui::history::{HistoryHandle, HistoryMark, UNDO_LINE};
 use rustortion_ui::hotkey::HotkeySettings;
 use rustortion_ui::messages::{Message, PresetMessage, StoreOp};
-use rustortion_ui::stages::StageType;
 use rustortion_ui::tabs::Tab;
 use rustortion_ui::theme::ColorTheme;
 
@@ -705,7 +704,6 @@ pub fn startup(
             .active_tab
             .lock()
             .map_or_else(|_| Tab::default(), |t| *t),
-        selected_stage_type: StageType::ALL.first().copied().unwrap_or(StageType::Preamp),
         ir_cabinet_control: ir_cabinet,
         pitch_shift_control: PitchShiftControl::new(pitch),
         preset_handler,
