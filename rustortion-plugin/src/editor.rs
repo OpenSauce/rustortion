@@ -13,9 +13,10 @@ use nice_plug_iced::{
 
 use crate::SharedState;
 use crate::backend::{PluginBackend, gains_match};
+use crate::host_state::shown_ref;
 use crate::params::RustortionParams;
 
-use rustortion_core::preset::{InputFilterConfig, Preset};
+use rustortion_core::preset::InputFilterConfig;
 use rustortion_ui::app::{SharedApp, UpdateResult};
 use rustortion_ui::backend::ParamBackend;
 use rustortion_ui::components::ir_cabinet_control::IrCabinetControl;
@@ -222,10 +223,10 @@ pub fn startup(
     // this window outlives that cycle. `PluginBackend` resolves each of them
     // from `SharedState` per call instead; `host_sync` follows later changes.
 
-    // The chain that plays and its revision in one read, then the preset index: a load
+    // The chain, current preset and revision in one read, then the preset index: a load
     // landing in between moves the counters, and the next sync catches it.
     let generation = params.chain_state.generation();
-    let (stored_stages, revision) = params.chain_state.get_with_revision();
+    let view = params.chain_state.snapshot();
     let restored_preset_idx = params.preset_idx.value();
 
     // Read the live IR parameters. These are what `process()` actually runs on —
@@ -238,8 +239,9 @@ pub fn startup(
 
     let available_irs = backend.get_available_irs();
 
-    let factory_presets = crate::factory::load_factory_presets();
-    let mut preset_handler = PresetHandler::new_from_presets(factory_presets);
+    // The list `load_resources` uses too; built here if the editor opens first.
+    let presets = shared_state.presets();
+    let mut preset_handler = PresetHandler::new_from_presets(presets.display_presets());
 
     // Seeded from the params rather than `default()`: the NAM tab renders the IR
     // state as a coloured verdict about the signal chain, so a stale `false` here
@@ -249,32 +251,23 @@ pub fn startup(
     let mut ir_cabinet = IrCabinetControl::new(ir_bypassed, ir_gain);
     ir_cabinet.set_available_irs(available_irs);
 
-    // Determine which preset to load on editor open.
-    // If DAW restored a saved preset index, use that; otherwise use the first preset.
-    #[allow(clippy::cast_sign_loss)]
-    let initial_preset_name = if restored_preset_idx >= 0 {
-        let idx = restored_preset_idx as usize;
-        preset_handler.get_available_presets().get(idx).cloned()
-    } else {
-        preset_handler.get_available_presets().first().cloned()
-    };
-
-    let initial_preset = initial_preset_name
-        .as_ref()
-        .and_then(|name| preset_handler.get_preset_by_name(name))
-        .cloned();
+    // The preset the restore rules say plays (chainless) or was picked (chained). With
+    // none, the handler keeps its first entry selected.
+    let shown = view.shown_preset(restored_preset_idx, presets);
 
     // Show the IR the engine is running. `set_available_irs` picked the first one.
-    let preset_ir = initial_preset.as_ref().and_then(|p| p.ir_name.clone());
+    let preset_ir = shown.as_ref().and_then(|c| c.preset.ir_name.clone());
     ir_cabinet.set_selected_ir(params.saved_ir_or(preset_ir));
 
     // Select the preset for display only; `Select` would load it again.
-    if let Some(name) = &initial_preset_name {
-        preset_handler.load_preset_by_name(name);
+    if let Some(current) = &shown {
+        preset_handler.load_preset_by_name(&current.preset_ref.name);
     }
 
-    let stages = stored_stages
-        .or_else(|| initial_preset.map(|p| p.stages))
+    let revision = view.revision;
+    let stages = view
+        .stages
+        .or_else(|| shown.map(|c| c.preset.stages))
         .unwrap_or_default();
 
     // What the engine was last sent; the params differ on a chainless instance,
@@ -316,14 +309,6 @@ pub fn startup(
     }
 }
 
-/// The preset at `idx` in the editor's list.
-fn preset_at(handler: &PresetHandler, idx: i32) -> Option<Preset> {
-    let name = handler
-        .get_available_presets()
-        .get(usize::try_from(idx).ok()?)?;
-    handler.get_preset_by_name(name).cloned()
-}
-
 /// Input filters equal up to the host's cutoff rounding.
 fn filters_match(a: &InputFilterConfig, b: &InputFilterConfig) -> bool {
     a.hp_enabled == b.hp_enabled
@@ -345,17 +330,17 @@ pub fn host_sync(app: &mut SharedApp<PluginBackend>, now: Instant) {
         .backend
         .view_is_stale(generation, params.chain_state.revision())
     {
-        let (chain, revision) = params.chain_state.get_with_revision();
-        let preset = preset_at(&app.preset_handler, params.preset_idx.value());
-        let preset_ir = preset.as_ref().and_then(|p| p.ir_name.clone());
+        let view = params.chain_state.snapshot();
+        let shown = view.shown_preset(params.preset_idx.value(), shared.presets());
+        let preset_ir = shown.as_ref().and_then(|c| c.preset.ir_name.clone());
         app.show_stages(
-            chain
-                .or_else(|| preset.map(|p| p.stages))
+            view.stages
+                .or_else(|| shown.map(|c| c.preset.stages))
                 .unwrap_or_default(),
         );
         app.ir_cabinet_control
             .set_selected_ir(params.saved_ir_or(preset_ir));
-        app.backend.adopt_view(generation, revision);
+        app.backend.adopt_view(generation, view.revision);
     }
 
     let pending = app.backend.pending_writes(now);
@@ -367,12 +352,20 @@ pub fn host_sync(app: &mut SharedApp<PluginBackend>, now: Instant) {
     if !pending.ir_bypass && bypassed != app.ir_cabinet_control.is_bypassed() {
         app.ir_cabinet_control.set_bypassed(bypassed);
     }
-    let idx = params.preset_idx.value();
-    if !pending.preset_idx
-        && usize::try_from(idx).ok() != app.preset_handler.selected_preset_index()
-        && let Some(preset) = preset_at(&app.preset_handler, idx)
-    {
-        app.preset_handler.load_preset_by_name(&preset.name);
+    // Selected by identity, not by index. Read after `pending_writes` released the sync lock.
+    if !pending.preset_idx {
+        let (identity, chained) = params.chain_state.identity();
+        let target = shown_ref(
+            identity.as_ref().map(|(r, i)| (r, *i)),
+            chained,
+            params.preset_idx.value(),
+            shared.presets(),
+        );
+        if let Some(target) = target
+            && app.preset_handler.selected_preset_name() != Some(target.name.as_str())
+        {
+            app.preset_handler.load_preset_by_name(&target.name);
+        }
     }
     // What the engine was last sent; nothing to follow while it is deactivated.
     if let Some(pitch) = shared.applied_pitch()

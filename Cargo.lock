@@ -3922,6 +3922,7 @@ dependencies = [
  "rust-embed",
  "rustortion-core",
  "rustortion-ui",
+ "serde",
  "serde_json",
  "tracing-subscriber",
 ]

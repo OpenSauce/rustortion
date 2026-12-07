@@ -1,30 +1,105 @@
+use crate::host_state::CurrentPreset;
 use rust_embed::RustEmbed;
-use rustortion_core::preset::Preset;
-
-#[derive(RustEmbed)]
-#[folder = "../presets/"]
-#[include = "*.json"]
-struct FactoryPresets;
+use rustortion_core::preset::{Preset, PresetEntry, PresetRef};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(RustEmbed)]
 #[folder = "../impulse_responses/"]
 #[include = "*.wav"]
 struct FactoryIrs;
 
-/// Parse all embedded factory presets, sorted by name.
-pub fn load_factory_presets() -> Vec<Preset> {
-    let mut presets: Vec<Preset> = FactoryPresets::iter()
-        .filter_map(|filename| {
-            let file = FactoryPresets::get(&filename)?;
-            let json = std::str::from_utf8(file.data.as_ref()).ok()?;
-            let preset: Preset = serde_json::from_str(json)
-                .inspect_err(|e| log::warn!("Failed to parse factory preset {filename}: {e}"))
-                .ok()?;
-            Some(preset)
+/// The plugin's preset list: host order (a position is a `preset_idx` value) plus a
+/// display order by name. Immutable once built.
+#[derive(Debug, Default)]
+pub struct PluginPresets {
+    entries: Vec<PresetEntry>,
+    /// Host indices sorted by name.
+    display: Vec<usize>,
+}
+
+impl PluginPresets {
+    /// A list over `entries` in host order.
+    pub fn new(entries: Vec<PresetEntry>) -> Self {
+        let mut display: Vec<usize> = (0..entries.len()).collect();
+        display.sort_by(|&a, &b| entries[a].preset.name.cmp(&entries[b].preset.name));
+        Self { entries, display }
+    }
+
+    /// Factory presets in host order.
+    pub fn factory(presets: Vec<Preset>) -> Self {
+        Self::new(
+            presets
+                .into_iter()
+                .map(|preset| PresetEntry {
+                    preset_ref: PresetRef::factory(preset.name.clone()),
+                    preset,
+                })
+                .collect(),
+        )
+    }
+
+    pub const fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn entries(&self) -> &[PresetEntry] {
+        &self.entries
+    }
+
+    /// The entry a `preset_idx` value selects.
+    pub fn at_host(&self, idx: i32) -> Option<&PresetEntry> {
+        self.entries.get(usize::try_from(idx).ok()?)
+    }
+
+    pub fn host_index(&self, preset_ref: &PresetRef) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|e| &e.preset_ref == preset_ref)
+    }
+
+    /// The host index and entry shown at `display_idx` in the editor's list.
+    pub fn by_display(&self, display_idx: usize) -> Option<(usize, &PresetEntry)> {
+        let host = *self.display.get(display_idx)?;
+        Some((host, &self.entries[host]))
+    }
+
+    /// The presets in display order, for the editor's `PresetHandler`.
+    pub fn display_presets(&self) -> Vec<Preset> {
+        self.display
+            .iter()
+            .map(|&i| self.entries[i].preset.clone())
+            .collect()
+    }
+
+    /// The preset at `idx` as a snapshot paired with that index.
+    pub fn current_at(&self, idx: i32) -> Option<CurrentPreset> {
+        let entry = self.at_host(idx)?;
+        Some(CurrentPreset {
+            preset_ref: entry.preset_ref.clone(),
+            host_idx: idx,
+            preset: entry.preset.clone(),
         })
-        .collect();
-    presets.sort_by(|a, b| a.name.cmp(&b.name));
-    presets
+    }
+}
+
+static PRESETS: OnceLock<PluginPresets> = OnceLock::new();
+
+/// Length of [`plugin_presets`], set when it is built. `process()` bounds `preset_idx` by it.
+pub static PRESET_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// The process-global preset list (the core factory manifest), built on first use.
+/// Parses JSON: call off the audio thread (activation, editor open).
+pub fn plugin_presets() -> &'static PluginPresets {
+    PRESETS.get_or_init(|| {
+        let presets = rustortion_core::preset::load_factory_presets().unwrap_or_else(|e| {
+            log::error!("Factory presets failed to load: {e:#}");
+            Vec::new()
+        });
+        let list = PluginPresets::factory(presets);
+        PRESET_COUNT.store(list.len(), Ordering::Release);
+        list
+    })
 }
 
 /// List all embedded IR names (relative paths with `/` separators).
@@ -41,75 +116,86 @@ pub fn get_factory_ir(name: &str) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FactoryIrs, FactoryPresets, factory_ir_names, load_factory_presets};
-    use rustortion_core::preset::Preset;
+    use super::{FactoryIrs, PRESET_COUNT, PluginPresets, factory_ir_names, plugin_presets};
+    use rustortion_core::preset::{Preset, PresetRef};
+    use std::sync::atomic::Ordering;
 
-    /// `load_factory_presets` deliberately drops presets it cannot parse, so a
-    /// serde rename in `StageConfig` would silently ship a smaller preset list
-    /// instead of failing the build. This asserts on the raw embed so that
-    /// schema drift is a loud test failure.
-    #[test]
-    fn every_embedded_preset_parses() {
-        let mut failures = Vec::new();
+    /// The shipped manifest by preset name (core `FACTORY_MANIFEST`), in host order.
+    const MANIFEST_NAMES: [&str; 12] = [
+        "Bitey",
+        "Clean",
+        "Clean Eb",
+        "Clean Overdrive",
+        "Crunch",
+        "Djent",
+        "Djent Eb",
+        "Funky Bass",
+        "High Gain",
+        "NAM Starter",
+        "Petrucci",
+        "Sabbath",
+    ];
 
-        for filename in FactoryPresets::iter() {
-            let Some(file) = FactoryPresets::get(&filename) else {
-                failures.push(format!("{filename}: embedded but not retrievable"));
-                continue;
-            };
-
-            let json = match std::str::from_utf8(file.data.as_ref()) {
-                Ok(json) => json,
-                Err(e) => {
-                    failures.push(format!("{filename}: not valid UTF-8: {e}"));
-                    continue;
-                }
-            };
-
-            if let Err(e) = serde_json::from_str::<Preset>(json) {
-                failures.push(format!("{filename}: {e}"));
-            }
+    fn named(name: &str) -> Preset {
+        Preset {
+            name: name.to_owned(),
+            ..Preset::default()
         }
-
-        assert!(
-            failures.is_empty(),
-            "embedded factory presets failed to parse:\n  {}",
-            failures.join("\n  ")
-        );
-    }
-
-    /// Guards the `#[folder = "../presets/"]` path. If the embed matched
-    /// nothing, every other assertion here would vacuously pass.
-    #[test]
-    fn factory_presets_are_not_empty() {
-        assert!(
-            FactoryPresets::iter().next().is_some(),
-            "no presets embedded — check the RustEmbed folder path"
-        );
-        assert!(
-            !load_factory_presets().is_empty(),
-            "presets are embedded but none survived parsing"
-        );
     }
 
     #[test]
-    fn factory_presets_are_sorted_and_uniquely_named() {
-        let presets = load_factory_presets();
-        let names: Vec<&str> = presets.iter().map(|p| p.name.as_str()).collect();
+    fn plugin_list_is_manifest_order() {
+        let list = plugin_presets();
+        let names: Vec<&str> = list
+            .entries()
+            .iter()
+            .map(|e| e.preset.name.as_str())
+            .collect();
+        // Exactly the manifest: no user preset from `presets/` (the old embed took the folder).
+        assert_eq!(names, MANIFEST_NAMES);
+        for entry in list.entries() {
+            assert_eq!(entry.preset_ref, PresetRef::factory(&entry.preset.name));
+        }
+    }
 
-        let mut sorted = names.clone();
-        sorted.sort_unstable();
-        assert_eq!(
-            names, sorted,
-            "load_factory_presets must return sorted names"
-        );
+    #[test]
+    fn count_matches_list_after_init() {
+        let list = plugin_presets();
+        assert_eq!(PRESET_COUNT.load(Ordering::Acquire), list.len());
+        assert_eq!(PRESET_COUNT.load(Ordering::Acquire), 12);
+    }
 
-        let mut deduped = sorted.clone();
-        deduped.dedup();
-        assert_eq!(
-            sorted, deduped,
-            "duplicate factory preset names — the GUI selects presets by name"
-        );
+    #[test]
+    fn display_order_is_by_name() {
+        let list = PluginPresets::factory(vec![named("Zed"), named("Alpha"), named("Mid")]);
+        let shown: Vec<String> = list.display_presets().into_iter().map(|p| p.name).collect();
+        assert_eq!(shown, ["Alpha", "Mid", "Zed"]);
+        let (host, entry) = list.by_display(0).unwrap();
+        assert_eq!((host, entry.preset.name.as_str()), (1, "Alpha"));
+        assert_eq!(list.by_display(2).map(|(h, _)| h), Some(0));
+        assert!(list.by_display(3).is_none());
+        assert_eq!(list.host_index(&PresetRef::factory("Mid")), Some(2));
+        assert_eq!(list.at_host(0).map(|e| e.preset.name.as_str()), Some("Zed"));
+        assert!(list.at_host(-1).is_none());
+        assert!(list.at_host(3).is_none());
+
+        // The factory names are unique and already sorted, so there display = host order.
+        let factory: Vec<String> = plugin_presets()
+            .display_presets()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(factory, MANIFEST_NAMES);
+    }
+
+    #[test]
+    fn current_at_pairs_the_preset_with_its_index() {
+        let current = plugin_presets().current_at(4).unwrap();
+        assert_eq!(current.preset_ref, PresetRef::factory("Crunch"));
+        assert_eq!(current.host_idx, 4);
+        assert_eq!(current.preset.name, "Crunch");
+        assert!(plugin_presets().current_at(12).is_none());
+        assert!(plugin_presets().current_at(-1).is_none());
     }
 
     /// Narrowing the shipped IR set must not orphan a preset. A missing IR
@@ -120,9 +206,11 @@ mod tests {
     #[test]
     fn every_preset_ir_is_embedded() {
         let embedded = factory_ir_names();
-        let presets = load_factory_presets();
-
-        let referenced: Vec<String> = presets.iter().filter_map(|p| p.ir_name.clone()).collect();
+        let referenced: Vec<String> = plugin_presets()
+            .entries()
+            .iter()
+            .filter_map(|e| e.preset.ir_name.clone())
+            .collect();
 
         // Renaming `ir_name` would deserialize to None everywhere without
         // erroring, leaving the check below iterating nothing.
