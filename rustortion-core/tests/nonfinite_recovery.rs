@@ -218,8 +218,8 @@ fn nan_inside_the_chain_does_not_silence_the_engine() {
     assert_recovered(&levels, reference, "chain NaN");
 }
 
-/// The pitch shifter drops NaN bins, so a chain NaN never reaches the master
-/// bus behind it; the guard after the chain has to catch it.
+/// With pitch shift on (now before the chain), a chain NaN is still caught by
+/// the guard after the chain.
 #[test]
 fn nan_inside_the_chain_recovers_with_pitch_shift_on() {
     // Long enough to fill the shifter's 2048-frame latency before measuring.
@@ -325,7 +325,7 @@ fn cab_engine(chain: AmplifierChain) -> (Engine, EngineHandle, RtDropReceiver, f
     (engine, handle, rx, reference)
 }
 
-/// The master-bus guard is the only one behind the pitch shifter and the cab.
+/// The master-bus guard is the only one behind the cab.
 /// A huge but finite chain output passes the post-chain guard and overflows in the cab.
 #[test]
 fn overflow_in_the_cab_is_caught_on_the_master_bus() {
