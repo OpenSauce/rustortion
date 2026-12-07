@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rustortion::desktop_entry::{data_home_from, install, uninstall};
+use rustortion::desktop_entry::{data_home_from, install, refresh_plan, uninstall};
 
 const ID: &str = "io.github.opensauce.rustortion";
 const SIZES: [u32; 8] = [16, 24, 32, 48, 64, 128, 256, 512];
@@ -226,4 +226,58 @@ fn data_home_follows_xdg_then_falls_back_to_local_share() {
         Some(PathBuf::from("/home/u/.local/share"))
     );
     assert_eq!(data_home_from(None, None), None);
+    // HOME gets the same treatment: never resolve against the current directory.
+    assert_eq!(data_home_from(None, os("")), None);
+    assert_eq!(data_home_from(None, os("rel")), None);
+    assert_eq!(data_home_from(os("rel/dir"), os("rel")), None);
+}
+
+fn plan_tools(data_home: &Path) -> Vec<&'static str> {
+    refresh_plan(data_home)
+        .into_iter()
+        .map(|(tool, _)| tool)
+        .collect()
+}
+
+#[test]
+fn icon_cache_is_refreshed_only_if_it_already_exists() {
+    let home = temp_data_home();
+    install(
+        home.path(),
+        Path::new("/opt/r/rustortion"),
+        Path::new("/opt/r"),
+    )
+    .unwrap();
+    // A user hicolor dir normally has no cache; creating one would leave it stale for others.
+    assert_eq!(
+        plan_tools(home.path()),
+        ["update-desktop-database", "kbuildsycoca6"]
+    );
+
+    let cache = home.path().join("icons/hicolor/icon-theme.cache");
+    fs::write(&cache, b"cache").unwrap();
+    let plan = refresh_plan(home.path());
+    let (_, args) = plan
+        .iter()
+        .find(|(tool, _)| *tool == "gtk-update-icon-cache")
+        .expect("an existing cache is kept fresh");
+    assert_eq!(
+        args.last().map(PathBuf::from),
+        Some(home.path().join("icons/hicolor"))
+    );
+}
+
+#[test]
+fn placeholders_inside_substituted_values_are_left_alone() {
+    let home = temp_data_home();
+    install(
+        home.path(),
+        Path::new("/opt/@PATH@/rustortion"),
+        Path::new("/opt/@EXEC@"),
+    )
+    .unwrap();
+    let entry = fs::read_to_string(home.path().join(format!("applications/{ID}.desktop"))).unwrap();
+    let lines: Vec<&str> = entry.lines().collect();
+    assert!(lines.contains(&"Exec=/opt/@PATH@/rustortion"), "{entry}");
+    assert!(lines.contains(&"Path=/opt/@EXEC@"), "{entry}");
 }

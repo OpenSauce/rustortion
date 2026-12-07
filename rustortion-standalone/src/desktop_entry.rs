@@ -35,18 +35,19 @@ pub struct Report {
     pub unchanged: Vec<PathBuf>,
 }
 
-/// `$XDG_DATA_HOME`, or `$HOME/.local/share` when it is unset, empty or relative.
+/// `$XDG_DATA_HOME`, else `$HOME/.local/share`; empty or relative values are ignored (XDG spec).
 pub fn data_home_from(xdg_data_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    let absolute = |p: OsString| Some(PathBuf::from(p)).filter(|p| p.is_absolute());
     xdg_data_home
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| home.map(|h| PathBuf::from(h).join(".local/share")))
+        .and_then(absolute)
+        .or_else(|| home.and_then(absolute).map(|h| h.join(".local/share")))
 }
 
 /// The current user's data home, from the environment.
 pub fn data_home() -> Result<PathBuf> {
-    data_home_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
-        .ok_or_else(|| anyhow!("neither XDG_DATA_HOME nor HOME is set"))
+    data_home_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME")).ok_or_else(|| {
+        anyhow!("neither XDG_DATA_HOME nor HOME is an absolute path; nothing was written")
+    })
 }
 
 fn desktop_path() -> PathBuf {
@@ -55,9 +56,16 @@ fn desktop_path() -> PathBuf {
 
 /// Every installed file relative to the data home, with its contents.
 fn files(exe: &Path, cwd: &Path) -> Result<Vec<(PathBuf, Cow<'static, [u8]>)>> {
-    let entry = DESKTOP_TEMPLATE
-        .replace("@EXEC@", &exec_value(exe)?)
-        .replace("@PATH@", &string_value(utf8(cwd)?));
+    // One pass per line, so a placeholder inside a substituted value stays literal.
+    let (exec, path) = (exec_value(exe)?, string_value(utf8(cwd)?));
+    let entry: String = DESKTOP_TEMPLATE
+        .lines()
+        .map(|line| match line {
+            "Exec=@EXEC@" => format!("Exec={exec}\n"),
+            "Path=@PATH@" => format!("Path={path}\n"),
+            _ => format!("{line}\n"),
+        })
+        .collect();
     let mut files = vec![(desktop_path(), Cow::Owned(entry.into_bytes()))];
     for (n, png) in ICON_PNGS {
         let path = format!("icons/hicolor/{n}x{n}/apps/{APP_ID}.png");
@@ -101,21 +109,25 @@ pub fn uninstall(data_home: &Path) -> Result<Report> {
     Ok(report)
 }
 
+/// The cache-refresh commands `refresh_caches` would run, as `(tool, args)`.
+pub fn refresh_plan(data_home: &Path) -> Vec<(&'static str, Vec<OsString>)> {
+    let apps = data_home.join("applications");
+    let hicolor = data_home.join("icons/hicolor");
+    let mut plan = vec![("update-desktop-database", vec![apps.into_os_string()])];
+    // Only keep an existing cache fresh: creating one leaves it stale for apps that never refresh it.
+    // -t: a user hicolor dir usually has no index.theme.
+    if hicolor.join("icon-theme.cache").is_file() {
+        let args = vec!["-f".into(), "-t".into(), hicolor.into_os_string()];
+        plan.push(("gtk-update-icon-cache", args));
+    }
+    plan.push(("kbuildsycoca6", vec![]));
+    plan
+}
+
 /// Refreshes the desktop and icon caches with whichever tools exist, ignoring failures.
 /// Returns the names of the tools that ran successfully.
 pub fn refresh_caches(data_home: &Path) -> Vec<&'static str> {
-    let apps = data_home.join("applications");
-    let hicolor = data_home.join("icons/hicolor");
-    let tools: [(&'static str, Vec<&std::ffi::OsStr>); 3] = [
-        ("update-desktop-database", vec![apps.as_os_str()]),
-        // -t: a user hicolor dir usually has no index.theme.
-        (
-            "gtk-update-icon-cache",
-            vec!["-f".as_ref(), "-t".as_ref(), hicolor.as_os_str()],
-        ),
-        ("kbuildsycoca6", vec![]),
-    ];
-    tools
+    refresh_plan(data_home)
         .into_iter()
         .filter(|(tool, args)| {
             Command::new(tool)
