@@ -14,6 +14,7 @@ use crate::audio::rt_drop::RtDropHandle;
 use crate::audio::samplers::Samplers;
 use crate::ir::cabinet::IrCabinet;
 use crate::ir::convolver::Convolver;
+use crate::math::MulAdd;
 use crate::metronome::Metronome;
 use crate::tuner::Tuner;
 
@@ -68,6 +69,109 @@ fn reverb_tail_seconds(room_size: f32, mix: f32) -> f32 {
         .clamp(0.0, 1.0)
         .mul_add(REVERB_SCALE_ROOM, REVERB_OFFSET_ROOM);
     REVERB_LONGEST_COMB_SECONDS * TAIL_FLOOR.log(feedback)
+}
+
+/// Input/output trim range in dB (design SG-6).
+pub const TRIM_MIN_DB: f32 = -30.0;
+pub const TRIM_MAX_DB: f32 = 12.0;
+/// The same range as linear gain, 10^(-30/20) and 10^(12/20): the one clamp both threads use.
+pub const TRIM_MIN_LIN: f32 = 0.031_622_78;
+pub const TRIM_MAX_LIN: f32 = 3.981_072;
+
+/// Trim ramp length in host frames: 50 ms at 48 kHz (the engine is not told its rate).
+const TRIM_RAMP_FRAMES: u32 = 2400;
+
+/// A trim in dB as a clamped linear gain; `None` for NaN/±inf. Off the RT thread.
+#[must_use]
+pub fn trim_db_to_lin(db: f32) -> Option<f32> {
+    db.is_finite()
+        .then(|| crate::amp::stages::common::db_to_lin(db).clamp(TRIM_MIN_LIN, TRIM_MAX_LIN))
+}
+
+/// A trim in dB clamped to the range; NaN/±inf read as 0 dB.
+#[must_use]
+pub const fn clamp_trim_db(db: f32) -> f32 {
+    if db.is_finite() {
+        db.clamp(TRIM_MIN_DB, TRIM_MAX_DB)
+    } else {
+        0.0
+    }
+}
+
+/// Smoothed gain: a linear ramp in amplitude over [`TRIM_RAMP_FRAMES`] after each retarget.
+#[derive(Debug, Clone, Copy)]
+struct GainRamp {
+    /// Gain applied to the last frame.
+    current: f32,
+    start: f32,
+    target: f32,
+    step: f32,
+    /// Frames into the ramp; the gain is `start + step * done`, so block splits cannot drift it.
+    done: u32,
+    remaining: u32,
+}
+
+impl GainRamp {
+    const fn unity() -> Self {
+        Self {
+            current: 1.0,
+            start: 1.0,
+            target: 1.0,
+            step: 0.0,
+            done: 0,
+            remaining: 0,
+        }
+    }
+
+    const fn snap(&mut self, gain: f32) {
+        self.current = gain;
+        self.start = gain;
+        self.target = gain;
+        self.step = 0.0;
+        self.done = 0;
+        self.remaining = 0;
+    }
+
+    fn retarget(&mut self, gain: f32) {
+        if gain == self.current {
+            self.snap(gain);
+            return;
+        }
+        self.start = self.current;
+        self.target = gain;
+        self.step = (gain - self.current) / TRIM_RAMP_FRAMES as f32;
+        self.done = 0;
+        self.remaining = TRIM_RAMP_FRAMES;
+    }
+
+    /// Multiply `buf` by the gain in place. Returns true if a sample overflowed and was zeroed.
+    #[inline]
+    fn apply(&mut self, buf: &mut [f32]) -> bool {
+        if self.remaining == 0 && self.current == 1.0 {
+            return false;
+        }
+        let entry = self.current;
+        let ramp_len = (self.remaining as usize).min(buf.len());
+        let (head, tail) = buf.split_at_mut(ramp_len);
+        for s in head {
+            self.done += 1;
+            self.remaining -= 1;
+            self.current = if self.remaining == 0 {
+                self.target
+            } else {
+                self.step.madd(self.done as f32, self.start)
+            };
+            *s *= self.current;
+        }
+        if self.current != 1.0 {
+            let g = self.current;
+            for s in tail {
+                *s *= g;
+            }
+        }
+        // The input is finite, so only a gain above unity can overflow it.
+        entry.max(self.current) > 1.0 && replace_nonfinite(buf)
+    }
 }
 
 /// Replace every non-finite sample with silence; true if any were found.
@@ -128,6 +232,10 @@ pub enum EngineMessage {
     SetPitchShift(Option<Box<PitchShifter>>),
     SetStageBypassed(usize, bool),
     SetSamplers(Box<Samplers>),
+    /// Input trim as linear gain; non-finite is ignored, the rest clamped to the trim range.
+    SetInputTrim(f32),
+    /// Output trim as linear gain; same rule as [`EngineMessage::SetInputTrim`].
+    SetOutputTrim(f32),
 }
 
 pub struct Engine {
@@ -145,8 +253,12 @@ pub struct Engine {
     tuner: Option<Tuner>,
     recorder: Option<Box<Recorder>>,
     peak_meter: Option<PeakMeter>,
-    /// Raw input level, measured before the tuner and the input filters. Standalone only.
+    /// Input level after the input trim, before the pitch shifter and the filters. Standalone only.
     input_meter: Option<PeakMeter>,
+    /// After the tuner's tap, before the input meter. Unity (untouched) in the plugin.
+    input_trim: GainRamp,
+    /// The last gain, before the output meter and the recorder. Unity in the plugin.
+    output_trim: GainRamp,
     metronome: Option<Metronome>,
     pitch_shifter: Option<Box<PitchShifter>>,
     input_highpass: Option<Box<dyn Stage>>,
@@ -167,8 +279,8 @@ pub struct Engine {
     /// Latch for `fast_path_event`, so it is recorded once and not once per
     /// block if the event goes unread.
     fast_path_reported: bool,
-    /// Set when a non-finite sample was replaced: at the input, after the chain
-    /// (incl. before each downsample) or on the master bus.
+    /// Set when a non-finite sample was replaced: at the input, after either trim
+    /// (an overflow at +12 dB), after the chain (incl. before each downsample) or on the master bus.
     /// Sticky until read via [`Engine::take_nonfinite_seen`]; the RT thread
     /// only ever sets a `bool` here, reporting happens off the audio thread.
     nonfinite_seen: bool,
@@ -206,6 +318,8 @@ impl Engine {
             recorder: None,
             peak_meter: Some(peak_meter),
             input_meter: Some(input_meter),
+            input_trim: GainRamp::unity(),
+            output_trim: GainRamp::unity(),
             metronome: Some(metronome),
             pitch_shifter: None,
             input_highpass: None,
@@ -257,6 +371,8 @@ impl Engine {
             recorder: None,
             peak_meter: None,
             input_meter: None,
+            input_trim: GainRamp::unity(),
+            output_trim: GainRamp::unity(),
             metronome: None,
             pitch_shifter: None,
             input_highpass: None,
@@ -297,15 +413,20 @@ impl Engine {
         // A bad host/driver sample must never reach a meter, the tuner, a filter or a stage.
         self.nonfinite_seen |= replace_nonfinite(output);
 
+        // The tuner taps the untrimmed input, so a low input trim cannot make it deaf.
+        let tuner_on = self.tuner.as_ref().is_some_and(Tuner::is_enabled);
+        if tuner_on && let Some(ref mut tuner) = self.tuner {
+            tuner.process(output);
+        }
+
+        self.nonfinite_seen |= self.input_trim.apply(output);
+
         // Before the tuner's early return, so the input keeps metering while the tuner mutes.
         if let Some(ref mut input_meter) = self.input_meter {
             input_meter.process(output);
         }
 
-        if let Some(ref mut tuner) = self.tuner
-            && tuner.is_enabled()
-        {
-            tuner.process(output);
+        if tuner_on {
             output.fill(0.0);
             return Ok(());
         }
@@ -331,6 +452,8 @@ impl Engine {
         }
 
         self.guard_nonfinite(output);
+
+        self.nonfinite_seen |= self.output_trim.apply(output);
 
         if let Some(ref mut peak_meter) = self.peak_meter {
             peak_meter.process(output);
@@ -367,6 +490,7 @@ impl Engine {
     /// allocates. `tests/no_alloc.rs::reset` enforces this.
     ///
     /// The output and input meters drop their held peak and read silence (-100 dB).
+    /// A trim still ramping lands on its target at once (the setting does not change).
     ///
     /// Deliberately left alone: the reported latency (nothing here changes it,
     /// and the audio thread cannot re-report it anyway); the tuner, metronome
@@ -375,6 +499,8 @@ impl Engine {
     /// fields), which describe the session rather than the audio.
     pub fn reset(&mut self) {
         self.reset_signal_path();
+        self.input_trim.snap(self.input_trim.target);
+        self.output_trim.snap(self.output_trim.target);
 
         if let Some(ref mut meter) = self.peak_meter {
             meter.reset();
@@ -405,7 +531,7 @@ impl Engine {
         }
     }
 
-    /// Readout of the raw input level (before the tuner and the input filters).
+    /// Readout of the input level after the input trim (the tuner taps before it).
     /// `None` for the plugin engine, which meters in its own `process()`.
     pub fn input_meter_handle(&self) -> Option<PeakMeterHandle> {
         self.input_meter.as_ref().map(PeakMeter::handle)
@@ -445,6 +571,21 @@ impl Engine {
     /// Engage the oversampling FIFO before any block; allocation-free and idempotent.
     pub fn engage_fifo(&mut self) {
         self.samplers.engage_fifo();
+    }
+
+    /// Set both trims at once, no ramp: for start-up, before the first block. Non-finite keeps the old value.
+    pub fn set_trims_db(&mut self, input_db: f32, output_db: f32) {
+        if let Some(g) = trim_db_to_lin(input_db) {
+            self.input_trim.snap(g);
+        }
+        if let Some(g) = trim_db_to_lin(output_db) {
+            self.output_trim.snap(g);
+        }
+    }
+
+    /// The `(input, output)` trim targets as linear gain.
+    pub const fn trim_gains(&self) -> (f32, f32) {
+        (self.input_trim.target, self.output_trim.target)
     }
 
     /// Oversampling factor of the samplers currently installed (not of any queued swap).
@@ -800,6 +941,19 @@ impl Engine {
                     let old = std::mem::replace(&mut self.samplers, new_samplers);
                     self.rt_drop.retire(old);
                 }
+                // Like `SetIrGain`: a bad value keeps the old gain and is not counted as refused.
+                EngineMessage::SetInputTrim(gain) => {
+                    if gain.is_finite() {
+                        self.input_trim
+                            .retarget(gain.clamp(TRIM_MIN_LIN, TRIM_MAX_LIN));
+                    }
+                }
+                EngineMessage::SetOutputTrim(gain) => {
+                    if gain.is_finite() {
+                        self.output_trim
+                            .retarget(gain.clamp(TRIM_MIN_LIN, TRIM_MAX_LIN));
+                    }
+                }
             }
         }
 
@@ -963,6 +1117,20 @@ impl EngineHandle {
 
     pub fn set_samplers(&self, samplers: Samplers) {
         self.send(EngineMessage::SetSamplers(Box::new(samplers)));
+    }
+
+    /// Ramp the input trim to `db`, clamped to the trim range; NaN/±inf is dropped here.
+    pub fn set_input_trim_db(&self, db: f32) {
+        if let Some(gain) = trim_db_to_lin(db) {
+            self.send(EngineMessage::SetInputTrim(gain));
+        }
+    }
+
+    /// Ramp the output trim to `db`, clamped to the trim range; NaN/±inf is dropped here.
+    pub fn set_output_trim_db(&self, db: f32) {
+        if let Some(gain) = trim_db_to_lin(db) {
+            self.send(EngineMessage::SetOutputTrim(gain));
+        }
     }
 }
 
@@ -1257,6 +1425,362 @@ mod tests {
                 expected,
                 "{factor}x, {semitones} st"
             );
+        }
+    }
+
+    // ---- Input/output trims (RL-3j1). Expected levels are dB arithmetic, never the code's constants.
+
+    /// 10^(db/20) in f64, independent of `db_to_lin`.
+    fn lin(db: f64) -> f64 {
+        10f64.powf(db / 20.0)
+    }
+
+    /// A phase-continuous sine starting at frame `start`.
+    fn sine_at(amplitude: f32, freq: f32, start: usize, len: usize) -> Vec<f32> {
+        (start..start + len)
+            .map(|n| amplitude * (std::f32::consts::TAU * freq * n as f32 / SR as f32).sin())
+            .collect()
+    }
+
+    #[test]
+    fn trim_bounds_match_the_db_range() {
+        // SG-6: -30 ... +12 dB.
+        assert!((f64::from(TRIM_MIN_LIN) / lin(-30.0) - 1.0).abs() < 1e-6);
+        assert!((f64::from(TRIM_MAX_LIN) / lin(12.0) - 1.0).abs() < 1e-6);
+        assert_eq!(TRIM_MIN_DB, -30.0);
+        assert_eq!(TRIM_MAX_DB, 12.0);
+    }
+
+    #[test]
+    fn input_trim_moves_the_input_meter_and_the_output() {
+        let (mut engine, _, output_meter) = standalone_engine();
+        let input_meter = engine.input_meter_handle().unwrap();
+        engine.set_trims_db(-12.0, 0.0);
+
+        let mut output = vec![0.0; BLOCK];
+        engine
+            .process(&sine_block(MINUS_6_DBFS), &mut output)
+            .unwrap();
+
+        assert_db(input_meter.get_info().peak_db, -18.0, "input meter");
+        assert_db(output_meter.get_info().peak_db, -18.0, "output meter");
+    }
+
+    #[test]
+    fn output_trim_is_recorded_and_metered_after_the_input_meter() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut engine, handle, output_meter) = standalone_engine();
+        let input_meter = engine.input_meter_handle().unwrap();
+        engine.set_trims_db(0.0, -12.0);
+        handle
+            .start_recording(SR, dir.path().to_str().unwrap(), BLOCK)
+            .unwrap();
+
+        let mut output = vec![0.0; BLOCK];
+        for _ in 0..40 {
+            engine
+                .process(&sine_block(MINUS_6_DBFS), &mut output)
+                .unwrap();
+        }
+        assert_db(input_meter.get_info().peak_db, -6.0, "input meter");
+        assert_db(output_meter.get_info().peak_db, -18.0, "output meter");
+        drop(engine); // finalises the WAV
+
+        let wav = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|x| x == "wav"))
+            .expect("a recording");
+        let peak = hound::WavReader::open(wav)
+            .unwrap()
+            .samples::<i16>()
+            .map(|s| f64::from(s.unwrap()).abs() / f64::from(i16::MAX))
+            .fold(0.0, f64::max);
+        let expected = f64::from(MINUS_6_DBFS) * lin(-12.0);
+        assert!(
+            (peak - expected).abs() < 1e-3,
+            "recorded peak {peak}, expected {expected}"
+        );
+    }
+
+    /// SG-7: the tuner taps the input before the trim, so -30 dB cannot make it deaf.
+    #[test]
+    fn tuner_reads_the_untrimmed_input() {
+        let (tuner, tuner_handle) = Tuner::new(SR);
+        let (peak_meter, _) = PeakMeter::new(SR);
+        let (mut engine, handle) = Engine::new(
+            tuner,
+            Samplers::new(BLOCK, 1.0, SR).unwrap(),
+            None,
+            peak_meter,
+            Metronome::new(120.0, SR),
+            RtDropHandle::new().0,
+        )
+        .unwrap();
+        // Snapped, not ramped: a ramp from unity would leave the first window loud enough either way.
+        engine.set_trims_db(TRIM_MIN_DB, 0.0);
+        handle.set_tuner_enabled(true);
+
+        // 0.05 peak = RMS 0.035, above the tuner's 0.01 gate; trimmed by -30 dB it is RMS 0.0011, below it.
+        let mut output = vec![0.0_f32; BLOCK];
+        let mut info = None;
+        for b in 0..256 {
+            engine
+                .process(&sine_at(0.05, 110.0, b * BLOCK, BLOCK), &mut output)
+                .unwrap();
+            let read = tuner_handle.get_tuner_info();
+            if read.frequency.is_some() {
+                info = Some(read);
+                break;
+            }
+        }
+        let info = info.expect("tuner gave no reading: it heard the trimmed input");
+        let cents = 1200.0 * (info.frequency.unwrap() / 110.0).log2();
+        assert!(cents.abs() < 5.0, "{cents:.1} cents off 110 Hz: {info:?}");
+    }
+
+    /// Runs DC 0.5 through a plugin engine in blocks of `sizes` (cycled) for `len` frames.
+    fn run_dc(engine: &mut Engine, sizes: &[usize], len: usize) -> Vec<f32> {
+        let mut out = Vec::with_capacity(len);
+        let mut i = 0;
+        while out.len() < len {
+            let n = sizes[i % sizes.len()].min(len - out.len());
+            let input = vec![0.5_f32; n];
+            let mut block = vec![0.0_f32; n];
+            engine.process(&input, &mut block).unwrap();
+            out.extend_from_slice(&block);
+            i += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn trim_messages_ramp_linearly_over_2400_frames() {
+        const RAMP: usize = 2400;
+        let g1 = lin(-12.0);
+        let max_step = (1.0 - g1) * 0.5 / RAMP as f64 + 1e-7;
+        for output_trim in [false, true] {
+            let run = |sizes: &[usize]| {
+                let (mut engine, handle, _rx) =
+                    Engine::new_for_plugin(SR, 2048, None, 1.0).unwrap();
+                if output_trim {
+                    handle.set_output_trim_db(-12.0);
+                } else {
+                    handle.set_input_trim_db(-12.0);
+                }
+                run_dc(&mut engine, sizes, 3000)
+            };
+            let out = run(&[BLOCK]);
+            let what = if output_trim { "output" } else { "input" };
+
+            assert!(
+                f64::from(out[0]) < 0.5 && f64::from(out[0]) >= 0.5 - max_step,
+                "{what}: the ramp starts at once"
+            );
+            for (n, w) in out.windows(2).enumerate() {
+                let d = f64::from(w[1]) - f64::from(w[0]);
+                assert!(d <= 0.0, "{what}: not monotone at {n}");
+                assert!(-d <= max_step, "{what}: step {d} at {n}");
+            }
+            let settled = 0.5 * g1;
+            for (n, &s) in out.iter().enumerate().skip(RAMP - 1) {
+                assert!(
+                    (f64::from(s) - settled).abs() < 1e-6,
+                    "{what}: frame {} is {s}, expected {settled}",
+                    n + 1,
+                );
+            }
+            let ragged = run(&[1, 7, 300, 2047, 13, 64]);
+            assert!(
+                out.iter()
+                    .zip(&ragged)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{what}: block splits change the ramp"
+            );
+        }
+    }
+
+    #[test]
+    fn a_ramp_back_to_0_db_ends_bit_exact() {
+        let (mut engine, handle, _rx) = Engine::new_for_plugin(SR, BLOCK, None, 1.0).unwrap();
+        handle.set_input_trim_db(-6.0);
+        handle.set_output_trim_db(3.0);
+        run_dc(&mut engine, &[BLOCK], 3000);
+        handle.set_input_trim_db(0.0);
+        handle.set_output_trim_db(0.0);
+        run_dc(&mut engine, &[BLOCK], 3000);
+
+        let input = sine_block(0.3);
+        let mut output = vec![0.0; BLOCK];
+        engine.process(&input, &mut output).unwrap();
+        assert!(
+            input
+                .iter()
+                .zip(&output)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+    }
+
+    #[test]
+    fn bad_trims_keep_the_old_gain_and_ranges_clamp() {
+        let (mut engine, handle, _) = standalone_engine();
+        engine.set_trims_db(-12.0, -12.0);
+        let before = engine.trim_gains();
+
+        handle.set_input_trim_db(f32::NAN);
+        handle.set_output_trim_db(f32::INFINITY);
+        // The handle drops these off-RT; the raw messages reach the audio thread's own check.
+        handle.send(EngineMessage::SetInputTrim(f32::NAN));
+        handle.send(EngineMessage::SetOutputTrim(f32::INFINITY));
+        handle.send(EngineMessage::SetOutputTrim(f32::NEG_INFINITY));
+        engine.set_trims_db(f32::NAN, f32::NEG_INFINITY);
+        let mut output = vec![0.0; BLOCK];
+        engine.process(&vec![0.5; BLOCK], &mut output).unwrap();
+        assert_eq!(engine.trim_gains(), before, "bad values keep the gain");
+        let expected = 0.5 * lin(-24.0);
+        assert!(
+            output
+                .iter()
+                .all(|&s| (f64::from(s) - expected).abs() < 1e-6)
+        );
+        assert_eq!(handle.rejected_messages(), 0, "like SetIrGain, not counted");
+
+        let close = |g: f32, db: f64| (f64::from(g) / lin(db) - 1.0).abs() < 1e-6;
+        handle.set_input_trim_db(40.0);
+        handle.set_output_trim_db(-100.0);
+        engine.handle_messages();
+        let (i, o) = engine.trim_gains();
+        assert!(close(i, 12.0) && close(o, -30.0), "handle clamps: {i} {o}");
+
+        handle.send(EngineMessage::SetInputTrim(0.0));
+        handle.send(EngineMessage::SetOutputTrim(100.0));
+        engine.handle_messages();
+        let (i, o) = engine.trim_gains();
+        assert!(
+            close(i, -30.0) && close(o, 12.0),
+            "audio thread clamps: {i} {o}"
+        );
+
+        engine.set_trims_db(-100.0, 40.0);
+        let (i, o) = engine.trim_gains();
+        assert!(close(i, -30.0) && close(o, 12.0), "snap clamps: {i} {o}");
+    }
+
+    #[test]
+    fn default_trims_are_bit_exact_pass_through() {
+        let input: Vec<f32> = (0..BLOCK).map(|n| (n as f32 * 0.37).sin() * 0.77).collect();
+        let (mut standalone, _, _) = standalone_engine();
+        let (mut plugin, _, _rx) = Engine::new_for_plugin(SR, BLOCK, None, 1.0).unwrap();
+        for (what, engine) in [("standalone", &mut standalone), ("plugin", &mut plugin)] {
+            assert_eq!(engine.trim_gains(), (1.0, 1.0), "{what}");
+            let mut output = vec![0.0; BLOCK];
+            engine.process(&input, &mut output).unwrap();
+            assert!(
+                input
+                    .iter()
+                    .zip(&output)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{what} engine changed the signal at default trims"
+            );
+        }
+    }
+
+    #[test]
+    fn reset_lands_a_ramping_trim_on_its_target() {
+        let (mut engine, handle, _rx) = Engine::new_for_plugin(SR, BLOCK, None, 1.0).unwrap();
+        handle.set_input_trim_db(-12.0);
+        run_dc(&mut engine, &[BLOCK], BLOCK);
+        engine.reset();
+        let out = run_dc(&mut engine, &[BLOCK], BLOCK);
+        let expected = 0.5 * lin(-12.0);
+        assert!(out.iter().all(|&s| (f64::from(s) - expected).abs() < 1e-6));
+    }
+
+    /// C4: each trim alone. 1e38 · 10^(12/20) is past f32::MAX, so it must be caught at that trim.
+    #[test]
+    fn a_trim_that_overflows_is_silenced_and_flagged() {
+        for (input_db, output_db) in [(12.0, 0.0), (0.0, 12.0)] {
+            let (mut engine, _, _) = standalone_engine();
+            engine.set_trims_db(input_db, output_db);
+            assert!(!engine.take_nonfinite_seen());
+            let mut output = vec![0.0; BLOCK];
+            engine.process(&vec![1e38; BLOCK], &mut output).unwrap();
+            assert!(
+                output.iter().all(|s| s.is_finite()),
+                "IN {input_db} / OUT {output_db}: non-finite output"
+            );
+            assert!(
+                engine.take_nonfinite_seen(),
+                "IN {input_db} / OUT {output_db}: not flagged"
+            );
+        }
+    }
+
+    #[test]
+    fn chain_and_sampler_swaps_leave_the_trims_alone() {
+        // SG-7: a preset load does not touch the trims.
+        let (mut engine, handle, _) = standalone_engine();
+        engine.set_trims_db(-12.0, -6.0);
+        let before = engine.trim_gains();
+        handle.set_amp_chain(AmplifierChain::new());
+        handle.set_samplers(Samplers::new(BLOCK, 1.0, SR).unwrap());
+        let mut output = vec![0.0; BLOCK];
+        engine.process(&vec![0.5; BLOCK], &mut output).unwrap();
+        assert_eq!(engine.trim_gains(), before);
+        let expected = 0.5 * lin(-18.0);
+        assert!(
+            output
+                .iter()
+                .all(|&s| (f64::from(s) - expected).abs() < 1e-6)
+        );
+    }
+
+    /// Both trims run at the host rate, outside the oversampled region.
+    #[test]
+    fn trims_read_the_same_at_2x_oversampling() {
+        let run = |input_db: f32, output_db: f32| {
+            let (tuner, _) = Tuner::new(SR);
+            let (peak_meter, output_meter) = PeakMeter::new(SR);
+            let (mut engine, _) = Engine::new(
+                tuner,
+                Samplers::new(BLOCK, 2.0, SR).unwrap(),
+                None,
+                peak_meter,
+                Metronome::new(120.0, SR),
+                RtDropHandle::new().0,
+            )
+            .unwrap();
+            let input_meter = engine.input_meter_handle().unwrap();
+            engine.set_trims_db(input_db, output_db);
+            let mut output = vec![0.0; BLOCK];
+            // Well past the resampler's 64-frame delay.
+            for b in 0..40 {
+                engine
+                    .process(
+                        &sine_at(MINUS_6_DBFS, 1000.0, b * BLOCK, BLOCK),
+                        &mut output,
+                    )
+                    .unwrap();
+            }
+            (
+                input_meter.get_info().peak_db,
+                output_meter.get_info().peak_db,
+                output,
+            )
+        };
+        let (_, ref_out_db, ref_out) = run(0.0, 0.0);
+        let (in_db, out_db, out) = run(-12.0, -12.0);
+        assert_db(in_db, -18.0, "input meter at 2x");
+        // The resampler's ripple is common to both runs; the trims scale it by exactly -24 dB.
+        assert_db(
+            out_db - ref_out_db,
+            -24.0,
+            "output meter at 2x, re 0 dB trims",
+        );
+        let k = lin(-24.0);
+        for (a, b) in ref_out.iter().zip(&out) {
+            let want = f64::from(*a) * k;
+            assert!((want - f64::from(*b)).abs() < 1e-6, "{b}, expected {want}");
         }
     }
 

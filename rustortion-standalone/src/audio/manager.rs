@@ -11,6 +11,7 @@ use crate::settings::{AudioSettings, Settings};
 use rustortion_core::amp::stages::clipper;
 use rustortion_core::audio::engine::Engine;
 use rustortion_core::audio::engine::EngineHandle;
+use rustortion_core::audio::engine::clamp_trim_db;
 use rustortion_core::audio::peak_meter::{PeakMeter, PeakMeterHandle};
 use rustortion_core::audio::rt_drop::RtDropHandle;
 use rustortion_core::audio::samplers::Samplers;
@@ -84,7 +85,7 @@ impl Manager {
 
         let (rt_drop_handle, rt_drop_rx) = RtDropHandle::new();
 
-        let (engine, engine_handle) = Engine::new(
+        let (mut engine, engine_handle) = Engine::new(
             tuner,
             samplers,
             ir_cabinet,
@@ -92,6 +93,9 @@ impl Manager {
             metronome,
             rt_drop_handle,
         )?;
+        // Before the engine moves to the audio thread, so the saved trims apply with no fade-in.
+        let (input_trim_db, output_trim_db) = settings_trims_db(&settings);
+        engine.set_trims_db(input_trim_db, output_trim_db);
         let input_meter_handle = engine
             .input_meter_handle()
             .context("standalone engine has no input meter")?;
@@ -167,7 +171,7 @@ impl Manager {
         &self.peak_meter_handle
     }
 
-    /// Raw input level, measured before the tuner and the input filters.
+    /// Input level after the input trim (the tuner taps before it), before the input filters.
     pub const fn input_meter(&self) -> &PeakMeterHandle {
         &self.input_meter_handle
     }
@@ -252,6 +256,11 @@ impl Manager {
         self.current_settings.audio.oversampling_factor
     }
 
+    /// The `(input, output)` trims in dB the engine started with, clamped to the trim range.
+    pub const fn startup_trims_db(&self) -> (f32, f32) {
+        settings_trims_db(&self.current_settings)
+    }
+
     /// Re-scan `dir` for `*.nam` files and re-register them in the global NAM
     /// registry, replacing any previously loaded models. Runs off the real-time
     /// thread (settings dialog action), so scanning/parsing here is fine.
@@ -293,6 +302,14 @@ impl Manager {
     pub fn buffer_size(&self) -> usize {
         self.active_client.as_client().buffer_size() as usize
     }
+}
+
+/// The saved trims, clamped as the engine applies them (NaN reads as 0 dB).
+const fn settings_trims_db(settings: &Settings) -> (f32, f32) {
+    (
+        clamp_trim_db(settings.input_trim_db),
+        clamp_trim_db(settings.output_trim_db),
+    )
 }
 
 /// Build a fresh [`NamLoader`] from `dir` and re-populate the global NAM

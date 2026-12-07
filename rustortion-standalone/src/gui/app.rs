@@ -13,7 +13,7 @@ use crate::gui::handlers::midi::MidiHandler;
 use crate::gui::handlers::settings::SettingsHandler;
 use crate::gui::handlers::tuner::TunerHandler;
 use crate::midi::start_midi_manager;
-use crate::settings::Settings;
+use crate::settings::{Settings, TrimDebounce};
 use rustortion_core::audio::engine::{newly_rejected, rejected_messages_warning};
 use rustortion_ui::app::{SharedApp, UpdateResult};
 use rustortion_ui::backend::ParamBackend;
@@ -43,6 +43,8 @@ pub struct AmplifierApp {
     midi_handler: MidiHandler,
     /// Engine refusal count as of the last warning; read on the peak-meter tick.
     rejected_seen: u32,
+    /// Holds trim saves back until a drag settles (not serialised, so not in `Settings`).
+    trim_debounce: TrimDebounce,
 }
 
 impl AmplifierApp {
@@ -174,6 +176,7 @@ impl AmplifierApp {
             tuner_handler: TunerHandler::new(),
             midi_handler,
             rejected_seen: 0,
+            trim_debounce: TrimDebounce::default(),
         })
     }
 
@@ -336,6 +339,17 @@ impl AmplifierApp {
                 self.settings.selected_preset = None;
             }
             self.save_settings();
+        }
+
+        // Trims: saved once still for a moment, not once per drag step.
+        if is_meter_tick {
+            let backend = &self.shared.backend;
+            let live = (backend.input_trim_db(), backend.output_trim_db());
+            let now = std::time::Instant::now();
+            if let Some((i, o)) = self.trim_debounce.poll(&self.settings, live, now) {
+                (self.settings.input_trim_db, self.settings.output_trim_db) = (i, o);
+                self.save_settings();
+            }
         }
 
         task

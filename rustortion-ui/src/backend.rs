@@ -92,4 +92,19 @@ pub trait ParamBackend: Send + Sync + 'static {
     /// param change, preset load) so the backend can persist the chain state.
     /// Default is a no-op (standalone doesn't need this).
     fn persist_chain_state(&self, _stages: &[StageConfig]) {}
+
+    /// Input trim in dB (-30…+12, not in presets). Defaults are no-ops for backends without trims.
+    fn set_input_trim_db(&self, _db: f32) {}
+    /// Output trim in dB; same range and rules as [`ParamBackend::set_input_trim_db`].
+    fn set_output_trim_db(&self, _db: f32) {}
+    fn input_trim_db(&self) -> f32 {
+        0.0
+    }
+    fn output_trim_db(&self) -> f32 {
+        0.0
+    }
+    /// Input level after the input trim, if the backend meters it.
+    fn get_input_peak_info(&self) -> Option<PeakMeterInfo> {
+        None
+    }
 }

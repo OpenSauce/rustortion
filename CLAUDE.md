@@ -44,8 +44,8 @@ performance claim must come from `--release`.
 ## Signal flow
 
 ```
-Input → [Tuner bypass] → Pitch Shifter → Input Filters (HP/LP) → [Upsample] → Amp Chain
-      → [Downsample] → IR Cabinet → Peak Meter → Recorder → Output
+Input → [Tuner bypass] → Input Trim → Pitch Shifter → Input Filters (HP/LP) → [Upsample] → Amp Chain
+      → [Downsample] → IR Cabinet → Output Trim → Peak Meter → Recorder → Output
 ```
 
 The engine drives the chain per-block. Stages may override `Stage::process_block` (NAM does,

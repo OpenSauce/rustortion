@@ -29,7 +29,7 @@ use rustortion_core::amp::stages::preamp::PreampStage;
 use rustortion_core::amp::stages::reverb::ReverbStage;
 use rustortion_core::amp::stages::tonestack::{ToneStackModel, ToneStackStage};
 use rustortion_core::amp::stages::tremolo::TremoloStage;
-use rustortion_core::audio::engine::{Engine, EngineHandle, PreparedIr};
+use rustortion_core::audio::engine::{Engine, EngineHandle, EngineMessage, PreparedIr};
 use rustortion_core::audio::peak_meter::PeakMeter;
 use rustortion_core::audio::rt_drop::{RtDropHandle, RtDropReceiver};
 use rustortion_core::audio::samplers::Samplers;
@@ -736,7 +736,8 @@ mod ir_cabinet {
 
     #[test]
     fn nonfinite_setter_messages_do_not_allocate() {
-        // Covers: the finiteness checks in SetIrGain and SetParameter, run from handle_messages.
+        // Covers: the finiteness checks in SetIrGain, SetParameter and both trims, run from
+        // handle_messages (raw trim messages too: the handle drops non-finite values off-RT).
         let max_ir_samples = (SAMPLE_RATE * DEFAULT_MAX_IR_MS) / 1000;
         let mut cabinet = IrCabinet::new(ConvolverType::Fir, max_ir_samples);
         cabinet.set_convolver(make_fir_convolver());
@@ -758,6 +759,10 @@ mod ir_cabinet {
             for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
                 handle.set_ir_gain(bad);
                 handle.set_parameter(0, "bass", bad);
+                handle.set_input_trim_db(bad);
+                handle.set_output_trim_db(bad);
+                handle.send(EngineMessage::SetInputTrim(bad));
+                handle.send(EngineMessage::SetOutputTrim(bad));
                 engine.process(&input, &mut output).unwrap();
             }
         });
@@ -1255,6 +1260,10 @@ mod message_arms {
         handle.set_pitch_shift(5);
         handle.set_pitch_shift(0);
         handle.set_samplers(Samplers::new(BUFFER_SIZE, 1.0, SAMPLE_RATE).unwrap());
+        handle.set_input_trim_db(-6.0);
+        handle.set_output_trim_db(3.0);
+        handle.send(EngineMessage::SetInputTrim(f32::NAN)); // ignored, not counted
+        handle.send(EngineMessage::SetOutputTrim(f32::INFINITY)); // ignored, not counted
 
         let mut violations = 0;
         let records = log_records(|| violations = check_no_alloc(|| engine.handle_messages()));
@@ -1403,6 +1412,43 @@ mod message_arms {
         assert_eq!(violations, 0, "input meter allocated {violations} time(s)");
         // The meter really ran (0.5 in -> ~-6 dB), not silently skipped.
         assert!((input_meter.get_info().peak_linear - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn trims_do_not_allocate() {
+        // Covers: both trims' messages (incl. non-finite, raw), ramps across blocks, the
+        // overflow guard at +12 dB, the tuner on and off, and reset() snapping a ramp.
+        let (mut engine, handle) = full_engine(1.0, None);
+        let (input, mut output) = buffers();
+        let loud = vec![1e38_f32; BUFFER_SIZE];
+        engine.process(&input, &mut output).unwrap();
+
+        let violations = check_no_alloc(|| {
+            handle.set_input_trim_db(-12.0);
+            handle.set_output_trim_db(6.0);
+            handle.send(EngineMessage::SetInputTrim(f32::NAN));
+            handle.send(EngineMessage::SetOutputTrim(f32::NEG_INFINITY));
+            for _ in 0..8 {
+                engine.process(&input, &mut output).unwrap();
+            }
+            handle.set_tuner_enabled(true);
+            for _ in 0..8 {
+                engine.process(&input, &mut output).unwrap();
+            }
+            handle.set_tuner_enabled(false);
+            handle.set_input_trim_db(12.0);
+            for _ in 0..32 {
+                engine.process(&loud, &mut output).unwrap();
+            }
+            handle.set_output_trim_db(-30.0);
+            engine.process(&input, &mut output).unwrap();
+            engine.reset();
+            engine.set_trims_db(0.0, 0.0);
+            engine.process(&input, &mut output).unwrap();
+        });
+        assert_eq!(violations, 0, "trims allocated {violations} time(s)");
+        assert!(engine.take_nonfinite_seen(), "the overflow path ran");
+        assert_eq!(output, input, "back at unity after the snap");
     }
 }
 
