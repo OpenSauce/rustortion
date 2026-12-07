@@ -41,10 +41,10 @@ pub fn dot_state(reading: Option<StageMeter>, range_db: f32) -> DotState {
 /// The status-slot sentence for `state` (L-1…L-4).
 pub fn hint_text(state: DotState) -> &'static str {
     match state {
-        DotState::Open => tr!(gate_hint_open),
-        DotState::Closing => tr!(gate_hint_closing),
-        DotState::Closed => tr!(gate_hint_closed),
-        DotState::NoData => tr!(gate_hint_no_data),
+        DotState::Open => tr!(hint_gate_open),
+        DotState::Closing => tr!(hint_gate_closing),
+        DotState::Closed => tr!(hint_gate_closed),
+        DotState::NoData => tr!(hint_gate_no_data),
     }
 }
 
@@ -125,21 +125,21 @@ mod tests {
     fn dot_hints_are_translated() {
         use crate::i18n::{EN, ZH_CN};
         assert_eq!(
-            EN.gate_hint_open,
+            EN.hint_gate_open,
             "Gate open: the signal is above the threshold."
         );
         assert_eq!(
-            EN.gate_hint_closing,
+            EN.hint_gate_closing,
             "Gate closing: fading out over the Release time."
         );
         assert_eq!(
-            EN.gate_hint_closed,
+            EN.hint_gate_closed,
             "Gate closed: below the threshold, so turned down."
         );
-        assert_eq!(EN.gate_hint_no_data, "No audio is reaching the gate.");
-        assert_eq!(ZH_CN.gate_hint_open, "门已打开：信号高于阈值。");
-        assert_eq!(ZH_CN.gate_hint_closing, "门正在关闭：在释放时间内淡出。");
-        assert_eq!(ZH_CN.gate_hint_closed, "门已关闭：低于阈值，已被压低。");
-        assert_eq!(ZH_CN.gate_hint_no_data, "没有音频到达噪声门。");
+        assert_eq!(EN.hint_gate_no_data, "No audio is reaching the gate.");
+        assert_eq!(ZH_CN.hint_gate_open, "门已打开：信号高于阈值。");
+        assert_eq!(ZH_CN.hint_gate_closing, "门正在关闭：在释放时间内淡出。");
+        assert_eq!(ZH_CN.hint_gate_closed, "门已关闭：低于阈值，已被压低。");
+        assert_eq!(ZH_CN.hint_gate_no_data, "没有音频到达噪声门。");
     }
 }

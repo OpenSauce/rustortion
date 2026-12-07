@@ -261,7 +261,7 @@ fn the_hint_follows_the_dot_while_hovered() {
     let key = HintKey::GateDot { stage: 0 };
     let _ = app.update(Message::Status(StatusMessage::Hint {
         key,
-        text: crate::i18n::EN.gate_hint_open.into(),
+        text: crate::i18n::EN.hint_gate_open.into(),
     }));
     feed(
         &app,
@@ -275,7 +275,7 @@ fn the_hint_follows_the_dot_while_hovered() {
         )],
     );
     poll(&mut app, ms(t0, 66));
-    assert_eq!(hint_text(&app), Some(crate::i18n::EN.gate_hint_closed));
+    assert_eq!(hint_text(&app), Some(crate::i18n::EN.hint_gate_closed));
 
     let _ = app.update(Message::Status(StatusMessage::HintEnd(key)));
     feed(&app, &[(0, OPEN)]);
