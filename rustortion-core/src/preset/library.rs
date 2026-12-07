@@ -125,6 +125,8 @@ pub struct PresetLibrary {
     snapshot: Arc<PresetList>,
     /// The folder fingerprint taken just before the last scan attempt.
     scanned: u64,
+    /// The last scan failed, so the list may be stale even where the fingerprint agrees.
+    scan_failed: bool,
 }
 
 impl PresetLibrary {
@@ -141,6 +143,7 @@ impl PresetLibrary {
             user,
             snapshot: Arc::default(),
             scanned,
+            scan_failed: false,
         };
         library.refresh_snapshot();
         Ok(library)
@@ -203,7 +206,7 @@ impl PresetLibrary {
         baseline: Option<Baseline>,
     ) -> Result<Baseline, LibraryError> {
         // The reserved-name decision reads the list, so it must be current (PS-1b review m1).
-        self.rescan_if_changed()?;
+        self.rescan_before_write()?;
         let reserved = self.factory_preset(&preset.name).is_some();
         let user_copy = self.snapshot.host_index(&PresetRef::user(&preset.name));
         if reserved && (mode == SaveMode::New || user_copy.is_none()) {
@@ -221,7 +224,7 @@ impl PresetLibrary {
         if preset_ref.source == Source::Factory {
             return Err(LibraryError::ReadOnly);
         }
-        self.rescan_if_changed()?;
+        self.rescan_before_write()?;
         let result = self
             .user
             .delete_preset(&preset_ref.name)
@@ -236,9 +239,20 @@ impl PresetLibrary {
     pub fn rescan(&mut self) -> Result<(), LibraryError> {
         // Taken first, so a write landing mid-scan still reads as a change next time.
         self.scanned = self.fingerprint();
+        self.scan_failed = true;
         self.user.reload_presets().map_err(LibraryError::Scan)?;
+        self.scan_failed = false;
         self.refresh_snapshot();
         Ok(())
+    }
+
+    /// After a failed scan, always rescan (PS-3 re-review n2); polls keep `rescan_if_changed`.
+    fn rescan_before_write(&mut self) -> Result<(), LibraryError> {
+        if self.scan_failed {
+            self.rescan()
+        } else {
+            self.rescan_if_changed().map(drop)
+        }
     }
 
     /// Rescan after a write: the write's own scan ran before any fingerprint could be taken.
@@ -600,6 +614,44 @@ mod tests {
         drop(unlock);
         assert!(library.rescan_if_changed().unwrap(), "recovery went unseen");
         assert!(has_mine(&library));
+    }
+
+    /// PS-3 re-review n2: a scan that failed after its fingerprint was taken leaves a stale
+    /// list the fingerprint calls current; the next write must rescan anyway.
+    #[cfg(unix)]
+    #[test]
+    fn failed_scan_forces_rescan_before_next_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut library = PresetLibrary::open(dir.path()).unwrap();
+        write_user_file(dir.path(), "Crunch", &preset("Crunch", -3));
+
+        let unlock = Unlock(dir.path());
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(dir.path()).is_ok() {
+            eprintln!("skipped: mode 000 does not block this user (root?)");
+            return;
+        }
+        assert!(library.rescan().is_err());
+        drop(unlock);
+        // The race: the folder now fingerprints as scanned, but the scan never read it.
+        library.scanned = library.fingerprint();
+        assert!(library.get(&PresetRef::user("Crunch")).is_none());
+
+        library
+            .save(&preset("Crunch", 5), SaveMode::ConfirmedOverwrite, None)
+            .expect("the stale list refused the user copy as a reserved name");
+        assert_eq!(
+            library
+                .get(&PresetRef::user("Crunch"))
+                .unwrap()
+                .pitch_shift_semitones,
+            5
+        );
+        assert_eq!(file_count(dir.path()), 1);
+
+        // Polls keep their once-per-failure rule: no change, no scan.
+        assert!(!library.rescan_if_changed().unwrap());
     }
 
     #[test]
