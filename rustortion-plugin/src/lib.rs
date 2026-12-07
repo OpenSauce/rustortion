@@ -8,8 +8,8 @@ use rustortion_core::audio::stage_meters::StageMetersHandle;
 use rustortion_core::ir::cabinet::{DEFAULT_IR_GAIN, DEFAULT_MAX_IR_MS};
 use rustortion_core::ir::loader::IrLoader;
 use rustortion_core::preset::InputFilterConfig;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 mod backend;
@@ -139,8 +139,12 @@ pub(crate) struct SharedState {
     /// The same for the HP/LP params.
     host_owns_filters: AtomicBool,
     ir_loader: Mutex<Option<Arc<IrLoader>>>,
-    /// The preset list; [`factory::plugin_presets`] unless a test set another.
-    presets: OnceLock<&'static PluginPresets>,
+    /// The embedded list every restore resolves against; [`factory::plugin_presets`]
+    /// unless a test set another.
+    embedded: OnceLock<&'static PluginPresets>,
+    /// The user preset folder host picks read. Unset (embedded only) in production until
+    /// the editor lists the folder too (PS-5b2); tests set it.
+    preset_dir: OnceLock<PathBuf>,
     sample_rate: AtomicU32,
     max_buffer_size: AtomicU32,
     /// Oversampling factor requested by the GUI (1, 2, 4, 8, 16).
@@ -181,7 +185,8 @@ impl Default for SharedState {
             host_owns_pitch: AtomicBool::new(false),
             host_owns_filters: AtomicBool::new(false),
             ir_loader: Mutex::new(None),
-            presets: OnceLock::new(),
+            embedded: OnceLock::new(),
+            preset_dir: OnceLock::new(),
             sample_rate: AtomicU32::new(0),
             max_buffer_size: AtomicU32::new(0),
             requested_oversampling: AtomicU32::new(1),
@@ -215,10 +220,27 @@ impl SharedState {
         (echo != NO_PRESET_ECHO).then_some(echo)
     }
 
-    /// The plugin's preset list. Builds the process-global one on first use: never call
-    /// it first on the audio thread.
-    pub(crate) fn presets(&self) -> &'static PluginPresets {
-        self.presets.get_or_init(factory::plugin_presets)
+    /// The embedded presets in manifest order: what restores resolve against, whatever the
+    /// folder holds. Builds the process-global list on first use: never first on the audio thread.
+    pub(crate) fn embedded(&self) -> &'static PluginPresets {
+        self.embedded.get_or_init(factory::plugin_presets)
+    }
+
+    /// What a host pick of `idx` loads: the folder as it is now (a scan, so never on the audio
+    /// thread). Restores never call this. No folder, or no such dir: the embedded list.
+    fn live_current_at(&self, idx: i32) -> Option<host_state::CurrentPreset> {
+        let embedded = self.embedded();
+        // Checked first so a pick never creates the folder (`open` would).
+        let Some(dir) = self.preset_dir.get().filter(|dir| dir.is_dir()) else {
+            return embedded.current_at(idx);
+        };
+        match rustortion_core::preset::PresetLibrary::open(dir) {
+            Ok(library) => embedded.live_current_at(idx, &library.list()),
+            Err(e) => {
+                log::warn!("Preset folder not read for a host pick: {e:#}");
+                embedded.current_at(idx)
+            }
+        }
     }
 
     /// The running engine's handle, or `None` while deactivated.
@@ -376,8 +398,6 @@ struct RustortionPlugin {
     rt_drop_thread: Option<std::thread::JoinHandle<()>>,
     sample_rate: f32,
     shared: Arc<SharedState>,
-    /// Bound for `preset_idx` on the audio thread: the list's length, one atomic load.
-    preset_count: &'static AtomicUsize,
     last_preset_idx: i32,
     /// `chain_state` generation `process()` last saw, so a load is queued only once.
     last_seen_generation: u64,
@@ -467,7 +487,6 @@ impl Default for RustortionPlugin {
             rt_drop_thread: None,
             sample_rate: 44100.0,
             shared: Arc::new(SharedState::default()),
-            preset_count: &factory::PRESET_COUNT,
             last_preset_idx: -1,
             last_seen_generation: 0,
             last_ir_gain: DEFAULT_IR_GAIN,
@@ -767,7 +786,7 @@ fn restore_state(
     // After a load this is the loaded chain; otherwise the editor's last write.
     let view = params.chain_state.snapshot();
     let preset_idx = params.preset_idx.value();
-    let list = shared.presets();
+    let list = shared.embedded();
 
     let epoch = shared.epoch.load(Ordering::Acquire);
     let mut resolved = None;
@@ -866,10 +885,10 @@ fn load_preset_task(
     ) {
         return;
     }
-    // `process()` bounded the index by this list's length.
+    // A live pick: the folder as it is now. An index with no preset leaves the chain alone.
     let Some(current) = i32::try_from(preset_idx)
         .ok()
-        .and_then(|i| shared.presets().current_at(i))
+        .and_then(|i| shared.live_current_at(i))
     else {
         return;
     };
@@ -964,7 +983,7 @@ fn change_oversampling_task(
         resolve_chainless(
             view.current.as_ref(),
             params.preset_idx.value(),
-            shared.presets(),
+            shared.embedded(),
         )
     } else {
         None
@@ -1034,10 +1053,9 @@ impl RustortionPlugin {
             }
             // The GUI already applied the preset it picked.
             BlockAction::LoadPreset if gui_echo => {}
+            // Unbounded here: only the task knows the folder's count (a user-only number is ≥ N).
             BlockAction::LoadPreset => {
-                if let Ok(i) = usize::try_from(idx)
-                    && i < self.preset_count.load(Ordering::Relaxed)
-                {
+                if let Ok(i) = usize::try_from(idx) {
                     context.execute_background(PluginTask::LoadPreset(i));
                 }
             }
@@ -1340,8 +1358,8 @@ impl RustortionPlugin {
         {
             return;
         }
-        // An index with no preset leaves the chain alone, as `process()` does.
-        let Some(current) = self.shared.presets().current_at(idx) else {
+        // A live pick, as `LoadPreset`; an index with no preset leaves the chain alone.
+        let Some(current) = self.shared.live_current_at(idx) else {
             return;
         };
         // The name before the revision bump, so an editor that resyncs between sees both.
@@ -1435,8 +1453,6 @@ impl RustortionPlugin {
         rustortion_core::amp::stages::clipper::init();
         // Before `install_engine` overwrites the config the memory is keyed by.
         self.remember_fifo();
-        // The preset list and the count `process()` bounds `preset_idx` by. Idempotent.
-        factory::plugin_presets();
         // Order matters: the new-rate loader goes in first, then IR decodes queued for the
         // old engine are superseded, and only then is the new engine published.
         load(self, buffer_config);
@@ -1949,7 +1965,7 @@ mod tests {
     /// Give `shared` its own preset list (host order as given) in place of the factory one.
     fn use_presets(shared: &SharedState, presets: Vec<rustortion_core::preset::Preset>) {
         let list: &'static PluginPresets = Box::leak(Box::new(PluginPresets::factory(presets)));
-        assert!(shared.presets.set(list).is_ok(), "list already in use");
+        assert!(shared.embedded.set(list).is_ok(), "list already in use");
     }
 
     fn saved_ir(params: &RustortionParams) -> Option<String> {
@@ -2736,13 +2752,21 @@ mod tests {
 
     // --- m3: indices that resolve to no preset ---
 
+    /// No bound on the audio thread: the task decides (a user-only number is ≥ N).
     #[test]
-    fn an_out_of_range_preset_index_queues_nothing() {
+    fn process_queues_any_in_range_index_without_allocating() {
         let (mut plugin, mut host) = running_plugin();
-        assert!(factory::plugin_presets().len() < 200);
-        host_sets(&plugin.params.preset_idx, 200);
-        host.block(&mut plugin);
-        assert!(host.take_tasks().is_empty());
+        host.take_tasks();
+        for idx in [200, 255, 12] {
+            host_sets(&plugin.params.preset_idx, idx);
+            assert_eq!(host.block(&mut plugin), 0, "queueing {idx} allocated");
+            let tasks = host.take_tasks();
+            let expected = usize::try_from(idx).unwrap();
+            assert!(
+                matches!(tasks[..], [PluginTask::LoadPreset(i)] if i == expected),
+                "{idx}: {tasks:?}"
+            );
+        }
         plugin.deactivate();
     }
 
@@ -3788,7 +3812,7 @@ mod tests {
         let mut plugin = plugin_with_params(0, 0);
         activate_from(&mut plugin, 48_000.0, &ir_dir, &ir_dir, &nam_skipped);
         assert!(std::ptr::eq(
-            plugin.shared.presets(),
+            plugin.shared.embedded(),
             factory::plugin_presets()
         ));
         plugin.deactivate();
@@ -3796,7 +3820,7 @@ mod tests {
         write_echo_wav(&ir_dir.join("c.wav"), ECHO_A);
         activate_from(&mut plugin, 96_000.0, &ir_dir, &ir_dir, &nam_skipped);
         assert!(std::ptr::eq(
-            plugin.shared.presets(),
+            plugin.shared.embedded(),
             factory::plugin_presets()
         ));
 
@@ -4608,31 +4632,466 @@ mod tests {
         );
     }
 
-    #[test]
-    fn process_bounds_index_by_atomic_count() {
-        static COUNT: AtomicUsize = AtomicUsize::new(3);
-        let mut plugin = plugin_with_params(0, 0);
-        plugin.preset_count = &COUNT;
+    // --- PS-5b1: host picks read the folder; restores read only the embedded copies ---
+
+    use factory::scratch::{ScratchDir, gains, level_preset};
+    use rustortion_core::preset::FACTORY_MANIFEST;
+    use rustortion_core::preset::seed::{SEED_LOCK, SEED_RECORD};
+
+    /// Host picks on `shared` read `dir`.
+    fn use_folder(shared: &SharedState, dir: &Path) {
+        assert!(shared.preset_dir.set(dir.to_path_buf()).is_ok());
+    }
+
+    /// A folder seeded from the manifest.
+    fn seeded_folder(name: &str) -> ScratchDir {
+        let dir = ScratchDir::new(name);
+        assert!(rustortion_core::preset::seed(dir.path(), FACTORY_MANIFEST).is_clean());
+        dir
+    }
+
+    /// [`seeded_folder`] with `Crunch.json` edited to one Level of 0.25 (no cabinet or filters).
+    fn folder_with_edited_crunch(name: &str) -> ScratchDir {
+        let dir = seeded_folder(name);
+        dir.write("Crunch", &level_preset("Crunch", 0.25));
+        dir
+    }
+
+    /// An unfiltered instance at `preset` whose host picks read `dir`; not yet activated.
+    fn folder_instance(dir: &ScratchDir, preset: i32) -> RustortionPlugin {
+        let plugin = plugin_with_params(0, preset);
+        host_sets(&plugin.params.hp_enabled, false);
+        host_sets(&plugin.params.lp_enabled, false);
+        use_folder(&plugin.shared, dir.path());
+        plugin
+    }
+
+    /// [`folder_instance`] on [`base_idx`], activated and one block in.
+    fn folder_plugin(dir: &ScratchDir) -> (RustortionPlugin, Host) {
+        let mut plugin = folder_instance(dir, base_param());
         activate_at(&mut plugin, 512);
         let mut host = Host::new(512);
         host.block(&mut plugin);
         host.take_tasks();
+        (plugin, host)
+    }
 
-        host_sets(&plugin.params.preset_idx, 5);
-        assert_eq!(host.block(&mut plugin), 0, "the bound allocated");
-        assert!(host.take_tasks().is_empty(), "queued past the count");
-
-        host_sets(&plugin.params.preset_idx, 0);
-        host.block(&mut plugin);
-        host.take_tasks();
-        COUNT.store(6, Ordering::Relaxed);
-        host_sets(&plugin.params.preset_idx, 5);
-        assert_eq!(host.block(&mut plugin), 0, "the bound allocated");
+    /// Host sets `preset_idx` to `idx`; the queued `LoadPreset` runs.
+    fn host_picks(plugin: &mut RustortionPlugin, host: &mut Host, idx: i32) {
+        host_sets(&plugin.params.preset_idx, idx);
+        host.block(plugin);
         let tasks = host.take_tasks();
+        let expected = usize::try_from(idx).unwrap();
         assert!(
-            matches!(tasks[..], [PluginTask::LoadPreset(5)]),
+            matches!(tasks[..], [PluginTask::LoadPreset(i)] if i == expected),
             "{tasks:?}"
         );
+        execute(plugin, tasks);
+    }
+
+    fn current_gains(params: &RustortionParams) -> Vec<f32> {
+        gains(
+            &params
+                .chain_state
+                .current()
+                .expect("a current preset")
+                .preset,
+        )
+    }
+
+    /// The embedded Crunch is recorded at 4, and the folder's edited file (Level 0.25) does not play.
+    fn assert_embedded_crunch(plugin: &mut RustortionPlugin) {
+        assert_eq!(current_id(&plugin.params), Some(crunch_at_4()));
+        let current = plugin.params.chain_state.current().unwrap();
+        assert_eq!(
+            stages_json(&current.preset.stages),
+            stages_json(&factory_file("Crunch").stages)
+        );
+        let gain = engine_gain(plugin);
+        assert!((gain - 0.25).abs() > 0.01, "the file plays ({gain})");
+    }
+
+    /// A project saved before `current_preset`, chainless at 4, reopened into a fresh instance.
+    fn reopen_legacy_crunch(dir: &ScratchDir) {
+        let mut plugin = folder_instance(dir, 4);
+        host_load_state(&plugin.params, "null", None);
+        activate_at(&mut plugin, 512);
+        assert_embedded_crunch(&mut plugin);
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn delete_seeded_preset_old_chainless_project_sounds_the_same_after_an_edit() {
+        reopen_legacy_crunch(&folder_with_edited_crunch("legacy-edited"));
+    }
+
+    #[test]
+    fn delete_seeded_preset_old_chainless_project_sounds_the_same_after_a_delete() {
+        let dir = seeded_folder("legacy-deleted");
+        dir.remove("Crunch");
+        reopen_legacy_crunch(&dir);
+    }
+
+    #[test]
+    fn rule_3_below_n_plays_the_embedded_copy_not_the_file() {
+        let dir = folder_with_edited_crunch("rule-3-below-n");
+        let (mut plugin, mut host) = folder_plugin(&dir);
+        // A host load whose index moved off its snapshot's (saved without a task).
+        host_load_state(&plugin.params, "null", Some(&edited("Clean", 1, 0.5, None)));
+        host_sets(&plugin.params.preset_idx, 4);
+        host.block(&mut plugin);
+        let tasks = host.take_tasks();
+        assert!(
+            matches!(tasks[..], [PluginTask::RestoreHostState]),
+            "{tasks:?}"
+        );
+        execute(&mut plugin, tasks);
+        assert_embedded_crunch(&mut plugin);
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn rule_3_at_or_above_n_plays_the_snapshot() {
+        let dir = ScratchDir::new("rule-3-above-n");
+        dir.write("My_Lead", &level_preset("My Lead", 0.2));
+        let mut plugin = folder_instance(&dir, 12);
+        host_load_state(&plugin.params, "null", Some(&edited("Clean", 1, 0.5, None)));
+        activate_at(&mut plugin, 512);
+        assert!(
+            (engine_gain(&mut plugin) - 0.5).abs() < 1e-6,
+            "not the snapshot"
+        );
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::factory("Clean"), 1))
+        );
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn chainless_user_snapshot_plays_after_its_file_is_deleted() {
+        // "My Lead" was at 12; its file is gone and "Zed" now holds 12.
+        let dir = ScratchDir::new("user-snapshot-deleted");
+        dir.write("Zed", &level_preset("Zed", 0.3));
+        let snapshot = CurrentPreset {
+            preset_ref: PresetRef::user("My Lead"),
+            host_idx: 12,
+            preset: level_preset("My Lead", 0.2),
+        };
+        let mut plugin = folder_instance(&dir, 12);
+        host_load_state(&plugin.params, "null", Some(&snapshot));
+        activate_at(&mut plugin, 512);
+        assert!(
+            (engine_gain(&mut plugin) - 0.2).abs() < 1e-6,
+            "not the snapshot"
+        );
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::user("My Lead"), 12))
+        );
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn adding_a_user_preset_never_changes_a_restored_sound() {
+        let dir = ScratchDir::new("adding-a-user-preset");
+        dir.write("A", &level_preset("A", 0.6));
+        dir.write("B", &level_preset("B", 0.7));
+        let (mut plugin, mut host) = folder_plugin(&dir);
+        host_picks(&mut plugin, &mut host, 13);
+        assert_eq!(current_id(&plugin.params), Some((PresetRef::user("B"), 13)));
+        let fields = plugin.params.serialize_fields();
+        plugin.deactivate();
+
+        // "A0" sorts between them, so 13 now names it in the folder.
+        dir.write("A0", &level_preset("A0", 0.65));
+        let mut reopened = folder_instance(&dir, 13);
+        reopened.params.deserialize_fields(&fields);
+        activate_at(&mut reopened, 512);
+        assert!((engine_gain(&mut reopened) - 0.7).abs() < 1e-6, "not B");
+        assert_eq!(
+            current_id(&reopened.params),
+            Some((PresetRef::user("B"), 13))
+        );
+        assert_eq!(reopened.params.preset_idx.value(), 13);
+        reopened.deactivate();
+    }
+
+    #[test]
+    fn live_pick_below_n_plays_the_user_file_else_the_embedded_copy() {
+        let dir = folder_with_edited_crunch("live-pick-below-n");
+        let (mut plugin, mut host) = folder_plugin(&dir);
+        host_picks(&mut plugin, &mut host, 4);
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::user("Crunch"), 4))
+        );
+        assert_eq!(current_gains(&plugin.params), [0.25]);
+        assert!(
+            (engine_gain(&mut plugin) - 0.25).abs() < 1e-6,
+            "not the file"
+        );
+
+        // The file deleted: the next pick of 4 gets the embedded copy (Q8).
+        dir.remove("Crunch");
+        host_picks(&mut plugin, &mut host, base_param());
+        host_picks(&mut plugin, &mut host, 4);
+        assert_embedded_crunch(&mut plugin);
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn live_pick_at_or_above_n_plays_that_rank() {
+        let dir = ScratchDir::new("live-pick-above-n");
+        dir.write("My_Lead", &level_preset("My Lead", 0.2));
+        dir.write("Zed", &level_preset("Zed", 0.3));
+        let (mut plugin, mut host) = folder_plugin(&dir);
+        host_picks(&mut plugin, &mut host, 13);
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::user("Zed"), 13))
+        );
+        assert!((engine_gain(&mut plugin) - 0.3).abs() < 1e-6, "not Zed");
+
+        // No entry at 14: the chain stays and nothing is captured.
+        let revision = plugin.params.chain_state.revision();
+        host_picks(&mut plugin, &mut host, 14);
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::user("Zed"), 13))
+        );
+        assert_eq!(plugin.params.chain_state.revision(), revision);
+        assert!(
+            (engine_gain(&mut plugin) - 0.3).abs() < 1e-6,
+            "the chain moved"
+        );
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn take_host_preset_change_reads_the_live_folder() {
+        let dir = ScratchDir::new("deactivated-live-pick");
+        dir.write("My_Lead", &level_preset("My Lead", 0.2));
+        let (mut plugin, _host) = folder_plugin(&dir);
+        plugin.deactivate();
+        host_sets(&plugin.params.preset_idx, 12);
+        activate_at(&mut plugin, 512);
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::user("My Lead"), 12))
+        );
+        assert!((engine_gain(&mut plugin) - 0.2).abs() < 1e-6, "not My Lead");
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn activation_seeds_nothing() {
+        let dir = ScratchDir::new("activation-seeds-nothing");
+        dir.write("My_Lead", &level_preset("My Lead", 0.2));
+        let (mut plugin, mut host) = folder_plugin(&dir);
+        host_picks(&mut plugin, &mut host, 4);
+        plugin.deactivate();
+        host_sets(&plugin.params.preset_idx, 12);
+        activate_at(&mut plugin, 512);
+        assert_eq!(current_id(&plugin.params).map(|(_, i)| i), Some(12));
+        plugin.deactivate();
+        assert!(!dir.path().join(SEED_RECORD).exists(), "seeded");
+        assert!(!dir.path().join(SEED_LOCK).exists(), "locked");
+
+        // A missing folder is not created by a pick (m1); the embedded copy answers.
+        let missing = dir.path().join("missing");
+        let (mut plugin, mut host) = running_plugin();
+        use_folder(&plugin.shared, &missing);
+        host_picks(&mut plugin, &mut host, 4);
+        assert_eq!(current_id(&plugin.params), Some(crunch_at_4()));
+        assert!(!missing.exists(), "the pick created the folder");
+        plugin.deactivate();
+    }
+
+    // C5: a restore mistaken for a live pick would read the file.
+
+    #[test]
+    fn a_host_load_with_an_index_change_in_one_block_reads_no_file() {
+        let dir = folder_with_edited_crunch("c5-one-block");
+        let (mut plugin, mut host) = folder_plugin(&dir);
+        host_load_state(&plugin.params, "null", None);
+        host_sets(&plugin.params.preset_idx, 4);
+        host.block(&mut plugin);
+        let tasks = host.take_tasks();
+        assert!(
+            matches!(tasks[..], [PluginTask::RestoreHostState]),
+            "{tasks:?}"
+        );
+        execute(&mut plugin, tasks);
+        assert_embedded_crunch(&mut plugin);
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn an_index_change_queued_before_a_host_load_reads_no_file() {
+        let dir = folder_with_edited_crunch("c5-pending-load");
+        let (mut plugin, mut host) = folder_plugin(&dir);
+        // The index reaches `process()` a block before the load's generation bump.
+        host_sets(&plugin.params.preset_idx, 4);
+        host.block(&mut plugin);
+        let mut tasks = host.take_tasks();
+        host_load_state(&plugin.params, "null", None);
+        host.block(&mut plugin);
+        tasks.extend(host.take_tasks());
+        assert!(
+            matches!(
+                tasks[..],
+                [PluginTask::LoadPreset(4), PluginTask::RestoreHostState]
+            ),
+            "{tasks:?}"
+        );
+        execute(&mut plugin, tasks);
+        assert_embedded_crunch(&mut plugin);
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn a_fresh_instance_with_a_moved_index_reads_no_file() {
+        let dir = folder_with_edited_crunch("c5-fresh-instance");
+        // Saved at 1, moved to 4 while closed; a fresh instance has no last index (-1).
+        let mut plugin = folder_instance(&dir, 4);
+        assert!(plugin.last_preset_idx < 0);
+        host_load_state(&plugin.params, "null", Some(&edited("Clean", 1, 0.5, None)));
+        activate_at(&mut plugin, 512);
+        assert_embedded_crunch(&mut plugin);
+        plugin.deactivate();
+
+        // No state load at all, so no pending generation: only the -1 tells it from a pick.
+        let mut plugin = folder_instance(&dir, 4);
+        activate_at(&mut plugin, 512);
+        assert_embedded_crunch(&mut plugin);
+        plugin.deactivate();
+    }
+
+    /// C6(a): a PS-5a-era `Factory` snapshot, its seeded file since edited or deleted.
+    #[test]
+    fn rule_2_factory_snapshot_plays_after_its_seeded_file_changed() {
+        let edited_dir = folder_with_edited_crunch("rule-2-edited");
+        let deleted_dir = seeded_folder("rule-2-deleted");
+        deleted_dir.remove("Crunch");
+        for dir in [&edited_dir, &deleted_dir] {
+            let mut plugin = folder_instance(dir, 4);
+            host_load_state(
+                &plugin.params,
+                "null",
+                Some(&edited("Crunch", 4, 0.5, None)),
+            );
+            activate_at(&mut plugin, 512);
+            assert!(
+                (engine_gain(&mut plugin) - 0.5).abs() < 1e-6,
+                "not the snapshot"
+            );
+            assert_eq!(current_id(&plugin.params), Some(crunch_at_4()));
+            assert_eq!(current_gains(&plugin.params), [0.5]);
+            plugin.deactivate();
+        }
+    }
+
+    /// C6(b), Q4: chain, no current, index < 12: the cabinet is the embedded preset's.
+    #[test]
+    fn rule_1_cabinet_fallback_ignores_an_edited_seeded_file() {
+        let mut rig = IrRig::new("rule_1_embedded_ir");
+        // The embedded Crunch uses b.wav; the folder's edited Crunch uses a.wav.
+        let embedded = Preset {
+            name: "Crunch".to_owned(),
+            ir_name: Some("b.wav".to_owned()),
+            ..Preset::default()
+        };
+        use_presets(&rig.shared, vec![embedded]);
+        let dir = ScratchDir::new("rule-1-cabinet");
+        let file = Preset {
+            ir_name: Some("a.wav".to_owned()),
+            ..level_preset("Crunch", 1.0)
+        };
+        dir.write("Crunch", &file);
+        use_folder(&rig.shared, dir.path());
+        host_load_state(&rig.params, r#"[{"Level":{"gain":1.0}}]"#, None);
+        host_sets(&rig.params.preset_idx, 4);
+
+        restore_state(Some(&rig.handle), &rig.shared, &rig.params, SR, 1);
+        assert_eq!(rig.playing(), Some('b'));
+    }
+
+    /// C6(g): the oversampling reload and the editor's repair resolve against the embedded list.
+    #[test]
+    fn oversampling_reload_and_repair_read_the_embedded_copy() {
+        let dir = folder_with_edited_crunch("c6g-reload");
+        let (mut plugin, _host) = folder_plugin(&dir);
+        host_load_state(&plugin.params, "null", Some(&edited("Clean", 1, 0.5, None)));
+        host_sets(&plugin.params.preset_idx, 4);
+        let handle = plugin.shared.engine_handle().unwrap();
+        change_oversampling_task(&handle, &plugin.shared, &plugin.params, 1);
+        assert_embedded_crunch(&mut plugin);
+        plugin.deactivate();
+
+        let dir = folder_with_edited_crunch("c6g-repair");
+        let (mut plugin, _host) = folder_plugin(&dir);
+        let backend = gui_backend(&plugin);
+        host_load_state(&plugin.params, "null", Some(&edited("Clean", 1, 0.5, None)));
+        host_sets(&plugin.params.preset_idx, 4);
+        let handle = plugin.shared.engine_handle().unwrap();
+        handle.set_amp_chain(backend_chain(&[level(1.0)]));
+        // A stale editor's chain write is refused, and what plays is put back.
+        backend.persist_chain_state(&[level(1.0)]);
+        let gain = engine_gain(&mut plugin);
+        assert!((gain - 1.0).abs() > 0.01, "nothing was repaired ({gain})");
+        assert!((gain - 0.25).abs() > 0.01, "the file plays ({gain})");
+        plugin.deactivate();
+    }
+
+    /// PS-5a m2: a pick the state refused as stale writes no param and arms no echo.
+    #[test]
+    fn stale_pick_writes_no_param() {
+        let (mut plugin, _host) = running_plugin();
+        let gui = Arc::new(TestHost::default());
+        let backend = gui_backend_on(&plugin, &gui);
+        host_load_state(&plugin.params, "null", Some(&edited("Clean", 1, 0.3, None)));
+
+        backend.set_preset_index(factory_idx("Crunch"));
+        assert_eq!(
+            gui.writes.load(Ordering::Relaxed),
+            0,
+            "the param was written"
+        );
+        assert_eq!(plugin.shared.preset_echo(), None);
+        assert!(!backend.pending_writes(Instant::now()).preset_idx);
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::factory("Clean"), 1))
+        );
+
+        // Once the editor has re-read the state, the pick goes through.
+        backend.adopt_view(
+            plugin.params.chain_state.generation(),
+            plugin.params.chain_state.revision(),
+        );
+        backend.set_preset_index(factory_idx("Crunch"));
+        assert_eq!(gui.writes.load(Ordering::Relaxed), 1);
+        assert_eq!(current_id(&plugin.params), Some(crunch_at_4()));
+        plugin.deactivate();
+    }
+
+    /// C6(e) for the embedded editor: the number a GUI pick writes is the one the engine reads.
+    #[test]
+    fn editor_and_engine_host_numbers_agree() {
+        let dir = folder_with_edited_crunch("numbers-gui-engine");
+        dir.write("My_Lead", &level_preset("My Lead", 0.2));
+        let (mut plugin, _host) = folder_plugin(&dir);
+        let backend = gui_backend(&plugin);
+        let shown = plugin.shared.embedded().display_presets();
+        assert_eq!(shown.len(), 12);
+        for (display, preset) in shown.iter().enumerate() {
+            backend.set_preset_index(display);
+            let number = plugin.params.preset_idx.value();
+            let picked = plugin.shared.live_current_at(number).unwrap();
+            assert_eq!(picked.preset_ref.name, preset.name, "display {display}");
+            assert_eq!(picked.host_idx, number);
+        }
         plugin.deactivate();
     }
 

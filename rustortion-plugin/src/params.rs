@@ -239,6 +239,15 @@ mod tests {
         assert_eq!(ids, expected);
     }
 
+    /// Q3: the range stays 0..=255, and the host-number rule stops where it does.
+    #[test]
+    fn preset_idx_range_is_0_to_255() {
+        let param = &RustortionParams::default().preset_idx;
+        assert_eq!(param.preview_plain(0.0), 0);
+        assert_eq!(param.preview_plain(1.0), 255);
+        assert_eq!(crate::factory::MAX_HOST_NUMBER, 255);
+    }
+
     #[test]
     fn persisted_keys_and_chain_bytes_are_unchanged() {
         let params = RustortionParams::default();

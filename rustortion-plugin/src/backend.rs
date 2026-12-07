@@ -204,7 +204,7 @@ impl PluginBackend {
             resolve_chainless(
                 view.current.as_ref(),
                 self.params.preset_idx.value(),
-                self.shared_state.presets(),
+                self.shared_state.embedded(),
             )
             .map(|r| r.current.preset.stages)
         });
@@ -453,13 +453,15 @@ impl ParamBackend for PluginBackend {
         self.notify_host_param_changed(param.as_ptr(), param.preview_normalized(semitones));
     }
 
-    /// `index` is the editor's (display) position; the host param takes the host index.
+    /// `index` is the editor's (display) position; the host param takes the host number.
     fn set_preset_index(&self, index: usize) {
-        let Some((host_idx, entry)) = self.shared_state.presets().by_display(index) else {
+        let embedded = self.shared_state.embedded();
+        let Some((_, entry)) = embedded.by_display(index) else {
             log::debug!("GUI preset pick {index} ignored: no such preset");
             return;
         };
-        let Ok(idx) = i32::try_from(host_idx) else {
+        // The editor lists only embedded (manifest) presets for now, so no user-only name ranks.
+        let Some(idx) = embedded.host_number(&entry.preset.name, std::iter::empty()) else {
             return;
         };
         // Only a new preset is captured: every PresetMessage (keystrokes too) lands here.
@@ -476,7 +478,9 @@ impl ParamBackend for PluginBackend {
                 .chain_state
                 .store_current_from_editor(current, seen)
             {
-                log::debug!("GUI preset capture refused: the state changed under the editor");
+                // PS-5a m2: no param write either, so the session and a reopen agree.
+                log::debug!("GUI preset pick refused: the state changed under the editor");
+                return;
             }
         }
         let param = &self.params.preset_idx;

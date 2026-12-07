@@ -240,7 +240,7 @@ pub fn startup(
     let available_irs = backend.get_available_irs();
 
     // The list `load_resources` uses too; built here if the editor opens first.
-    let presets = shared_state.presets();
+    let presets = shared_state.embedded();
     let mut preset_handler = PresetHandler::new_from_presets(presets.display_presets());
 
     // Seeded from the params rather than `default()`: the NAM tab renders the IR
@@ -332,7 +332,7 @@ pub fn host_sync(app: &mut SharedApp<PluginBackend>, now: Instant) {
         .view_is_stale(generation, params.chain_state.revision())
     {
         let view = params.chain_state.snapshot();
-        let shown = view.shown_preset(params.preset_idx.value(), shared.presets());
+        let shown = view.shown_preset(params.preset_idx.value(), shared.embedded());
         let preset_ir = shown.as_ref().and_then(|c| c.preset.ir_name.clone());
         app.show_stages(
             view.stages
@@ -360,7 +360,7 @@ pub fn host_sync(app: &mut SharedApp<PluginBackend>, now: Instant) {
             identity.as_ref().map(|(r, i)| (r, *i)),
             chained,
             params.preset_idx.value(),
-            shared.presets(),
+            shared.embedded(),
         );
         if let Some(target) = target
             && app.preset_handler.selected_preset_name() != Some(target.name.as_str())
