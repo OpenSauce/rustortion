@@ -44,7 +44,13 @@ struct Step {
     name: String,
     /// The state the step returns to.
     snapshot: Snapshot,
+    /// When the snapshot was stored, for [`History::drop_since`].
+    seq: u64,
 }
+
+/// A point in a history's life; steps stored from it on can be dropped (RL-3d3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HistoryMark(u64);
 
 /// The two stacks. Empty at start-up and never saved (UN-5).
 #[derive(Default)]
@@ -55,6 +61,8 @@ pub struct History {
     open: Option<(Group, Instant)>,
     /// A fixed time for tests of the UN-4 window; `None` reads the clock.
     clock: Option<Instant>,
+    /// The next stored snapshot's number.
+    next_seq: u64,
 }
 
 impl History {
@@ -74,13 +82,20 @@ impl History {
         }
     }
 
+    const fn step(&mut self, name: String, snapshot: Snapshot) -> Step {
+        self.next_seq += 1;
+        Step {
+            name,
+            snapshot,
+            seq: self.next_seq - 1,
+        }
+    }
+
     /// A new step that returns to `before`; the redo side goes (UN-5).
     pub fn push(&mut self, name: String, group: Option<Group>, before: Snapshot, now: Instant) {
         self.redo.clear();
-        self.undo.push_back(Step {
-            name,
-            snapshot: before,
-        });
+        let step = self.step(name, before);
+        self.undo.push_back(step);
         if self.undo.len() > DEPTH {
             self.undo.pop_front();
         }
@@ -92,10 +107,8 @@ impl History {
     pub fn undo(&mut self, current: Snapshot) -> Option<(String, Snapshot)> {
         let step = self.undo.pop_back()?;
         self.open = None;
-        self.redo.push(Step {
-            name: step.name.clone(),
-            snapshot: current,
-        });
+        let moved = self.step(step.name.clone(), current);
+        self.redo.push(moved);
         Some((step.name, step.snapshot))
     }
 
@@ -103,10 +116,8 @@ impl History {
     pub fn redo(&mut self, current: Snapshot) -> Option<(String, Snapshot)> {
         let step = self.redo.pop()?;
         self.open = None;
-        self.undo.push_back(Step {
-            name: step.name.clone(),
-            snapshot: current,
-        });
+        let moved = self.step(step.name.clone(), current);
+        self.undo.push_back(moved);
         if self.undo.len() > DEPTH {
             self.undo.pop_front();
         }
@@ -134,6 +145,24 @@ impl History {
         self.undo.clear();
         self.redo.clear();
         self.open = None;
+    }
+
+    /// The point steps stored from now on start at.
+    pub const fn mark(&self) -> HistoryMark {
+        HistoryMark(self.next_seq)
+    }
+
+    /// Drop every step, on either side, whose snapshot was stored at or after `mark`. Only the
+    /// top of each side can be that new, so the rest keep their order. True if any went.
+    pub fn drop_since(&mut self, mark: HistoryMark) -> bool {
+        let before = (self.undo.len(), self.redo.len());
+        self.undo.retain(|s| s.seq < mark.0);
+        self.redo.retain(|s| s.seq < mark.0);
+        let dropped = before != (self.undo.len(), self.redo.len());
+        if dropped {
+            self.open = None;
+        }
+        dropped
     }
 }
 
@@ -194,6 +223,16 @@ impl HistoryHandle {
 
     pub fn clear(&self) {
         self.history().clear();
+    }
+
+    /// The point steps stored from now on start at.
+    pub fn mark(&self) -> HistoryMark {
+        self.history().mark()
+    }
+
+    /// See [`History::drop_since`].
+    pub fn drop_since(&self, mark: HistoryMark) -> bool {
+        self.history().drop_since(mark)
     }
 }
 
@@ -424,6 +463,32 @@ mod tests {
         assert!(!h.joins(Some(&Group::IrGain), t));
         h.redo(snap(0));
         assert!(!h.joins(Some(&Group::IrGain), t));
+    }
+
+    /// RL-3d3: steps stored from the mark on go, on both sides; earlier ones stay.
+    #[test]
+    fn drop_since_keeps_the_steps_stored_before_the_mark() {
+        let h = HistoryHandle::default();
+        let t = Instant::now();
+        h.push("A".into(), None, snap(0), t);
+        h.push("B".into(), None, snap(1), t);
+        h.undo(snap(2));
+        let mark = h.mark();
+        assert!(!h.drop_since(mark), "nothing stored since");
+        assert_eq!(h.len(), (1, 1));
+
+        // An edit after the mark: the redo side went with it, and the edit goes now.
+        h.push("C".into(), Some(Group::IrGain), snap(1), t);
+        assert!(h.drop_since(mark));
+        assert_eq!(h.len(), (1, 0));
+        assert_eq!(h.names().undo.as_deref(), Some("A"));
+        assert!(!h.joins(Some(&Group::IrGain), t), "the open step went too");
+
+        // An undo after the mark stores a new redo snapshot, which goes; A stays undone.
+        let mark = h.mark();
+        h.undo(snap(3));
+        assert!(h.drop_since(mark));
+        assert_eq!(h.len(), (0, 0));
     }
 
     #[test]

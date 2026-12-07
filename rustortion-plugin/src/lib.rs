@@ -147,6 +147,9 @@ pub(crate) struct SharedState {
     preset_dir: OnceLock<Option<PathBuf>>,
     /// The editor's bootstrap threads and closed workers, joined by the last drop (C3).
     preset_threads: Mutex<editor::PresetThreads>,
+    /// Undo / Redo, kept across editor windows (UN-5). Never saved; the audio thread never
+    /// touches it.
+    undo: editor::InstanceHistory,
     sample_rate: AtomicU32,
     max_buffer_size: AtomicU32,
     /// Oversampling factor requested by the GUI (1, 2, 4, 8, 16).
@@ -190,6 +193,7 @@ impl Default for SharedState {
             embedded: OnceLock::new(),
             preset_dir: OnceLock::new(),
             preset_threads: Mutex::new(editor::PresetThreads::default()),
+            undo: editor::InstanceHistory::default(),
             sample_rate: AtomicU32::new(0),
             max_buffer_size: AtomicU32::new(0),
             requested_oversampling: AtomicU32::new(1),
@@ -5818,6 +5822,337 @@ mod tests {
             Some(&PresetRef::user("Crunch"))
         );
         drop((app, guard));
+        plugin.deactivate();
+    }
+
+    // --- RL-3d3: the undo history lives with the instance ---
+
+    fn first_bypassed(params: &RustortionParams) -> bool {
+        params.chain_state.get().expect("a chain")[0].bypassed()
+    }
+
+    /// UN-5: closing the editor keeps undo and redo; the next window takes them back.
+    #[test]
+    fn the_history_survives_closing_and_reopening_the_editor() {
+        let (mut plugin, _host, mut app) = plugin_with_open_editor();
+        let _ = app.update(Message::ToggleStageBypass(0));
+        let _ = app.update(Message::ToggleStageBypass(0));
+        let _ = app.update(Message::Undo);
+        assert!(first_bypassed(&plugin.params));
+        let names = app.history.names();
+        drop(app);
+
+        let mut app = editor_on(&plugin, &applying_host());
+        assert_eq!(app.history.len(), (1, 1));
+        assert_eq!(app.history.names(), names);
+        let _ = app.update(Message::Undo);
+        assert!(!first_bypassed(&plugin.params), "undo after a reopen");
+        let _ = app.update(Message::Redo);
+        assert!(first_bypassed(&plugin.params), "redo after a reopen");
+
+        // Another instance has its own (empty) history.
+        let (mut other, _h, other_app) = plugin_with_open_editor();
+        assert_eq!(other_app.history.len(), (0, 0));
+        plugin.deactivate();
+        other.deactivate();
+    }
+
+    /// An edit, a second one undone: steps on both sides.
+    fn with_steps_on_both_sides(app: &mut SharedApp<backend::PluginBackend>) {
+        let _ = app.update(Message::ToggleStageBypass(0));
+        let _ = app.update(Message::ToggleStageBypass(0));
+        let _ = app.update(Message::Undo);
+        assert_eq!(app.history.len(), (1, 1));
+    }
+
+    fn host_picks_the_pitched_preset(plugin: &mut RustortionPlugin, host: &mut Host) {
+        let (idx, _) = pitched_preset();
+        host_sets(&plugin.params.preset_idx, i32::try_from(idx).unwrap());
+        host.block(plugin);
+        execute(plugin, host.take_tasks());
+    }
+
+    fn host_restores_a_state(plugin: &mut RustortionPlugin, host: &mut Host) {
+        host_load(&plugin.params, r#"[{"Level":{"gain":0.5}}]"#);
+        host.block(plugin);
+        execute(plugin, host.take_tasks());
+    }
+
+    /// UN-8: a host preset pick replaces the rig, so the history empties, both sides.
+    #[test]
+    fn a_host_preset_pick_empties_the_history() {
+        let (mut plugin, mut host, mut app) = plugin_with_open_editor();
+        with_steps_on_both_sides(&mut app);
+        host_picks_the_pitched_preset(&mut plugin, &mut host);
+        editor::host_sync(&mut app, Instant::now());
+        assert_eq!(app.history.len(), (0, 0));
+        assert_eq!(app.history.names().undo, None);
+        assert_eq!(app.history.names().redo, None);
+
+        // With the editor closed, the next open finds it empty.
+        let mut app = editor_on(&plugin, &applying_host());
+        with_steps_on_both_sides(&mut app);
+        drop(app);
+        host_sets(&plugin.params.preset_idx, base_param());
+        host.block(&mut plugin);
+        execute(&mut plugin, host.take_tasks());
+        let app = editor_on(&plugin, &applying_host());
+        assert_eq!(app.history.len(), (0, 0));
+        plugin.deactivate();
+    }
+
+    /// UN-8: a reactivation alone keeps the history; a host pick made while deactivated,
+    /// applied at activation, empties it.
+    #[test]
+    fn a_host_pick_while_deactivated_empties_the_history() {
+        let (mut plugin, _host, mut app) = plugin_with_open_editor();
+        with_steps_on_both_sides(&mut app);
+        plugin.deactivate();
+        activate_at(&mut plugin, 512);
+        editor::host_sync(&mut app, Instant::now());
+        assert_eq!(app.history.len(), (1, 1), "a reactivation replaced nothing");
+
+        plugin.deactivate();
+        let (idx, _) = pitched_preset();
+        host_sets(&plugin.params.preset_idx, i32::try_from(idx).unwrap());
+        activate_at(&mut plugin, 512);
+        editor::host_sync(&mut app, Instant::now());
+        assert_eq!(app.history.len(), (0, 0));
+        plugin.deactivate();
+    }
+
+    /// UN-8: a host state restore empties the history too, open or closed.
+    #[test]
+    fn a_host_state_restore_empties_the_history() {
+        let (mut plugin, mut host, mut app) = plugin_with_open_editor();
+        with_steps_on_both_sides(&mut app);
+        host_restores_a_state(&mut plugin, &mut host);
+        editor::host_sync(&mut app, Instant::now());
+        assert_eq!(app.history.len(), (0, 0));
+
+        with_steps_on_both_sides(&mut app);
+        drop(app);
+        host_restores_a_state(&mut plugin, &mut host);
+        let app = editor_on(&plugin, &applying_host());
+        assert_eq!(app.history.len(), (0, 0));
+        plugin.deactivate();
+    }
+
+    /// UN-8: automation adds no step and clears none; a later undo puts back the rig from
+    /// before the player's edit, the host's values of then included.
+    #[test]
+    fn automation_adds_no_step_and_clears_nothing() {
+        let (mut plugin, mut host, mut app) = plugin_with_open_editor();
+        let pitch = app.pitch_shift_control.get_semitones();
+        let filters = app.input_filter_config;
+        let _ = app.update(Message::ToggleStageBypass(0));
+        let names = app.history.names();
+
+        let gain = plugin.params.ir_gain.preview_plain(0.3);
+        host_sets(&plugin.params.ir_gain, gain);
+        host_sets(&plugin.params.ir_bypass, true);
+        host_sets(&plugin.params.pitch_shift, pitch + 5);
+        host_sets(&plugin.params.lp_enabled, true);
+        host.block(&mut plugin);
+        execute(&mut plugin, host.take_tasks());
+        editor::host_sync(&mut app, Instant::now());
+        assert_eq!(app.pitch_shift_control.get_semitones(), pitch + 5);
+        assert!(app.input_filter_config.lp_enabled);
+        assert!(app.ir_cabinet_control.is_bypassed());
+        assert_eq!(app.history.len(), (1, 0), "automation added or cleared");
+        assert_eq!(app.history.names(), names);
+
+        let _ = app.update(Message::Undo);
+        assert!(!first_bypassed(&plugin.params));
+        assert_eq!(app.pitch_shift_control.get_semitones(), pitch);
+        assert_eq!(plugin.params.pitch_shift.value(), pitch);
+        assert_eq!(app.input_filter_config.lp_enabled, filters.lp_enabled);
+        assert!(!app.ir_cabinet_control.is_bypassed());
+        assert!(!plugin.params.ir_bypass.value());
+        plugin.deactivate();
+    }
+
+    /// The PS-5b2 ruling: on a reopen `PresetsReady` drops only the steps this window made
+    /// before its list arrived; steps from earlier windows stay.
+    #[test]
+    fn presets_ready_on_a_reopen_keeps_earlier_steps_and_drops_interim_ones() {
+        let dir = folder_with_my_lead("reopen-interim");
+        let (mut plugin, _host) = folder_plugin(&dir);
+        let gui = applying_host();
+        let (mut app, guard) = folder_editor(&plugin, &gui);
+        run_ui(&mut app, pick(PresetRef::user("My Lead")));
+        let earlier = app.history.names();
+        assert!(earlier.undo.is_some());
+        drop((app, guard));
+
+        let mut app = editor_on(&plugin, &gui);
+        assert_eq!(app.history.names(), earlier, "shown from the first frame");
+        run_ui(&mut app, select("Crunch"));
+        assert_eq!(app.history.len(), (2, 0));
+        let mut guard = WorkerGuard::default();
+        let answer = ready(spawn_bootstrap(&plugin.shared, real_seed));
+        presets_ready(&mut app, &mut guard, answer, &AtomicBool::new(false));
+        assert_eq!(app.history.len(), (1, 0));
+        assert_eq!(app.history.names(), earlier);
+        drop((app, guard));
+        plugin.deactivate();
+    }
+
+    /// C1 after a reopen: the kept steps still move the host's Preset param.
+    #[test]
+    fn undo_after_a_reopen_recaptures_the_preset_param() {
+        let dir = folder_with_my_lead("undo-reopen");
+        let (mut plugin, _host) = folder_plugin(&dir);
+        let gui = applying_host();
+        let (mut app, guard) = folder_editor(&plugin, &gui);
+        run_ui(&mut app, pick(PresetRef::user("My Lead")));
+        assert_eq!(plugin.params.preset_idx.value(), 12);
+        drop((app, guard));
+
+        let (mut app, _guard) = folder_editor(&plugin, &gui);
+        run_ui(&mut app, Message::Undo);
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::user("Clean"), 1))
+        );
+        assert_eq!(plugin.params.preset_idx.value(), 1);
+        run_ui(&mut app, Message::Redo);
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::user("My Lead"), 12))
+        );
+        assert_eq!(plugin.params.preset_idx.value(), 12);
+        plugin.deactivate();
+    }
+
+    /// Review M1: the editor's own pick reaches `process()` as an echo, which is no host pick;
+    /// nor is the re-capture of its undo.
+    #[test]
+    fn a_gui_pick_through_process_keeps_the_history() {
+        let dir = folder_with_my_lead("gui-pick-process");
+        let (mut plugin, mut host) = folder_plugin(&dir);
+        let gui = applying_host();
+        let (mut app, _guard) = folder_editor(&plugin, &gui);
+        run_ui(&mut app, pick(PresetRef::user("My Lead")));
+        assert_eq!(plugin.params.preset_idx.value(), 12);
+        let names = app.history.names();
+        host.block(&mut plugin);
+        execute(&mut plugin, host.take_tasks());
+        editor::host_sync(&mut app, Instant::now());
+        assert_eq!(app.history.len(), (1, 0));
+        assert_eq!(app.history.names(), names);
+
+        run_ui(&mut app, Message::Undo);
+        assert_eq!(plugin.params.preset_idx.value(), 1);
+        host.block(&mut plugin);
+        execute(&mut plugin, host.take_tasks());
+        editor::host_sync(&mut app, Instant::now());
+        assert_eq!(app.history.len(), (0, 1));
+        plugin.deactivate();
+    }
+
+    /// Review m1: the pick is counted with the chain clear, so the sync that shows the new
+    /// rig empties the history, and an edit after it is kept.
+    #[test]
+    fn the_sync_that_shows_a_host_pick_empties_the_history() {
+        let (mut plugin, _host, mut app) = plugin_with_open_editor();
+        with_steps_on_both_sides(&mut app);
+        let (idx, _) = pitched_preset();
+        let current = plugin
+            .shared
+            .embedded()
+            .current_at(i32::try_from(idx).unwrap())
+            .unwrap();
+        let generation = plugin.params.chain_state.generation();
+        assert!(
+            plugin
+                .params
+                .chain_state
+                .clear_for_preset(generation, current)
+        );
+        editor::host_sync(&mut app, Instant::now());
+        assert_eq!(app.history.len(), (0, 0));
+
+        let _ = app.update(Message::ToggleStageBypass(0));
+        editor::host_sync(&mut app, Instant::now());
+        assert_eq!(
+            app.history.len(),
+            (1, 0),
+            "the edit on the new rig was dropped"
+        );
+        plugin.deactivate();
+    }
+
+    /// Review m2: a window closed before its list arrived leaves its interim steps (embedded
+    /// refs) to no managed window.
+    #[test]
+    fn a_window_closed_before_its_list_leaves_no_interim_steps() {
+        let dir = folder_with_my_lead("closed-interim");
+        let (mut plugin, _host) = folder_plugin(&dir);
+        let gui = applying_host();
+        let (mut app, guard) = folder_editor(&plugin, &gui);
+        run_ui(&mut app, pick(PresetRef::user("My Lead")));
+        let earlier = app.history.names();
+        drop((app, guard));
+
+        let mut app = editor_on(&plugin, &gui);
+        run_ui(&mut app, select("Crunch"));
+        assert_eq!(app.history.len(), (2, 0));
+        drop(app);
+
+        let (app, _guard) = folder_editor(&plugin, &gui);
+        assert_eq!(app.history.len(), (1, 0));
+        assert_eq!(app.history.names(), earlier);
+        plugin.deactivate();
+    }
+
+    /// Without a folder every window keeps the embedded list, so its steps stay (UN-5).
+    #[test]
+    fn windows_without_a_folder_keep_their_steps() {
+        let (mut plugin, _host, mut app) = plugin_with_open_editor();
+        let _ = app.update(Message::ToggleStageBypass(0));
+        let mut guard = WorkerGuard::default();
+        let answer = ready(spawn_bootstrap(&plugin.shared, real_seed));
+        assert!(answer.is_err());
+        presets_ready(&mut app, &mut guard, answer, &AtomicBool::new(true));
+        let _ = app.update(Message::ToggleStageBypass(0));
+        drop((app, guard));
+
+        let mut app = editor_on(&plugin, &applying_host());
+        let mut guard = WorkerGuard::default();
+        let answer = ready(spawn_bootstrap(&plugin.shared, real_seed));
+        presets_ready(&mut app, &mut guard, answer, &AtomicBool::new(true));
+        assert_eq!(app.history.len(), (2, 0));
+        plugin.deactivate();
+    }
+
+    /// The audio thread never takes the history's lock: blocks run, without allocating, while
+    /// another thread holds it.
+    #[test]
+    fn process_never_touches_the_undo_history() {
+        let (mut plugin, mut host, mut app) = plugin_with_open_editor();
+        with_steps_on_both_sides(&mut app);
+        let shared = plugin.shared.clone();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _held = shared.lock_undo();
+            held_tx.send(()).unwrap();
+            // Bounded: a block stuck on the lock fails the timing check below.
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+        held_rx.recv().unwrap();
+        let start = Instant::now();
+        for _ in 0..8 {
+            assert_eq!(host.block(&mut plugin), 0, "a block allocated");
+        }
+        let took = start.elapsed();
+        let _ = done_tx.send(());
+        holder.join().unwrap();
+        assert!(
+            took < Duration::from_secs(4),
+            "a block waited on the history"
+        );
         plugin.deactivate();
     }
 

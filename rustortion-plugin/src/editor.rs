@@ -34,6 +34,7 @@ use rustortion_ui::font::{EMBEDDED_FONT, EMBEDDED_FONT_BYTES, ICON_FONT_BYTES};
 use rustortion_ui::handlers::hotkey::HotkeyHandler;
 use rustortion_ui::handlers::preset::{PresetHandler, report_preset_setup};
 use rustortion_ui::handlers::preset_io::PresetIo;
+use rustortion_ui::history::{HistoryHandle, HistoryMark, UNDO_LINE};
 use rustortion_ui::hotkey::HotkeySettings;
 use rustortion_ui::messages::{Message, PresetMessage, StoreOp};
 use rustortion_ui::stages::StageType;
@@ -384,9 +385,11 @@ pub fn presets_ready(
             if let Some(target) = &target {
                 app.preset_handler.show_selected(target);
             }
-            // C1: interim steps hold the embedded list's refs and baselines.
-            app.history.clear();
-            app.status.withdraw(rustortion_ui::history::UNDO_LINE);
+            // C1: interim steps hold the embedded list's refs and baselines; earlier
+            // windows' steps stay (RL-3d3).
+            if app.backend.shared_state().drop_interim_steps() {
+                app.status.withdraw(UNDO_LINE);
+            }
             app.backend.set_manages_presets(true);
             app.refresh_edited();
             seed_failure
@@ -397,6 +400,72 @@ pub fn presets_ready(
         && !failure_shown.swap(true, Ordering::AcqRel)
     {
         report_preset_setup(&mut app.status, &MigrationReport::default(), Some(&why));
+    }
+}
+
+// -- Undo history (RL-3d3) ---------------------------------------------------------
+
+/// The instance's undo history, shared by every editor window it opens (UN-5).
+#[derive(Default)]
+pub struct InstanceHistory {
+    handle: HistoryHandle,
+    marks: Mutex<HistoryMarks>,
+}
+
+/// What the instance history's steps came after.
+#[derive(Default)]
+pub struct HistoryMarks {
+    /// `ChainView::replaced` when the steps began (UN-8).
+    replaced: (u64, u64),
+    /// Where the earliest window still without the folder's list began: its steps hold the
+    /// embedded list's refs (C1).
+    interim: Option<HistoryMark>,
+}
+
+impl SharedState {
+    /// The history's marks lock, which every `SharedState` path to the history takes.
+    pub(crate) fn lock_undo(&self) -> std::sync::MutexGuard<'_, HistoryMarks> {
+        self.undo
+            .marks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A window opens on the instance's history (UN-5). Its steps count as interim until its
+    /// folder list arrives. The lock is not for the handle (an `Arc`): it makes this the only
+    /// path to it, so a test holding the lock shows the audio thread never gets here.
+    fn open_undo_history(&self) -> HistoryHandle {
+        let mut marks = self.lock_undo();
+        let handle = self.undo.handle.clone();
+        marks.interim.get_or_insert_with(|| handle.mark());
+        drop(marks);
+        handle
+    }
+
+    /// The folder's list arrived: the interim steps of this window and of any earlier one
+    /// closed before its list go (C1). True if any did.
+    fn drop_interim_steps(&self) -> bool {
+        let mut marks = self.lock_undo();
+        let dropped = marks
+            .interim
+            .take()
+            .is_some_and(|mark| self.undo.handle.drop_since(mark));
+        drop(marks);
+        dropped
+    }
+
+    /// Empty the history if `replaced` (read with the chain the editor now shows) says the
+    /// host loaded a state or picked a preset since its steps began (UN-8). True if it did.
+    fn follow_host_replacements(&self, replaced: (u64, u64)) -> bool {
+        let mut marks = self.lock_undo();
+        if marks.replaced == replaced {
+            return false;
+        }
+        marks.replaced = replaced;
+        // Under the lock, so a second follower never sees the new counts first.
+        self.undo.handle.clear();
+        drop(marks);
+        true
     }
 }
 
@@ -559,6 +628,9 @@ pub fn startup(
     let generation = params.chain_state.generation();
     let view = params.chain_state.snapshot();
     let restored_preset_idx = params.preset_idx.value();
+    // A host load or pick while no window was open empties the history; read with the chain
+    // this window shows, so a later one is followed by `host_sync`.
+    shared_state.follow_host_replacements(view.replaced);
 
     // Read the live IR parameters. These are what `process()` actually runs on —
     // the host restores them with the project and may have automated them — so
@@ -650,8 +722,7 @@ pub fn startup(
         show_settings: false,
         status: rustortion_ui::components::status_slot::StatusSlot::default(),
         gate_meters: rustortion_ui::app::gate_meters::GateMeters::default(),
-        // The editor holds the history until RL-3d3 moves it into `SharedState`.
-        history: rustortion_ui::history::HistoryHandle::default(),
+        history: shared_state.open_undo_history(),
     }
 }
 
@@ -687,6 +758,10 @@ pub fn host_sync(app: &mut SharedApp<PluginBackend>, now: Instant) {
         app.ir_cabinet_control
             .set_selected_ir(params.saved_ir_or(preset_ir));
         app.backend.adopt_view(generation, view.revision);
+        // A host preset pick or state restore replaced the rig: undo never reaches across it.
+        if shared.follow_host_replacements(view.replaced) {
+            app.status.withdraw(UNDO_LINE);
+        }
     }
 
     let pending = app.backend.pending_writes(now);
