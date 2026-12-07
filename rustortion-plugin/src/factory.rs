@@ -34,6 +34,7 @@ impl PluginPresets {
                 .map(|preset| PresetEntry {
                     preset_ref: PresetRef::factory(preset.name.clone()),
                     preset,
+                    baseline: None,
                 })
                 .collect(),
         )
