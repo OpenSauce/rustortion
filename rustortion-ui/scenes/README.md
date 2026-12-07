@@ -91,5 +91,5 @@ it tests the widget's clip rectangle (the scrollable's viewport) against the lay
 and draws with no mask, where `Text::Paragraph` (`engine.rs:343-356`) tests the text's own bounds.
 Wrapping the pick list in a clipping container does not help: the clipped viewport is still inside
 the layer. A real window hits it only when iced falls back to tiny-skia (no GPU adapter).
-`standalone-picklist-clip-800x590` is `standalone-chain-wrap-800x600` 10 px shorter, so Tone Stack's
+`standalone-picklist-clip-800x612` is `standalone-chain-wrap-800x600` 12 px taller, so Tone Stack's
 pick list straddles the list's bottom edge and its "Modern" draws over "+ Add Stage". It shows the bug (iced_tiny_skia draws cached text without the clip mask; wgpu clips) — it does not guard against it: a layout change can move the pick list off the edge.

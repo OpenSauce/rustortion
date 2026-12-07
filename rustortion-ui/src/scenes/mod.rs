@@ -261,12 +261,12 @@ pub fn all() -> Vec<Scene> {
             (800.0, 600.0),
             nam_tags,
         ),
-        // 10 px shorter, so Tone Stack's pick list straddles the list's bottom edge: tiny-skia
+        // 12 px taller, so Tone Stack's pick list straddles the list's bottom edge: tiny-skia
         // draws its text past the clip (README, "Known renderer difference").
         Scene::new(
-            "standalone-picklist-clip-800x590",
+            "standalone-picklist-clip-800x612",
             Standalone,
-            (800.0, 590.0),
+            (800.0, 612.0),
             chain_wrap,
         ),
         // The same state in the Rail palette, to prove the switch (and to compare with DS-1).
