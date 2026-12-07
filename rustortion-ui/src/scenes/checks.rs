@@ -10,6 +10,7 @@ use super::render::{
     Rendered, click_at, click_then, press_at, render, render_element, render_element_hovered,
 };
 use crate::components::input_filter_control;
+use crate::components::preset_bar::ShareLooks;
 use crate::components::status_slot::{self, BarState, HintKey, StatusKind, StatusSlot};
 use crate::messages::{Message, SettingsMessage, StatusMessage};
 use crate::theme::{ColorTheme, GUTTER};
@@ -580,4 +581,349 @@ fn the_x_dismisses_a_warning_and_a_timed_line_has_none() {
             "{kind:?}: {messages:?}"
         );
     }
+}
+
+// -- Preset bar (RL-3 §TB) -------------------------------------------------------
+
+/// The bar's rows at 800×600: row 1 is 20–45 (FR-2).
+const BAR_ROWS: std::ops::Range<u32> = 18..47;
+/// The bar's middle line, where a click lands on a word or a glyph.
+const BAR_Y: f32 = 32.0;
+
+fn colour_distance(a: [u8; 3], b: [u8; 3]) -> u32 {
+    a.iter()
+        .zip(b)
+        .map(|(&x, y)| u32::from(x.abs_diff(y)))
+        .sum()
+}
+
+/// The pixel in `xs` × `ys` farthest from `window`: the core of the strongest ink there.
+fn strongest_ink(
+    r: &Rendered,
+    xs: std::ops::Range<u32>,
+    ys: std::ops::Range<u32>,
+    window: [u8; 3],
+) -> Option<[u8; 3]> {
+    ys.flat_map(|y| xs.clone().map(move |x| (x, y)))
+        .map(|(x, y)| pixel(r, x, y))
+        .filter(|&c| colour_distance(c, window) > 30)
+        .max_by_key(|&c| colour_distance(c, window))
+}
+
+/// Which of `candidates` is nearest to `c`.
+fn nearest<'a>(c: [u8; 3], candidates: &[(&'a str, Color)]) -> &'a str {
+    candidates
+        .iter()
+        .min_by_key(|(_, k)| colour_distance(c, rgb(*k)))
+        .map(|(name, _)| *name)
+        .expect("candidates")
+}
+
+/// The first inked x at or after `from` on the bar's rows.
+fn first_ink(r: &Rendered, from: u32, window: [u8; 3]) -> u32 {
+    (from..r.width)
+        .find(|&x| BAR_ROWS.clone().any(|y| pixel(r, x, y) != window))
+        .expect("ink")
+}
+
+#[test]
+fn the_share_looks_show_only_when_their_flag_is_set() {
+    // TB-5a, TB-11, TB-15a are drawn behind flags; with them false nothing of them shows:
+    // `Save As...` starts 4 px after `›` (text at 262) in the text colour.
+    let p = ColorTheme::Rail.palette();
+    let colours = [
+        ("text", p.text),
+        ("meta", p.meta),
+        ("warning", p.warning),
+        ("disabled", p.disabled),
+        ("title", p.title),
+    ];
+    let window = rgb(p.window);
+    // Past `›`'s cell (228–252).
+    let after_next = 253;
+    for (id, x, colour) in [
+        ("standalone-amp-rail-800x600", 262, "text"),
+        ("standalone-bar-busy-rail-800x600", 262, "disabled"),
+        ("standalone-bar-factory-rail-800x600", 260, "meta"),
+        ("standalone-bar-gone-rail-800x600", 260, "warning"),
+    ] {
+        let r = render(&by_id(id).expect("scene")).expect("render");
+        let first = first_ink(&r, after_next, window);
+        assert!(
+            first.abs_diff(x) <= 1,
+            "{id}: first ink after › at {first}, want {x}"
+        );
+        let ink = strongest_ink(&r, first..first + 30, BAR_ROWS, window).expect("ink");
+        assert_eq!(nearest(ink, &colours), colour, "{id}: {ink:?}");
+    }
+    for s in super::all() {
+        let looked = ["-factory", "-busy", "-gone"]
+            .iter()
+            .any(|k| s.id.contains(k));
+        if !looked {
+            assert_eq!(
+                s.app().preset_handler.share_looks(),
+                ShareLooks::default(),
+                "{}",
+                s.id
+            );
+        }
+    }
+}
+
+type Bounds = (u32, u32, u32, u32);
+
+/// In the bar's list area: the bounds of the pixels exactly `field`, and of the ink inside
+/// them (pixels neither the field nor the window colour).
+fn list_boxes(r: &Rendered, field: Color, window: [u8; 3]) -> (Bounds, Bounds) {
+    let field = rgb(field);
+    let bounds = |hit: &dyn Fn([u8; 3]) -> bool| -> Bounds {
+        let pts: Vec<(u32, u32)> = BAR_ROWS
+            .flat_map(|y| (40..234).map(move |x| (x, y)))
+            .filter(|&(x, y)| hit(pixel(r, x, y)))
+            .collect();
+        let xs = || pts.iter().map(|p| p.0);
+        let ys = || pts.iter().map(|p| p.1);
+        (
+            xs().min().expect("pts"),
+            xs().max().expect("pts"),
+            ys().min().expect("pts"),
+            ys().max().expect("pts"),
+        )
+    };
+    (
+        bounds(&|c| c == field),
+        bounds(&|c| c != field && c != window),
+    )
+}
+
+#[test]
+fn the_locked_list_is_the_live_list_s_box() {
+    // TB-17 / F-5: the look-alike swaps in without a pixel jump: the same field box, its name
+    // and handle on the same pixels, only in the disabled colour.
+    let p = ColorTheme::Rail.palette();
+    let window = rgb(p.window);
+    let live = render(&by_id("standalone-amp-rail-800x600").expect("scene")).expect("render");
+    let locked =
+        render(&by_id("standalone-bar-delete-rail-800x600").expect("scene")).expect("render");
+    let (live_box, live_ink) = list_boxes(&live, p.field, window);
+    let (locked_box, locked_ink) = list_boxes(&locked, p.field, window);
+    // TB-7: 46–226 across; 22 tall, its last row anti-aliased (not exactly the field colour).
+    let (x0, x1, y0, y1) = live_box;
+    assert_eq!((x0, x1 + 1), (46, 226), "the live list is 180 wide at 46");
+    assert!((21..=22).contains(&(y1 + 1 - y0)), "height {}", y1 + 1 - y0);
+    assert_eq!(locked_box, live_box, "field box");
+    assert_eq!(locked_ink, live_ink, "name and handle");
+    let ink = strongest_ink(&locked, 56..120, BAR_ROWS, rgb(p.field)).expect("name");
+    let colours = [("disabled", p.disabled), ("title", p.title)];
+    assert_eq!(nearest(ink, &colours), "disabled");
+}
+
+#[test]
+fn nothing_in_the_bar_moves_when_recording_starts_or_passes_an_hour() {
+    // TB-16: the Record box is as wide as its widest label; only its own pixels change.
+    let idle = render(&by_id("standalone-amp-rail-800x600").expect("scene")).expect("render");
+    let window = rgb(ColorTheme::Rail.palette().window);
+    // The Record box: from the dot, less the box's padding, to 4 px before the ⚙ cell.
+    let dot = first_ink(&idle, 682, window);
+    let (x0, x1) = (dot - 6, 760);
+    for id in [
+        "standalone-bar-recording-rail-800x600",
+        "standalone-bar-recording-hour-rail-800x600",
+    ] {
+        let rec = render(&by_id(id).expect("scene")).expect("render");
+        for y in BAR_ROWS {
+            for x in (0..x0).chain(x1..idle.width) {
+                assert_eq!(
+                    pixel(&rec, x, y),
+                    pixel(&idle, x, y),
+                    "{id}: ({x}, {y}) moved"
+                );
+            }
+        }
+        let changed = (x0..x1).any(|x| {
+            BAR_ROWS
+                .clone()
+                .any(|y| pixel(&rec, x, y) != pixel(&idle, x, y))
+        });
+        assert!(changed, "{id}: the Record box did not change");
+    }
+}
+
+fn preset_messages(messages: &[Message]) -> Vec<String> {
+    messages
+        .iter()
+        .filter(|m| matches!(m, Message::Preset(_)))
+        .map(|m| format!("{m:?}"))
+        .collect()
+}
+
+fn bar_click(id: &str, x: f32) -> Vec<Message> {
+    let scene = by_id(id).expect("scene");
+    let app = scene.app();
+    click_at(scene.root(&app), scene.size, Point::new(x, BAR_Y)).expect("click")
+}
+
+#[test]
+fn prev_and_next_select_the_neighbours_and_stop_at_the_ends() {
+    // TB-4: the scene list is Clean, Crunch (selected), Lead, Bass, in that order.
+    let rest = "standalone-amp-rail-800x600";
+    assert_eq!(
+        preset_messages(&bar_click(rest, 32.0)),
+        [r#"Preset(Select("Scene Clean"))"#]
+    );
+    assert_eq!(
+        preset_messages(&bar_click(rest, 240.0)),
+        [r#"Preset(Select("Scene Lead"))"#]
+    );
+    assert!(preset_messages(&bar_click("standalone-bar-first-rail-800x600", 32.0)).is_empty());
+    assert!(preset_messages(&bar_click("standalone-bar-empty-rail-800x600", 240.0)).is_empty());
+    // A prompt locks ‹, the list and ›.
+    for x in [32.0, 136.0, 240.0] {
+        let sent = bar_click("standalone-bar-delete-rail-800x600", x);
+        assert!(preset_messages(&sent).is_empty(), "x {x}: {sent:?}");
+    }
+}
+
+#[test]
+fn disabled_words_never_act_but_give_their_hint() {
+    // TB-5: Revert, ↩ and ↪ are off; on a factory preset so are Update and Delete, and
+    // Save As... while a save is on its way.
+    for (id, x) in [
+        ("standalone-amp-rail-800x600", 475.0),
+        ("standalone-amp-rail-800x600", 519.0),
+        ("standalone-amp-rail-800x600", 543.0),
+        ("standalone-bar-factory-rail-800x600", 420.0),
+        ("standalone-bar-factory-rail-800x600", 480.0),
+        ("standalone-bar-busy-rail-800x600", 290.0),
+    ] {
+        let sent = bar_click(id, x);
+        assert!(preset_messages(&sent).is_empty(), "{id} x {x}: {sent:?}");
+    }
+    let hinted = |id: &str, x: f32, want: &str| {
+        let sent = bar_click(id, x);
+        assert!(
+            sent.iter().any(|m| matches!(
+                m,
+                Message::Status(StatusMessage::Hint { text, .. }) if text == want
+            )),
+            "{id} x {x}: {sent:?}"
+        );
+    };
+    hinted(
+        "standalone-amp-rail-800x600",
+        475.0,
+        crate::tr!(hint_nothing_to_revert),
+    );
+    hinted(
+        "standalone-bar-factory-rail-800x600",
+        420.0,
+        crate::tr!(hint_factory_read_only),
+    );
+    hinted(
+        "standalone-bar-factory-rail-800x600",
+        480.0,
+        crate::tr!(hint_factory_no_delete),
+    );
+}
+
+#[test]
+fn delete_asks_in_place_and_only_yes_answers_it() {
+    // TB-15: the word asks; across the prompt's row only Yes leads to the delete.
+    assert_eq!(
+        preset_messages(&bar_click("standalone-amp-rail-800x600", 420.0)),
+        [r#"Preset(Gui(AskDelete("Scene Crunch")))"#]
+    );
+    let mut sent = Vec::new();
+    for x in (0..800).step_by(4) {
+        sent.extend(preset_messages(&bar_click(
+            "standalone-bar-delete-rail-800x600",
+            x as f32,
+        )));
+    }
+    let has = |want: &str| sent.iter().any(|m| m == want);
+    assert!(has("Preset(Gui(ConfirmOverwrite))"), "no Yes: {sent:?}");
+    assert!(has("Preset(Gui(CancelOverwrite))"), "no No: {sent:?}");
+    assert!(!sent.iter().any(|m| m.contains("Delete(")), "{sent:?}");
+}
+
+#[test]
+fn the_gear_opens_each_host_s_settings() {
+    // TB-6: Settings in the standalone, the sheet in the plugin.
+    let sent = bar_click("standalone-amp-rail-800x600", 775.0);
+    assert!(
+        sent.iter()
+            .any(|m| matches!(m, Message::Settings(SettingsMessage::Open))),
+        "{sent:?}"
+    );
+    let scene = by_id("plugin-amp-900x700").expect("scene");
+    let app = scene.app();
+    let sent = click_at(scene.root(&app), scene.size, Point::new(875.0, BAR_Y)).expect("click");
+    assert!(
+        sent.iter().any(|m| matches!(m, Message::OpenSettingsSheet)),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn the_width_estimate_never_falls_short_of_the_drawn_text() {
+    // `fit_question` trusts `estimated_width`; it must cover what Inter actually draws.
+    use crate::components::preset_bar::estimated_width;
+    let theme = ColorTheme::Rail;
+    let window = rgb(theme.palette().window);
+    for s in [
+        "Overwrite 'Dual Rectifier Lead Scooped Mids Drop C Rhythm Left'?",
+        "Delete 'Scene Crunch'?",
+        "WWWWMMMM@@%%",
+        "mmmmwwwwmmmm",
+        "iiiilllljjjj''''",
+        "0123456789 ?!",
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "abcdefghijklmnopqrstuvwxyz",
+        "Overwrite 'Dual Rectifier Lead Sc\u{2026}'?",
+    ] {
+        let root = iced::widget::text(s)
+            .wrapping(iced::widget::text::Wrapping::None)
+            .into();
+        let r = render_element(root, Size::new(900.0, 24.0), &theme.theme()).expect("render");
+        let drawn = (0..r.width)
+            .rev()
+            .find(|&x| (0..r.height).any(|y| pixel(&r, x, y) != window))
+            .map_or(0, |x| x + 1);
+        let estimate = estimated_width(s);
+        assert!(
+            drawn as f32 <= estimate,
+            "{s:?}: drawn {drawn}, estimated {estimate}"
+        );
+    }
+}
+
+#[test]
+fn a_long_name_shortens_inside_the_prompt_and_the_question_mark_shows() {
+    // TB-15: the question stays within 240 px from its start (16 px after `›`), so the
+    // container's clip never bites and the closing `'?` is drawn.
+    let r = render(&by_id("standalone-bar-overwrite-long-rail-800x600").expect("scene"))
+        .expect("render");
+    let window = rgb(ColorTheme::Rail.palette().window);
+    let start = first_ink(&r, 253, window);
+    // The question ends where the first gap wider than a space opens (before `Yes`).
+    let mut end = start;
+    let mut gap = 0;
+    for x in start..r.width {
+        if BAR_ROWS.clone().any(|y| pixel(&r, x, y) != window) {
+            end = x;
+            gap = 0;
+        } else {
+            gap += 1;
+            if gap > 8 {
+                break;
+            }
+        }
+    }
+    assert!(start.abs_diff(268) <= 2, "question starts at {start}");
+    assert!(
+        end + 1 - start < 240,
+        "question is {} px, cut at 240",
+        end + 1 - start
+    );
 }

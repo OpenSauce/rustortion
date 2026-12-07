@@ -56,6 +56,21 @@ pub fn translations() -> &'static Translations {
     Translations::for_language(get_language())
 }
 
+/// `template` with each `{}` replaced by the next of `args`, in order; extra `{}` stay.
+pub fn fill(template: &str, args: &[&str]) -> String {
+    let mut out =
+        String::with_capacity(template.len() + args.iter().map(|a| a.len()).sum::<usize>());
+    let mut rest = template;
+    for arg in args {
+        let Some(at) = rest.find("{}") else { break };
+        out.push_str(&rest[..at]);
+        out.push_str(arg);
+        rest = &rest[at + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Macro to access translations without importing
 /// Usage: `tr!().field_name` or `tr!(field_name)`
 #[macro_export]
@@ -362,6 +377,32 @@ pub struct Translations {
 
     // Status slot hints (RL-3 §SS)
     pub hint_slider: &'static str,
+
+    // Preset bar and its status lines (RL-3 §TB, §L); `{}` is filled by `i18n::fill`
+    pub revert: &'static str,
+    pub undo: &'static str,
+    pub redo: &'static str,
+    pub factory: &'static str,
+    pub preset_gone: &'static str,
+    pub prev_preset: &'static str,
+    pub next_preset: &'static str,
+    pub delete_prompt: &'static str,
+    pub hint_factory_read_only: &'static str,
+    pub hint_factory_no_delete: &'static str,
+    pub hint_nothing_to_save: &'static str,
+    pub hint_nothing_to_revert: &'static str,
+    pub hint_gone_no_delete: &'static str,
+    pub save_factory_name: &'static str,
+    pub status_saved: &'static str,
+    pub status_deleted: &'static str,
+    pub status_save_failed: &'static str,
+    pub status_delete_failed: &'static str,
+    pub status_changed_elsewhere: &'static str,
+    pub status_removed: &'static str,
+    pub status_recorded: &'static str,
+    pub status_record_failed: &'static str,
+    pub status_models_found: &'static str,
+    pub status_settings_discarded: &'static str,
 }
 
 impl Translations {
@@ -609,7 +650,7 @@ pub static EN: Translations = Translations {
     cpu: "CPU",
 
     // Top bar
-    record_button: "● Record",
+    record_button: "Record",
     stop_button: "■ Stop",
     meter_in: "IN",
     meter_out: "OUT",
@@ -663,6 +704,32 @@ pub static EN: Translations = Translations {
 
     // Status slot hints (RL-3 §SS)
     hint_slider: "Ctrl-click resets to the default",
+
+    // Preset bar and its status lines (RL-3 §TB, §L)
+    revert: "Revert",
+    undo: "Undo",
+    redo: "Redo",
+    factory: "Factory",
+    preset_gone: "Deleted",
+    prev_preset: "Previous preset",
+    next_preset: "Next preset",
+    delete_prompt: "Delete '{}'?",
+    hint_factory_read_only: "Factory presets are read-only. Save As... makes a copy.",
+    hint_factory_no_delete: "Factory presets cannot be deleted.",
+    hint_nothing_to_save: "No changes to save.",
+    hint_nothing_to_revert: "Nothing to revert.",
+    hint_gone_no_delete: "The file is already gone.",
+    save_factory_name: "'{}' is a factory preset. Choose another name.",
+    status_saved: "Saved '{}'",
+    status_deleted: "Deleted '{}'",
+    status_save_failed: "Could not save '{}': {}",
+    status_delete_failed: "Could not delete '{}': {}",
+    status_changed_elsewhere: "'{}' was changed in another window.",
+    status_removed: "Removed {}",
+    status_recorded: "Recorded {} to {}",
+    status_record_failed: "Could not start recording: {}",
+    status_models_found: "Found {} models",
+    status_settings_discarded: "Changes were not applied",
 };
 
 pub static ZH_CN: Translations = Translations {
@@ -901,7 +968,7 @@ pub static ZH_CN: Translations = Translations {
     cpu: "CPU",
 
     // Top bar
-    record_button: "● 录音",
+    record_button: "录音",
     stop_button: "■ 停止",
     meter_in: "输入",
     meter_out: "输出",
@@ -955,6 +1022,32 @@ pub static ZH_CN: Translations = Translations {
 
     // Status slot hints (RL-3 §SS)
     hint_slider: "Ctrl+单击恢复默认值",
+
+    // Preset bar and its status lines (RL-3 §TB, §L)
+    revert: "还原",
+    undo: "撤销",
+    redo: "重做",
+    factory: "出厂",
+    preset_gone: "已删除",
+    prev_preset: "上一个预设",
+    next_preset: "下一个预设",
+    delete_prompt: "删除 '{}'?",
+    hint_factory_read_only: "出厂预设为只读。\"另存为...\"可创建副本。",
+    hint_factory_no_delete: "出厂预设无法删除。",
+    hint_nothing_to_save: "没有需要保存的更改。",
+    hint_nothing_to_revert: "没有需要还原的更改。",
+    hint_gone_no_delete: "文件已不存在。",
+    save_factory_name: "'{}' 是出厂预设，请换一个名称。",
+    status_saved: "已保存 '{}'",
+    status_deleted: "已删除 '{}'",
+    status_save_failed: "无法保存 '{}'：{}",
+    status_delete_failed: "无法删除 '{}'：{}",
+    status_changed_elsewhere: "'{}' 已在另一个窗口中被更改。",
+    status_removed: "已移除 {}",
+    status_recorded: "已录制 {}，保存到 {}",
+    status_record_failed: "无法开始录音：{}",
+    status_models_found: "找到 {} 个模型",
+    status_settings_discarded: "更改未应用",
 };
 
 #[cfg(test)]
@@ -965,7 +1058,8 @@ mod tests {
 
     /// Design A keys (nam-first-a DESIGN.md §15), with the EN text that section gives.
     const DESIGN_A_KEYS: &[(&str, Getter, &str)] = &[
-        ("record_button", |t| t.record_button, "● Record"),
+        // RL-3 §L: the mark is drawn apart, in red.
+        ("record_button", |t| t.record_button, "Record"),
         ("stop_button", |t| t.stop_button, "■ Stop"),
         ("meter_in", |t| t.meter_in, "IN"),
         ("meter_out", |t| t.meter_out, "OUT"),
@@ -1112,6 +1206,61 @@ mod tests {
     fn status_slot_keys_match_rl3_section_l() {
         assert_eq!(EN.hint_slider, "Ctrl-click resets to the default");
         assert_eq!(ZH_CN.hint_slider, "Ctrl+单击恢复默认值");
+    }
+
+    #[test]
+    fn fill_puts_args_in_order() {
+        assert_eq!(
+            fill("Recorded {} to {}", &["0:42", "~/a.wav"]),
+            "Recorded 0:42 to ~/a.wav"
+        );
+        assert_eq!(fill("Saved '{}'", &["Lead"]), "Saved 'Lead'");
+        assert_eq!(fill("a {} b {}", &["1"]), "a 1 b {}");
+        assert_eq!(fill("none", &["x"]), "none");
+    }
+
+    #[test]
+    fn preset_bar_keys_match_rl3_section_l() {
+        let keys: [(Getter, &str, &str); 14] = [
+            (|t| t.revert, "Revert", "还原"),
+            (|t| t.factory, "Factory", "出厂"),
+            (|t| t.prev_preset, "Previous preset", "上一个预设"),
+            (|t| t.next_preset, "Next preset", "下一个预设"),
+            (|t| t.delete_prompt, "Delete '{}'?", "删除 '{}'?"),
+            (
+                |t| t.hint_factory_read_only,
+                "Factory presets are read-only. Save As... makes a copy.",
+                "出厂预设为只读。\"另存为...\"可创建副本。",
+            ),
+            (
+                |t| t.hint_nothing_to_save,
+                "No changes to save.",
+                "没有需要保存的更改。",
+            ),
+            (|t| t.status_saved, "Saved '{}'", "已保存 '{}'"),
+            (|t| t.status_deleted, "Deleted '{}'", "已删除 '{}'"),
+            (
+                |t| t.status_save_failed,
+                "Could not save '{}': {}",
+                "无法保存 '{}'：{}",
+            ),
+            (
+                |t| t.status_recorded,
+                "Recorded {} to {}",
+                "已录制 {}，保存到 {}",
+            ),
+            (|t| t.status_removed, "Removed {}", "已移除 {}"),
+            (|t| t.preset_gone, "Deleted", "已删除"),
+            (
+                |t| t.hint_gone_no_delete,
+                "The file is already gone.",
+                "文件已不存在。",
+            ),
+        ];
+        for (get, en, zh) in keys {
+            assert_eq!((get(&EN), get(&ZH_CN)), (en, zh));
+        }
+        assert_eq!((EN.record_button, ZH_CN.record_button), ("Record", "录音"));
     }
 
     #[test]

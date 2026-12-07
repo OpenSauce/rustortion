@@ -4,16 +4,23 @@ use iced::Task;
 use log::{debug, error};
 use std::path::Path;
 
-use crate::components::preset_bar::PresetBar;
-use crate::messages::Message;
+use crate::components::preset_bar::{BarModel, PresetBar, Prompt, ShareLooks};
+use crate::components::status_slot::{StatusKind, StatusSlot};
+use crate::i18n::fill;
+use crate::messages::{Message, PresetGuiMessage};
 use crate::stages::StageConfig;
+use crate::tr;
 use rustortion_core::preset::{InputFilterConfig, Manager, Preset, SaveError, SaveMode};
+
+/// The status line a `ChangedElsewhere` save raises; it goes when the prompt is answered (TB-15).
+const CHANGED_ELSEWHERE: &str = "preset-changed-elsewhere";
 
 pub struct PresetHandler {
     available_presets: Vec<String>,
     preset_manager: Manager,
     selected_preset: Option<String>,
     preset_bar: PresetBar,
+    looks: ShareLooks,
 }
 
 impl PresetHandler {
@@ -29,6 +36,7 @@ impl PresetHandler {
             preset_manager,
             selected_preset,
             preset_bar,
+            looks: ShareLooks::default(),
         })
     }
 
@@ -42,13 +50,16 @@ impl PresetHandler {
             preset_manager: Manager::new_from_presets(presets),
             selected_preset,
             preset_bar: PresetBar::new(),
+            looks: ShareLooks::default(),
         }
     }
 
+    /// Results and failures go to `status` (SS-8).
     #[allow(clippy::too_many_arguments)] // one argument per piece of live rig state a save writes
     pub fn handle(
         &mut self,
         message: crate::messages::PresetMessage,
+        status: &mut StatusSlot,
         stages: Vec<StageConfig>,
         ir_name: Option<String>,
         ir_gain: f32,
@@ -71,7 +82,20 @@ impl PresetHandler {
         };
 
         match message {
-            PresetMessage::Gui(msg) => return self.preset_bar.handle(msg),
+            PresetMessage::Gui(msg) => {
+                if matches!(
+                    msg,
+                    PresetGuiMessage::ConfirmOverwrite | PresetGuiMessage::CancelOverwrite
+                ) {
+                    status.withdraw(CHANGED_ELSEWHERE);
+                }
+                return self.preset_bar.handle(msg);
+            }
+            // TB-17: while a prompt is up a selection from any source is ignored, so the
+            // pending overwrite / delete keeps its target.
+            PresetMessage::Select(_) if self.preset_bar.has_prompt() => {
+                debug!("Preset selection ignored while a prompt is up");
+            }
             PresetMessage::Select(preset_name) => {
                 if self.selected_preset.as_deref() != Some(preset_name.as_str()) {
                     self.load_preset_by_name(&preset_name);
@@ -92,23 +116,39 @@ impl PresetHandler {
                     if self.preset_manager.preset_exists(&name) {
                         self.preset_bar.show_overwrite_confirmation(name);
                     } else {
-                        self.save_preset(&snapshot(&name), SaveMode::New);
+                        self.save_preset(&snapshot(&name), SaveMode::New, status);
                     }
                 }
             }
             PresetMessage::SaveConfirmed(name) => {
                 debug!("Overwriting preset... {name}");
                 if !name.trim().is_empty() {
-                    self.save_preset(&snapshot(&name), SaveMode::ConfirmedOverwrite);
+                    self.save_preset(&snapshot(&name), SaveMode::ConfirmedOverwrite, status);
                 }
             }
             PresetMessage::Update => {
                 if let Some(name) = self.selected_preset.clone() {
-                    self.save_preset(&snapshot(&name), SaveMode::Update);
+                    self.save_preset(&snapshot(&name), SaveMode::Update, status);
                 }
             }
             PresetMessage::Delete(preset_name) => {
-                self.delete_preset(&preset_name);
+                let was_selected = self.selected_preset.as_deref() == Some(preset_name.as_str());
+                if let Err(reason) = self.delete_preset(&preset_name) {
+                    status.report(
+                        StatusKind::Error,
+                        fill(tr!(status_delete_failed), &[&preset_name, &reason]),
+                        None,
+                    );
+                    return Task::none();
+                }
+                status.report(
+                    StatusKind::Success,
+                    fill(tr!(status_deleted), &[&preset_name]),
+                    None,
+                );
+                if !was_selected {
+                    return Task::none();
+                }
                 if let Some(preset) = self.get_selected_preset() {
                     return build_preset_load_tasks(preset);
                 }
@@ -120,12 +160,43 @@ impl PresetHandler {
         Task::none()
     }
 
-    pub fn view(&self, read_only: bool) -> Element<'static, Message> {
-        self.preset_bar.view(
-            self.selected_preset.clone(),
-            self.available_presets.clone(),
-            read_only,
-        )
+    pub fn view(&self, manages_presets: bool) -> Element<'static, Message> {
+        let (prev, next) = self.neighbours();
+        self.preset_bar.view(BarModel {
+            presets: self.available_presets.clone(),
+            selected: self.selected_preset.clone(),
+            prev,
+            next,
+            manages_presets,
+            looks: self.looks,
+        })
+    }
+
+    /// The presets `‹` and `›` select, in list order, without wrapping (TB-4). A selection no
+    /// longer in the list has the presets either side of where its name sorted (TB-15a).
+    pub fn neighbours(&self) -> (Option<String>, Option<String>) {
+        let Some(selected) = self.selected_preset.as_deref() else {
+            return (None, None);
+        };
+        let list = &self.available_presets;
+        let (before, after) = list.iter().position(|n| n == selected).map_or_else(
+            || {
+                let at = list.partition_point(|n| n.as_str() < selected);
+                (at, at)
+            },
+            |at| (at, at + 1),
+        );
+        let prev = before.checked_sub(1).map(|i| list[i].clone());
+        (prev, list.get(after).cloned())
+    }
+
+    /// Draw the PS-SHARE states (factory, a save in flight, deleted elsewhere); PS-4 sets them.
+    pub const fn set_share_looks(&mut self, looks: ShareLooks) {
+        self.looks = looks;
+    }
+
+    pub const fn share_looks(&self) -> ShareLooks {
+        self.looks
     }
 
     pub fn get_selected_preset(&self) -> Option<Preset> {
@@ -148,9 +219,14 @@ impl PresetHandler {
         self.selected_preset.as_deref()
     }
 
-    /// Whether the overwrite confirmation prompt is on screen.
+    /// Whether a prompt is on screen: the overwrite or, since TB-15, the delete prompt.
     pub const fn is_overwrite_confirmation_visible(&self) -> bool {
-        self.preset_bar.is_overwrite_confirmation_visible()
+        self.preset_bar.has_prompt()
+    }
+
+    /// The question the bar is asking, if any.
+    pub const fn prompt(&self) -> Option<&Prompt> {
+        self.preset_bar.prompt()
     }
 
     /// Whether the Save As name field is open.
@@ -174,10 +250,13 @@ impl PresetHandler {
         }
     }
 
-    fn delete_preset(&mut self, preset_name: &str) {
+    /// Deletes `preset_name`; the selection moves to the next preset, the previous one if it
+    /// was the last, or none (TB-15). On failure nothing changes and the reason is returned.
+    fn delete_preset(&mut self, preset_name: &str) -> Result<(), String> {
+        let at = self.available_presets.iter().position(|n| n == preset_name);
         if let Err(e) = self.preset_manager.delete_preset(preset_name) {
-            error!("Failed to delete preset: {e}");
-            return;
+            error!("Failed to delete preset: {e:#}");
+            return Err(e.root_cause().to_string());
         }
 
         debug!("Deleted preset: {preset_name}");
@@ -185,15 +264,14 @@ impl PresetHandler {
         self.available_presets = preset_names(&self.preset_manager);
 
         if self.selected_preset.as_deref() == Some(preset_name) {
-            if let Some(first) = self.available_presets.first() {
-                self.selected_preset = Some(first.clone());
-            } else {
-                self.selected_preset = None;
-            }
+            let list = &self.available_presets;
+            let at = at.unwrap_or(0).min(list.len().saturating_sub(1));
+            self.selected_preset = list.get(at).cloned();
         }
+        Ok(())
     }
 
-    fn save_preset(&mut self, preset: &Preset, mode: SaveMode) {
+    fn save_preset(&mut self, preset: &Preset, mode: SaveMode, status: &mut StatusSlot) {
         let name = &preset.name;
         match self.preset_manager.save_preset(preset, mode) {
             Ok(()) => {
@@ -202,16 +280,41 @@ impl PresetHandler {
                 self.preset_bar.show_save_input(false);
 
                 self.available_presets = preset_names(&self.preset_manager);
+                status.report(StatusKind::Success, fill(tr!(status_saved), &[name]), None);
             }
             // Another instance saved this name, or changed the file, since we loaded:
             // ask, and Yes sends `SaveConfirmed`. Refresh the list: a NameTaken save rescanned.
-            Err(SaveError::NameTaken | SaveError::ChangedElsewhere) => {
+            Err(e @ (SaveError::NameTaken | SaveError::ChangedElsewhere)) => {
                 debug!("Preset {name} changed on disk; asking before overwriting");
                 self.available_presets = preset_names(&self.preset_manager);
                 self.preset_bar.show_overwrite_confirmation(name.clone());
+                if matches!(e, SaveError::ChangedElsewhere) {
+                    status.report_as(
+                        CHANGED_ELSEWHERE,
+                        StatusKind::Warning,
+                        fill(tr!(status_changed_elsewhere), &[name]),
+                        None,
+                    );
+                }
             }
-            Err(e) => error!("Failed to save preset: {e}"),
+            // SS-8: the selection and the list stay as they were.
+            Err(e) => {
+                error!("Failed to save preset: {e}");
+                status.report(
+                    StatusKind::Error,
+                    fill(tr!(status_save_failed), &[name, &save_reason(&e)]),
+                    None,
+                );
+            }
         }
+    }
+}
+
+/// The system's reason a save failed (SS-5), without the manager's own wording around it.
+fn save_reason(e: &SaveError) -> String {
+    match e {
+        SaveError::WriteFailed(io) => io.to_string(),
+        other => other.to_string(),
     }
 }
 
@@ -347,14 +450,315 @@ mod tests {
     }
 
     fn save(handler: &mut PresetHandler, message: PresetMessage, ir_bypassed: bool) {
-        let _ = handler.handle(
-            message,
-            Vec::new(),
-            Some("cab.wav".to_owned()),
-            1.0,
-            ir_bypassed,
-            0,
-            InputFilterConfig::default(),
+        let _ = send(handler, &mut StatusSlot::default(), message, ir_bypassed);
+    }
+
+    /// `message` through the handler with `status` as the slot; the messages its task sends.
+    fn send(
+        handler: &mut PresetHandler,
+        status: &mut StatusSlot,
+        message: PresetMessage,
+        ir_bypassed: bool,
+    ) -> usize {
+        handler
+            .handle(
+                message,
+                status,
+                Vec::new(),
+                Some("cab.wav".to_owned()),
+                1.0,
+                ir_bypassed,
+                0,
+                InputFilterConfig::default(),
+            )
+            .units()
+    }
+
+    /// The line the slot shows: its kind and text.
+    fn shown(status: &StatusSlot) -> Option<(StatusKind, String)> {
+        use crate::components::status_slot::{BarState, Shown};
+        match status.shown(BarState::default())? {
+            Shown::Line { kind, text, .. } => Some((kind, text.to_owned())),
+            Shown::Hint(_) => None,
+        }
+    }
+
+    /// A handler over `dir` holding presets named `names`, the first selected.
+    fn handler_with(dir: &ScratchDir, names: &[&str]) -> PresetHandler {
+        let mut manager = Manager::new(&dir.0).unwrap();
+        for name in names {
+            let preset = Preset {
+                name: (*name).to_owned(),
+                ..Preset::default()
+            };
+            manager.save_preset(&preset, SaveMode::New).unwrap();
+        }
+        PresetHandler::new(&dir.0).unwrap()
+    }
+
+    fn select(handler: &mut PresetHandler, name: &str) {
+        save(handler, PresetMessage::Select(name.to_owned()), false);
+    }
+
+    /// TB-4: ‹ and › select the neighbours in list order and stop at the ends, never wrapping.
+    #[test]
+    fn prev_and_next_step_through_the_list_without_wrapping() {
+        let mut handler = PresetHandler::new_from_presets(
+            ["A", "B", "C"]
+                .map(|name| Preset {
+                    name: name.to_owned(),
+                    ..Preset::default()
+                })
+                .to_vec(),
+        );
+        let some = |s: &str| Some(s.to_owned());
+        assert_eq!(handler.neighbours(), (None, some("B")), "first: ‹ off");
+
+        let (_, next) = handler.neighbours();
+        select(&mut handler, &next.unwrap());
+        assert_eq!(handler.selected_preset_name(), Some("B"));
+        assert_eq!(handler.neighbours(), (some("A"), some("C")));
+
+        let (_, next) = handler.neighbours();
+        select(&mut handler, &next.unwrap());
+        assert_eq!(handler.neighbours(), (some("B"), None), "last: › off");
+
+        let (prev, _) = handler.neighbours();
+        select(&mut handler, &prev.unwrap());
+        assert_eq!(handler.selected_preset_name(), Some("B"));
+    }
+
+    #[test]
+    fn prev_and_next_are_off_with_no_preset() {
+        let handler = PresetHandler::new_from_presets(Vec::new());
+        assert_eq!(handler.neighbours(), (None, None));
+    }
+
+    /// TB-15a: a selection no longer listed steps to the names either side of where it sorted.
+    #[test]
+    fn a_vanished_selection_steps_from_where_it_sorted() {
+        let mut handler = PresetHandler::new_from_presets(
+            ["A", "C"]
+                .map(|name| Preset {
+                    name: name.to_owned(),
+                    ..Preset::default()
+                })
+                .to_vec(),
+        );
+        handler.selected_preset = Some("B".to_owned());
+        assert_eq!(
+            handler.neighbours(),
+            (Some("A".to_owned()), Some("C".to_owned()))
+        );
+    }
+
+    /// TB-17: while a prompt is up, a Select from any source is ignored and the prompt keeps
+    /// its target; after No, selection works again.
+    #[test]
+    fn select_is_ignored_while_a_prompt_is_up() {
+        let mut handler = PresetHandler::new_from_presets(
+            ["A", "B"]
+                .map(|name| Preset {
+                    name: name.to_owned(),
+                    ..Preset::default()
+                })
+                .to_vec(),
+        );
+        let mut status = StatusSlot::default();
+        let ask = PresetMessage::Gui(PresetGuiMessage::AskDelete("A".to_owned()));
+        send(&mut handler, &mut status, ask, false);
+        let sent = send(
+            &mut handler,
+            &mut status,
+            PresetMessage::Select("B".to_owned()),
+            false,
+        );
+        assert_eq!(sent, 0, "no load");
+        assert_eq!(handler.selected_preset_name(), Some("A"));
+        assert_eq!(handler.prompt(), Some(&Prompt::Delete("A".to_owned())));
+
+        let no = PresetMessage::Gui(PresetGuiMessage::CancelOverwrite);
+        send(&mut handler, &mut status, no, false);
+        select(&mut handler, "B");
+        assert_eq!(handler.selected_preset_name(), Some("B"));
+    }
+
+    #[test]
+    fn the_overwrite_prompt_also_locks_selection() {
+        let dir = ScratchDir::new("overwrite-lock");
+        let mut handler = handler_with(&dir, &["A", "B"]);
+        type_name(&mut handler, "B");
+        save(&mut handler, PresetMessage::Save("B".to_owned()), false);
+        assert_eq!(handler.prompt(), Some(&Prompt::Overwrite("B".to_owned())));
+        select(&mut handler, "B");
+        assert_eq!(handler.selected_preset_name(), Some("A"));
+    }
+
+    /// TB-15: the Delete word only asks; Yes deletes, says so, and selects the next preset.
+    #[test]
+    fn delete_asks_first_and_yes_deletes_and_selects_the_next() {
+        let dir = ScratchDir::new("delete");
+        let mut handler = handler_with(&dir, &["A", "B", "C"]);
+        select(&mut handler, "B");
+        let mut status = StatusSlot::default();
+
+        let ask = PresetMessage::Gui(PresetGuiMessage::AskDelete("B".to_owned()));
+        send(&mut handler, &mut status, ask, false);
+        assert!(
+            handler.get_preset_by_name("B").is_some(),
+            "asking deletes nothing"
+        );
+        assert!(dir.0.read_dir().unwrap().count() == 3);
+
+        // Yes sends `Delete`, which the app routes back here.
+        let yes = PresetMessage::Gui(PresetGuiMessage::ConfirmOverwrite);
+        assert_eq!(send(&mut handler, &mut status, yes, false), 1);
+        assert!(!handler.is_overwrite_confirmation_visible());
+        send(
+            &mut handler,
+            &mut status,
+            PresetMessage::Delete("B".to_owned()),
+            false,
+        );
+        assert!(handler.get_preset_by_name("B").is_none());
+        assert_eq!(handler.selected_preset_name(), Some("C"), "the next one");
+        assert_eq!(
+            shown(&status),
+            Some((StatusKind::Success, "Deleted 'B'".to_owned()))
+        );
+    }
+
+    #[test]
+    fn deleting_the_last_selects_the_previous_then_none() {
+        let dir = ScratchDir::new("delete-last");
+        let mut handler = handler_with(&dir, &["A", "B"]);
+        select(&mut handler, "B");
+        save(&mut handler, PresetMessage::Delete("B".to_owned()), false);
+        assert_eq!(handler.selected_preset_name(), Some("A"));
+        save(&mut handler, PresetMessage::Delete("A".to_owned()), false);
+        assert_eq!(handler.selected_preset_name(), None);
+    }
+
+    /// SS-8: a failed delete is an error line with the system's reason; nothing moves.
+    /// (A file already gone counts as deleted, so the failure is a folder in its place.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_delete_reports_the_reason_and_keeps_the_selection() {
+        crate::i18n::set_language(crate::i18n::Language::English);
+        let dir = ScratchDir::new("delete-fails");
+        let mut handler = handler_with(&dir, &["A", "B"]);
+        let file = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                serde_json::from_slice::<Preset>(&std::fs::read(path).unwrap())
+                    .is_ok_and(|preset| preset.name == "A")
+            })
+            .unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let mut status = StatusSlot::default();
+        let sent = send(
+            &mut handler,
+            &mut status,
+            PresetMessage::Delete("A".to_owned()),
+            false,
+        );
+        assert_eq!(sent, 0, "the rig is not reloaded");
+        assert_eq!(handler.selected_preset_name(), Some("A"));
+        assert_eq!(handler.get_available_presets(), ["A", "B"]);
+        // EISDIR: unlink(2) on a directory.
+        let reason = std::io::Error::from_raw_os_error(21).to_string();
+        assert_eq!(
+            shown(&status),
+            Some((StatusKind::Error, format!("Could not delete 'A': {reason}")))
+        );
+    }
+
+    #[test]
+    fn a_save_says_saved() {
+        crate::i18n::set_language(crate::i18n::Language::English);
+        let dir = ScratchDir::new("saved");
+        let mut handler = PresetHandler::new(&dir.0).unwrap();
+        let mut status = StatusSlot::default();
+        send(
+            &mut handler,
+            &mut status,
+            PresetMessage::Save("Rig".to_owned()),
+            false,
+        );
+        assert_eq!(
+            shown(&status),
+            Some((StatusKind::Success, "Saved 'Rig'".to_owned()))
+        );
+    }
+
+    /// SS-8: a failed save is an error line with the system's reason; the selection, the list
+    /// and the open name field stay.
+    #[test]
+    fn a_failed_save_reports_the_reason_and_leaves_the_selection() {
+        crate::i18n::set_language(crate::i18n::Language::English);
+        let dir = ScratchDir::new("save-fails");
+        let mut handler = handler_with(&dir, &["A"]);
+        std::fs::remove_dir_all(&dir.0).unwrap();
+        type_name(&mut handler, "Rig");
+        let mut status = StatusSlot::default();
+        send(
+            &mut handler,
+            &mut status,
+            PresetMessage::Save("Rig".to_owned()),
+            false,
+        );
+        assert_eq!(handler.selected_preset_name(), Some("A"));
+        assert_eq!(handler.get_available_presets(), ["A"]);
+        assert!(handler.is_save_input_visible(), "the field stays open");
+        let reason = std::io::Error::from_raw_os_error(2).to_string();
+        assert_eq!(
+            shown(&status),
+            Some((StatusKind::Error, format!("Could not save 'Rig': {reason}")))
+        );
+    }
+
+    /// A-2: Update on a file changed elsewhere raises the prompt and a warning saying why,
+    /// which goes once the prompt is answered.
+    #[test]
+    fn changed_elsewhere_warns_until_the_prompt_is_answered() {
+        crate::i18n::set_language(crate::i18n::Language::English);
+        let dir = ScratchDir::new("changed-warning");
+        let mut handler = PresetHandler::new(&dir.0).unwrap();
+        save(&mut handler, PresetMessage::Save("Rig".to_owned()), false);
+        let mut other = Manager::new(&dir.0).unwrap();
+        other
+            .save_preset(&rig_with_ir(false), SaveMode::Update)
+            .unwrap();
+
+        let mut status = StatusSlot::default();
+        send(&mut handler, &mut status, PresetMessage::Update, false);
+        assert_eq!(handler.prompt(), Some(&Prompt::Overwrite("Rig".to_owned())));
+        assert_eq!(
+            shown(&status),
+            Some((
+                StatusKind::Warning,
+                "'Rig' was changed in another window.".to_owned()
+            ))
+        );
+        let no = PresetMessage::Gui(PresetGuiMessage::CancelOverwrite);
+        send(&mut handler, &mut status, no, false);
+        assert_eq!(shown(&status), None);
+    }
+
+    /// The PS-SHARE looks are off until PS-4 sets them.
+    #[test]
+    fn the_share_looks_start_off() {
+        let handler = PresetHandler::new_from_presets(Vec::new());
+        assert_eq!(handler.looks, ShareLooks::default());
+        assert_eq!(
+            ShareLooks::default(),
+            ShareLooks {
+                factory: false,
+                busy: false,
+                gone: false
+            }
         );
     }
 

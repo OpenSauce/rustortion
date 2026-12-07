@@ -4,17 +4,17 @@ use anyhow::{Context, Result};
 use iced::keyboard::Key;
 use iced::keyboard::key::Named;
 use iced::widget::container;
-use iced::{Element, Length, Subscription, Task, Theme, time, time::Duration};
+use iced::{Element, Length, Subscription, Task, Theme, time, time::Duration, time::Instant};
 use log::{debug, error, warn};
 
 use crate::audio::manager::Manager;
 use crate::backend::StandaloneBackend;
-use crate::gui::components::dialogs::settings::SheetContext;
+use crate::gui::components::dialogs::settings::{JackStatus, SheetContext};
 use crate::gui::handlers::midi::MidiHandler;
-use crate::gui::handlers::settings::{LiveHost, SettingsHandler};
+use crate::gui::handlers::settings::{LiveHost, SettingsHandler, SettingsHost, Unapplied};
 use crate::gui::handlers::tuner::TunerHandler;
 use crate::midi::start_midi_manager;
-use crate::settings::{Settings, TrimDebounce};
+use crate::settings::{AudioSettings, Settings, TrimDebounce};
 use rustortion_core::audio::engine::{newly_rejected, rejected_messages_warning};
 use rustortion_ui::app::{SharedApp, UpdateResult};
 use rustortion_ui::backend::ParamBackend;
@@ -23,6 +23,8 @@ use rustortion_ui::components::ir_cabinet_control::IrCabinetControl;
 use rustortion_ui::components::nam_browser::NamBrowser;
 use rustortion_ui::components::peak_meter::PeakMeterDisplay;
 use rustortion_ui::components::pitch_shift_control::PitchShiftControl;
+use rustortion_ui::components::preset_bar::{Recording, elapsed_label};
+use rustortion_ui::components::status_slot::{StatusAction, StatusKind, StatusSlot};
 use rustortion_ui::handlers::hotkey::HotkeyHandler;
 use rustortion_ui::handlers::preset::PresetHandler;
 use rustortion_ui::i18n;
@@ -32,6 +34,7 @@ use rustortion_ui::messages::{
 };
 use rustortion_ui::stages::StageType;
 use rustortion_ui::theme::ColorTheme;
+use rustortion_ui::tr;
 
 const TUNER_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const MIDI_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -165,7 +168,7 @@ impl AmplifierApp {
             hotkey_handler,
             input_filter_config,
             oversampling_factor,
-            is_recording: false,
+            recording: None,
             nam_browser: NamBrowser::default(),
             theme: settings.color_theme,
             show_settings: false,
@@ -257,7 +260,6 @@ impl AmplifierApp {
             Message::Hotkey(HotkeyMessage::ConfirmMapping | HotkeyMessage::RemoveMapping(_))
         );
 
-        let is_preset_delete = matches!(message, Message::Preset(PresetMessage::Delete(_)));
         let is_meter_tick = matches!(message, Message::PeakMeterUpdate);
 
         // Clone preset name for persistence if needed
@@ -351,11 +353,9 @@ impl AmplifierApp {
             self.save_settings();
         }
 
-        if is_preset_delete && let Some(deleted_name) = deleted_preset_name {
-            self.settings.collapsed_stages.remove(&deleted_name);
-            if self.settings.selected_preset == Some(deleted_name) {
-                self.settings.selected_preset = None;
-            }
+        if let Some(deleted) = deleted_preset_name
+            && settle_delete(&mut self.settings, &self.shared.preset_handler, &deleted)
+        {
             self.save_settings();
         }
 
@@ -389,28 +389,34 @@ impl AmplifierApp {
                     .buffer_size()
                     .max(crate::audio::jack::ProcessHandler::MAX_BUFFER_FRAMES);
                 let recording_dir = &self.settings.recording_dir;
-                if let Err(e) = self.shared.backend.manager().engine().start_recording(
+                let started = self.shared.backend.manager().engine().start_recording(
                     sample_rate,
                     recording_dir,
                     max_block_samples,
-                ) {
-                    error!("Failed to start recording: {e}");
-                } else {
-                    self.shared.is_recording = true;
-                    debug!("Recording started");
-                }
+                );
+                recording_started(&mut self.shared, started, Instant::now());
             }
             Message::StopRecording => {
                 self.shared.backend.manager().engine().stop_recording();
-                self.shared.is_recording = false;
-                debug!("Recording stopped");
+                recording_stopped(
+                    &mut self.shared,
+                    &self.settings.recording_dir,
+                    Instant::now(),
+                );
             }
             Message::Settings(msg) => {
-                return self.settings_handler.handle(
-                    msg,
-                    &mut self.settings,
-                    &mut LiveHost(self.shared.backend.manager_mut()),
-                );
+                let discards =
+                    discards_edits(&msg, self.settings_handler.unapplied(&self.settings));
+                let mut host = Rescans::new(LiveHost(self.shared.backend.manager_mut()));
+                let task = self
+                    .settings_handler
+                    .handle(msg, &mut self.settings, &mut host);
+                report_rescan(&mut self.shared.status, host.result);
+                if discards {
+                    let line = tr!(status_settings_discarded);
+                    self.shared.status.report(StatusKind::Info, line, None);
+                }
+                return task;
             }
             Message::Tuner(msg) => {
                 return self
@@ -694,6 +700,106 @@ const fn needs_collapse_persist(message: &Message) -> bool {
     )
 }
 
+/// A start attempt: the recording runs from `now`, or the slot shows why it did not (TB-16).
+fn recording_started<B: ParamBackend>(
+    shared: &mut SharedApp<B>,
+    started: anyhow::Result<()>,
+    now: Instant,
+) {
+    match started {
+        Ok(()) => {
+            shared.recording = Some(Recording::started(now));
+            debug!("Recording started");
+        }
+        Err(e) => {
+            error!("Failed to start recording: {e}");
+            let line = i18n::fill(tr!(status_record_failed), &[&format!("{e:#}")]);
+            shared.status.report(StatusKind::Error, line, None);
+        }
+    }
+}
+
+/// On stop the slot says how long and where, with `Open Folder` (TB-16). The recorder does
+/// not hand its file name back, so the line names the folder it writes to.
+fn recording_stopped<B: ParamBackend>(shared: &mut SharedApp<B>, folder: &str, now: Instant) {
+    let Some(recording) = shared.recording.take() else {
+        return;
+    };
+    debug!("Recording stopped");
+    let time = elapsed_label(now.saturating_duration_since(recording.since()));
+    let line = i18n::fill(tr!(status_recorded), &[&time, folder]);
+    let open = StatusAction::new(
+        tr!(nam_open_folder),
+        Message::Settings(SettingsMessage::OpenRecordingsFolder),
+    );
+    shared.status.report(StatusKind::Success, line, Some(open));
+}
+
+/// The settings host, noting what a `Rescan Models` found so the slot can say it (SE-10).
+struct Rescans<H> {
+    host: H,
+    result: Option<Result<usize, String>>,
+}
+
+impl<H> Rescans<H> {
+    const fn new(host: H) -> Self {
+        Self { host, result: None }
+    }
+}
+
+impl<H: SettingsHost> SettingsHost for Rescans<H> {
+    fn ports(&self) -> (Vec<String>, Vec<String>) {
+        self.host.ports()
+    }
+    fn jack_status(&self) -> JackStatus {
+        self.host.jack_status()
+    }
+    fn apply_audio(&mut self, audio: AudioSettings) {
+        self.host.apply_audio(audio);
+    }
+    fn rescan_nam_models(&mut self, dir: &str) -> Result<usize, String> {
+        let result = self.host.rescan_nam_models(dir);
+        self.result = Some(result.clone());
+        result
+    }
+    fn save(&mut self, settings: &Settings) {
+        self.host.save(settings);
+    }
+    fn open_folder(&mut self, path: &str) {
+        self.host.open_folder(path);
+    }
+}
+
+/// After a Delete: a preset still listed was not deleted, so settings stay as they are (SS-8);
+/// one that is gone loses its collapse state and the selection follows the bar (TB-15).
+/// Returns whether `settings` changed.
+fn settle_delete(settings: &mut Settings, presets: &PresetHandler, deleted: &str) -> bool {
+    if presets.get_preset_by_name(deleted).is_some() {
+        return false;
+    }
+    settings.collapsed_stages.remove(deleted);
+    settings.selected_preset = presets.selected_preset_name().map(str::to_owned);
+    true
+}
+
+/// Whether `message` closes Settings with something still unsaved (SE-9): Close (also Esc and
+/// the scrim) drops Audio edits and a typed path; Apply applies the Audio rows, not the path.
+const fn discards_edits(message: &SettingsMessage, unapplied: Option<Unapplied>) -> bool {
+    match (message, unapplied) {
+        (SettingsMessage::Close, Some(u)) => u.audio || u.models_path,
+        (SettingsMessage::Apply, Some(u)) => u.models_path,
+        _ => false,
+    }
+}
+
+/// `Found <n> models` after a rescan from Settings (SE-10); a failure is only logged, as built.
+fn report_rescan(status: &mut StatusSlot, result: Option<Result<usize, String>>) {
+    if let Some(Ok(count)) = result {
+        let line = i18n::fill(tr!(status_models_found), &[&count.to_string()]);
+        status.report(StatusKind::Info, line, None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -764,7 +870,7 @@ mod tests {
             hotkey_handler: HotkeyHandler::new(hotkeys),
             input_filter_config: InputFilterConfig::default(),
             oversampling_factor: 1,
-            is_recording: false,
+            recording: None,
             nam_browser: NamBrowser::default(),
             theme: rustortion_ui::theme::ColorTheme::default(),
             show_settings: false,
@@ -1251,5 +1357,208 @@ mod tests {
         assert!(adopt_theme(&mut settings, app.theme));
         assert_eq!(settings.color_theme, ColorTheme::Rail);
         assert!(!adopt_theme(&mut settings, app.theme), "saved already");
+    }
+
+    /// The slot's line: kind, text and action label.
+    fn slot_line(app: &SharedApp<NullBackend>) -> Option<(StatusKind, String, Option<String>)> {
+        use rustortion_ui::components::status_slot::{BarState, Shown};
+        match app.status.shown(BarState::default())? {
+            Shown::Line { kind, text, action } => {
+                Some((kind, text.to_owned(), action.map(|a| a.label.to_string())))
+            }
+            Shown::Hint(_) => None,
+        }
+    }
+
+    /// TB-16: recording runs from its start instant; the stop says how long and where, with
+    /// Open Folder, and clears the recording.
+    #[test]
+    fn a_recording_counts_from_its_start_and_reports_on_stop() {
+        i18n::set_language(i18n::Language::English);
+        let mut app = shared_with_k_mapped();
+        let t0 = Instant::now();
+        recording_started(&mut app, Ok(()), t0);
+        assert_eq!(app.recording.map(|r| r.since()), Some(t0));
+
+        // The 1 s tick moves the shown time.
+        let _ = app.update(Message::Status(
+            rustortion_ui::messages::StatusMessage::Tick(t0 + Duration::from_secs(42)),
+        ));
+        assert_eq!(
+            app.recording.map(|r| elapsed_label(r.elapsed())),
+            Some("0:42".to_owned())
+        );
+
+        recording_stopped(&mut app, "/rec", t0 + Duration::from_secs(43));
+        assert!(app.recording.is_none());
+        assert_eq!(
+            slot_line(&app),
+            Some((
+                StatusKind::Success,
+                "Recorded 0:43 to /rec".to_owned(),
+                Some("Open Folder".to_owned())
+            ))
+        );
+    }
+
+    #[test]
+    fn a_failed_start_is_an_error_line_and_no_recording() {
+        i18n::set_language(i18n::Language::English);
+        let mut app = shared_with_k_mapped();
+        recording_started(&mut app, Err(anyhow::anyhow!("disk full")), Instant::now());
+        assert!(app.recording.is_none());
+        assert_eq!(
+            slot_line(&app),
+            Some((
+                StatusKind::Error,
+                "Could not start recording: disk full".to_owned(),
+                None
+            ))
+        );
+    }
+
+    /// SE-9: closing with Audio edits or a typed path drops them, and says so; Apply applies
+    /// the Audio rows, so only an uncommitted path makes it say so.
+    #[test]
+    fn closing_settings_with_unapplied_edits_says_they_were_dropped() {
+        let mut handler = SettingsHandler::new(&AudioSettings::default());
+        let mut settings = Settings::default();
+        let mut host = FakeHost::default();
+        assert_eq!(handler.unapplied(&settings), None, "closed");
+        assert!(!discards_edits(&SettingsMessage::Close, None));
+
+        let _ = handler.handle(SettingsMessage::Open, &mut settings, &mut host);
+        let clean = handler.unapplied(&settings);
+        assert!(!discards_edits(&SettingsMessage::Close, clean));
+        assert!(!discards_edits(&SettingsMessage::Apply, clean));
+
+        let other = settings.audio.buffer_size * 2;
+        let _ = handler.handle(
+            SettingsMessage::BufferSizeChanged(other),
+            &mut settings,
+            &mut host,
+        );
+        let audio = handler.unapplied(&settings);
+        assert!(discards_edits(&SettingsMessage::Close, audio));
+        assert!(!discards_edits(&SettingsMessage::Apply, audio));
+        assert!(!discards_edits(&SettingsMessage::RefreshPorts, audio));
+
+        let _ = handler.handle(
+            SettingsMessage::NamDirChanged("/typed".into()),
+            &mut settings,
+            &mut host,
+        );
+        let path = handler.unapplied(&settings);
+        assert_eq!(
+            path,
+            Some(Unapplied {
+                audio: true,
+                models_path: true
+            })
+        );
+        assert!(discards_edits(&SettingsMessage::Apply, path));
+    }
+
+    /// SE-10: Rescan Models in Settings says how many models it found; a failure stays a log line.
+    #[test]
+    fn a_settings_rescan_reports_the_model_count() {
+        i18n::set_language(i18n::Language::English);
+        let mut app = shared_with_k_mapped();
+        let mut handler = SettingsHandler::new(&AudioSettings::default());
+        let mut settings = Settings::default();
+        let mut host = Rescans::new(FakeHost::default());
+        let _ = handler.handle(SettingsMessage::RescanNamModels, &mut settings, &mut host);
+        report_rescan(&mut app.status, host.result);
+        assert_eq!(
+            slot_line(&app),
+            Some((StatusKind::Info, "Found 3 models".to_owned(), None))
+        );
+
+        let mut quiet = shared_with_k_mapped();
+        let mut host = Rescans::new(FakeHost {
+            rescan_fails: true,
+            ..FakeHost::default()
+        });
+        let _ = handler.handle(SettingsMessage::RescanNamModels, &mut settings, &mut host);
+        report_rescan(&mut quiet.status, host.result);
+        assert_eq!(slot_line(&quiet), None);
+
+        let mut idle = shared_with_k_mapped();
+        let mut host = Rescans::new(FakeHost::default());
+        let _ = handler.handle(SettingsMessage::Close, &mut settings, &mut host);
+        report_rescan(&mut idle.status, host.result);
+        assert_eq!(slot_line(&idle), None, "no rescan, no line");
+    }
+
+    /// Presets "A", "B", "C" saved in `dir`, "B" selected, and settings to match.
+    fn deleting_setup(dir: &std::path::Path) -> (SharedApp<NullBackend>, Settings) {
+        use rustortion_core::preset::{Manager, Preset, SaveMode};
+        let mut manager = Manager::new(dir).unwrap();
+        for name in ["A", "B", "C"] {
+            let preset = Preset {
+                name: name.to_owned(),
+                ..Preset::default()
+            };
+            manager.save_preset(&preset, SaveMode::New).unwrap();
+        }
+        let mut app = shared_with_k_mapped();
+        app.preset_handler = PresetHandler::new(dir).unwrap();
+        let _ = app.update(Message::Preset(PresetMessage::Select("B".to_owned())));
+        let mut settings = Settings {
+            selected_preset: Some("B".to_owned()),
+            ..Settings::default()
+        };
+        settings.collapsed_stages.insert("B".to_owned(), vec![true]);
+        settings
+            .collapsed_stages
+            .insert("C".to_owned(), vec![false, true]);
+        (app, settings)
+    }
+
+    /// TB-15: a delete that worked stores the preset the bar moved to, so a restart opens it
+    /// with its own collapse state; the deleted preset's state goes.
+    #[test]
+    fn a_delete_stores_the_preset_the_bar_moved_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut settings) = deleting_setup(dir.path());
+        let _ = app.update(Message::Preset(PresetMessage::Delete("B".to_owned())));
+        assert_eq!(app.preset_handler.selected_preset_name(), Some("C"));
+
+        assert!(settle_delete(&mut settings, &app.preset_handler, "B"));
+        assert_eq!(settings.selected_preset.as_deref(), Some("C"));
+        assert!(!settings.collapsed_stages.contains_key("B"));
+        assert_eq!(settings.collapsed_stages["C"], [false, true]);
+    }
+
+    /// SS-8: a failed delete keeps the selection on screen, so settings keep it too.
+    /// (A file already gone counts as deleted, so the failure is a folder in its place.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_delete_leaves_the_settings_alone() {
+        use rustortion_core::preset::Preset;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut settings) = deleting_setup(dir.path());
+        let file = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                serde_json::from_slice::<Preset>(&std::fs::read(path).unwrap())
+                    .is_ok_and(|preset| preset.name == "B")
+            })
+            .unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let before = (
+            settings.selected_preset.clone(),
+            settings.collapsed_stages.clone(),
+        );
+        let _ = app.update(Message::Preset(PresetMessage::Delete("B".to_owned())));
+        assert_eq!(app.preset_handler.selected_preset_name(), Some("B"));
+
+        assert!(!settle_delete(&mut settings, &app.preset_handler, "B"));
+        assert_eq!(
+            (settings.selected_preset, settings.collapsed_stages),
+            before
+        );
     }
 }
