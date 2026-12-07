@@ -81,6 +81,17 @@ pub const fn block_color(state: BlockState, hovered: bool, p: &Palette) -> Color
     }
 }
 
+/// A clickable word: no box in any state, so every line starts exactly on the edge (T-9).
+fn block_style(state: BlockState) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            text_color: block_color(state, hovered, &Palette::of(theme)),
+            ..button::Style::default()
+        }
+    }
+}
+
 /// A NAM stage warns when its model is not loaded or runs at another rate than the engine.
 pub fn nam_warns(
     cfg: &NamConfig,
@@ -181,14 +192,7 @@ pub fn view(blocks: Vec<Block>) -> Element<'static, Message> {
             Some(on_press) => button(word(block.label))
                 .padding(0)
                 .on_press(on_press)
-                .style(move |theme: &iced::Theme, status| {
-                    let hovered =
-                        matches!(status, button::Status::Hovered | button::Status::Pressed);
-                    button::Style {
-                        text_color: block_color(state, hovered, &Palette::of(theme)),
-                        ..button::Style::default()
-                    }
-                })
+                .style(block_style(state))
                 .into(),
             None => word(block.label)
                 .style(move |theme: &iced::Theme| text::Style {
@@ -274,6 +278,20 @@ mod tests {
                 "{state:?} {hovered}"
             );
         }
+    }
+
+    #[test]
+    fn chain_words_have_no_hover_box() {
+        let theme = crate::theme::ColorTheme::Rail.theme();
+        let style = block_style(BlockState::Other);
+        for status in [
+            button::Status::Active,
+            button::Status::Hovered,
+            button::Status::Pressed,
+        ] {
+            assert_eq!(style(&theme, status).background, None, "{status:?}");
+        }
+        assert_eq!(style(&theme, button::Status::Hovered).text_color, TEXT);
     }
 
     fn nam(model: Option<&str>) -> StageConfig {
