@@ -238,6 +238,14 @@ pub fn all() -> Vec<Scene> {
             (800.0, 600.0),
             chain_wrap,
         ),
+        // RL-3 AM-5: NAM link rows loaded, model missing, empty, at another rate, and missing
+        // but bypassed (only BYPASSED).
+        Scene::new(
+            "standalone-amp-nam-tags-800x600",
+            Standalone,
+            (800.0, 600.0),
+            nam_tags,
+        ),
         // 10 px shorter, so Tone Stack's pick list straddles the list's bottom edge: tiny-skia
         // draws its text past the clip (README, "Known renderer difference").
         Scene::new(
@@ -548,6 +556,27 @@ fn chain_wrap() -> Vec<Message> {
         Message::ToggleStageBypass(11),
         Message::ToggleStageBypass(15),
         Message::IrBypassed(true),
+    ]
+}
+
+/// Five NAM stages, one per link-row tag state (AM-5); the last is bypassed.
+fn nam_tags() -> Vec<Message> {
+    let nam = |model: Option<&str>| {
+        StageConfig::Nam(NamConfig {
+            model_name: model.map(str::to_owned),
+            ..NamConfig::default()
+        })
+    };
+    vec![
+        Message::SetStages(vec![
+            nam(Some(SCENE_NAM_MODEL)),
+            nam(Some(SCENE_MISSING_MODEL)),
+            nam(None),
+            nam(Some(SCENE_RATE_MODEL)),
+            nam(Some(SCENE_MISSING_MODEL)),
+        ]),
+        Message::TabSelected(Tab::Amp),
+        Message::ToggleStageBypass(4),
     ]
 }
 

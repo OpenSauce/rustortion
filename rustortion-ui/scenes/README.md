@@ -30,6 +30,9 @@ its Open Folder action, a clip warning and a save error; the recording and error
 the slot's edge. `src/scenes/checks.rs` checks against the same scene with an empty slot that only
 the slot's pixels change.
 `standalone-amp-1700x800` shows the content column stopping at 1040 px and centring (330–1370).
+`standalone-amp-nam-tags-800x600` is the AMP tab with five NAM link rows, one per tag state (RL-3
+AM-5): loaded (no tag), model missing, empty (`NAM 3` alone), at another rate, and missing but
+bypassed (only `BYPASSED`); the chain's NAM words warn for the same three.
 `standalone-chain-wrap-800x600` loads a 20-stage chain (24 footer blocks) so the chain wraps to a
 second line; it has bypassed stages (struck through), a NAM stage whose model is not in the registry (warning colour and "!")
 and the IR bypassed (CAB struck through).
