@@ -88,7 +88,11 @@ pub struct Settings {
     pub ir_dir: String,
     #[serde(default = "default_nam_dir")]
     pub nam_dir: String,
+    /// Read only as a source for the one-time import; presets live in the user folder (PS-4).
     pub preset_dir: String,
+    /// Canonical folders already imported into the user preset folder, never read again.
+    #[serde(default)]
+    pub migrated_from: Vec<PathBuf>,
     pub ir_bypassed: bool,
     pub selected_preset: Option<String>,
     #[serde(default)]
@@ -190,6 +194,7 @@ impl Default for Settings {
             ir_dir: "./impulse_responses".to_string(),
             nam_dir: default_nam_dir(),
             preset_dir: "./presets".to_string(),
+            migrated_from: Vec::new(),
             ir_bypassed: false,
             selected_preset: None,
             language: Language::default(),
@@ -547,6 +552,27 @@ mod tests {
         assert_eq!(
             debounce.poll(&saved, (-20.0, 3.0), ms(4500)),
             Some((-20.0, 3.0))
+        );
+    }
+
+    /// PS-4: settings written before the one-time import load with nothing imported yet.
+    #[test]
+    fn settings_without_migrated_from_load_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut json = serde_json::to_value(Settings::default()).unwrap();
+        json.as_object_mut().unwrap().remove("migrated_from");
+        fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        assert!(Settings::load_from(&path).unwrap().migrated_from.is_empty());
+
+        let settings = Settings {
+            migrated_from: vec![PathBuf::from("/old/presets")],
+            ..Settings::default()
+        };
+        settings.save_to(&path).unwrap();
+        assert_eq!(
+            Settings::load_from(&path).unwrap().migrated_from,
+            [PathBuf::from("/old/presets")]
         );
     }
 

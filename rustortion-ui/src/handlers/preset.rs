@@ -1,10 +1,8 @@
-use anyhow::Result;
 use iced::Element;
 use iced::Task;
-use log::{debug, error};
+use log::{debug, error, warn};
 use std::collections::HashSet;
 use std::future::Future;
-use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -21,7 +19,7 @@ use crate::stages::StageConfig;
 use crate::tr;
 use rustortion_core::preset::manager::Baseline;
 use rustortion_core::preset::{
-    InputFilterConfig, Manager, Preset, PresetList, PresetRef, SaveMode, Source,
+    InputFilterConfig, Manager, MigrationReport, Preset, PresetList, PresetRef, SaveMode, Source,
 };
 
 /// The status line an overwrite prompt raised by a save elsewhere carries; it goes when the
@@ -101,8 +99,8 @@ fn cutoffs_match(a: f32, b: f32) -> bool {
 
 /// Where the presets live.
 enum Store {
-    /// Read and written in place on the GUI thread: a folder, or the plugin's fixed list.
-    /// One namespace, so every ref is a user ref.
+    /// The plugin's fixed list, read-only (it has no Save or Delete). One namespace, so every
+    /// ref is a user ref.
     Local(Manager),
     /// The shared library behind the I/O worker (PS-SHARE); the GUI thread never touches disk.
     Shared(Shared),
@@ -158,13 +156,6 @@ pub struct PresetHandler {
 }
 
 impl PresetHandler {
-    pub fn new(preset_dir: impl AsRef<Path>) -> Result<Self> {
-        Ok(Self::with_store(
-            Store::Local(Manager::new(preset_dir)?),
-            None,
-        ))
-    }
-
     /// Create a read-only preset handler from a pre-loaded list of presets.
     /// Used by the plugin to serve embedded factory presets without filesystem access.
     pub fn new_from_presets(presets: Vec<Preset>) -> Self {
@@ -201,10 +192,30 @@ impl PresetHandler {
         };
         handler.refresh_list();
         let selected = selected
-            .filter(|r| handler.entry(r).is_some())
+            .and_then(|r| handler.resolve_ref(&r))
             .or_else(|| handler.refs.first().cloned());
         handler.select(selected);
         handler
+    }
+
+    /// The listed ref `preset_ref` stands for: itself, or for an unlisted `Factory` ref the
+    /// user preset of that name (C5). `None`: not listed.
+    fn resolve_ref(&self, preset_ref: &PresetRef) -> Option<PresetRef> {
+        match &self.store {
+            Store::Local(_) => self.entry(preset_ref).map(|_| preset_ref.clone()),
+            Store::Shared(shared) => shared.list.resolve(preset_ref).cloned(),
+        }
+    }
+
+    /// C5 after a new list: a selection now listed under another ref (a fallback since
+    /// seeded) moves to it, that preset the baseline; nothing is reloaded.
+    fn follow_selection(&mut self) {
+        let Some(selected) = self.selected.clone() else {
+            return;
+        };
+        if let Some(resolved) = self.resolve_ref(&selected).filter(|r| *r != selected) {
+            self.select(Some(resolved));
+        }
     }
 
     /// Rebuild the display order from the store; the selection stays by ref.
@@ -375,14 +386,14 @@ impl PresetHandler {
                     if self.entry(&PresetRef::user(&name)).is_some() {
                         self.preset_bar.show_overwrite_confirmation(name);
                     } else {
-                        return self.save(snapshot(&name), SaveMode::New, status);
+                        return self.save(snapshot(&name), SaveMode::New);
                     }
                 }
             }
             PresetMessage::SaveConfirmed(name) => {
                 debug!("Overwriting preset... {name}");
                 if !name.trim().is_empty() {
-                    return self.save(snapshot(&name), SaveMode::ConfirmedOverwrite, status);
+                    return self.save(snapshot(&name), SaveMode::ConfirmedOverwrite);
                 }
             }
             // TB-5: nothing to write unless edited; a vanished file is written again (TB-15a).
@@ -391,7 +402,7 @@ impl PresetHandler {
             }
             PresetMessage::Update => {
                 if let Some(selected) = self.selected.clone() {
-                    return self.save(snapshot(&selected.name), SaveMode::Update, status);
+                    return self.save(snapshot(&selected.name), SaveMode::Update);
                 }
             }
             // TB-9: the baseline, not the file, in one step; off while not edited.
@@ -405,7 +416,7 @@ impl PresetHandler {
                     return (self.send_load(messages), None);
                 }
             }
-            PresetMessage::Delete(name) => return self.delete(&name, status),
+            PresetMessage::Delete(name) => return self.delete(&name),
             PresetMessage::Poll => return (Task::none(), self.poll()),
             PresetMessage::BusyTick => {
                 if self.writing() {
@@ -486,6 +497,13 @@ impl PresetHandler {
         }
     }
 
+    /// `forget_gone` for a selection moved without a status slot (`load_preset_by_name`).
+    fn settle_gone(&mut self, status: &mut StatusSlot) {
+        if self.gone_warned.is_some() && self.gone_warned != self.selected {
+            self.forget_gone(status);
+        }
+    }
+
     const fn writing(&self) -> bool {
         matches!(&self.store, Store::Shared(s) if s.writing.is_some())
     }
@@ -495,29 +513,13 @@ impl PresetHandler {
         matches!(&self.store, Store::Shared(s) if !s.stopped)
     }
 
-    fn save(
-        &mut self,
-        preset: Preset,
-        mode: SaveMode,
-        status: &mut StatusSlot,
-    ) -> (Task<Message>, Option<StoreFuture>) {
+    fn save(&mut self, preset: Preset, mode: SaveMode) -> (Task<Message>, Option<StoreFuture>) {
         let from = self.selected.clone();
         // M1: Update checks the file against the bytes this window loaded or last saved.
         let bytes = self.baseline.as_ref().and_then(|b| b.bytes);
         match &mut self.store {
-            Store::Local(manager) => {
-                let result = manager
-                    .save_preset(&preset, mode)
-                    .map(|()| None)
-                    .map_err(StoreFailure::from);
-                // A failed write may have emptied the manager's list; the shown one stays (SS-8).
-                if matches!(
-                    result,
-                    Ok(_) | Err(StoreFailure::NameTaken | StoreFailure::ChangedElsewhere)
-                ) {
-                    self.refresh_list();
-                }
-                self.settle_save(preset, from.as_ref(), result, status);
+            Store::Local(_) => {
+                debug!("Save ignored: this preset list is read-only");
                 (Task::none(), None)
             }
             Store::Shared(shared) => {
@@ -537,11 +539,7 @@ impl PresetHandler {
 
     /// Deletes `name`; if it was selected, the selection moves to the next preset, the
     /// previous one if it was the last, or none (TB-15).
-    fn delete(
-        &mut self,
-        name: &str,
-        status: &mut StatusSlot,
-    ) -> (Task<Message>, Option<StoreFuture>) {
+    fn delete(&mut self, name: &str) -> (Task<Message>, Option<StoreFuture>) {
         let target = self
             .selected
             .clone()
@@ -555,16 +553,9 @@ impl PresetHandler {
         }
         let next = self.after_delete(&target);
         match &mut self.store {
-            Store::Local(manager) => {
-                let result = manager.delete_preset(name).map(|()| None).map_err(|e| {
-                    error!("Failed to delete preset: {e:#}");
-                    StoreFailure::Delete(e.root_cause().to_string())
-                });
-                if result.is_ok() {
-                    debug!("Deleted preset: {name}");
-                    self.refresh_list();
-                }
-                (self.settle_delete(&target, next, result, status), None)
+            Store::Local(_) => {
+                debug!("Delete ignored: this preset list is read-only");
+                (Task::none(), None)
             }
             Store::Shared(shared) => {
                 let seq = shared.take_seq();
@@ -641,6 +632,7 @@ impl PresetHandler {
                 shared.list = list;
                 shared.list_seq = seq;
                 self.refresh_list();
+                self.follow_selection();
             }
         }
         if !matches!(op, StoreOp::Poll) {
@@ -849,7 +841,7 @@ impl PresetHandler {
     }
 
     /// Select `name` (a user preset first), its stored state the new baseline; the caller
-    /// loads the rig.
+    /// loads the rig. A vanished selection's warning goes when the update ends (`settle_gone`).
     pub fn load_preset_by_name(&mut self, name: &str) {
         if let Some(preset_ref) = self.resolve_name(name) {
             self.select(Some(preset_ref));
@@ -926,6 +918,43 @@ fn report_failure(status: &mut StatusSlot, failure: &StoreFailure, doing: Doing<
     status.report(kind, text, None);
 }
 
+/// Start-up's preset lines (SS-2).
+///
+/// `Imported <n> presets from <folders>`, then a warning for files the import could not read
+/// (named in the log), then a folder that could not be set up; each outranks the last (SS-3).
+pub fn report_preset_setup(
+    status: &mut StatusSlot,
+    migration: &MigrationReport,
+    seed_failure: Option<&str>,
+) {
+    if !migration.imported.is_empty() {
+        let folders: Vec<String> = migration
+            .sources_read
+            .iter()
+            .map(|dir| dir.display().to_string())
+            .collect();
+        let count = migration.imported.len().to_string();
+        let line = fill(tr!(status_imported), &[&count, &folders.join(", ")]);
+        status.report(StatusKind::Info, line, None);
+    }
+    for file in &migration.unreadable {
+        warn!("Could not import {}: unreadable", file.display());
+    }
+    for (file, why) in &migration.failed {
+        warn!("Could not import {}: {why}", file.display());
+    }
+    let unread = migration.unreadable.len() + migration.failed.len();
+    if unread > 0 {
+        let line = fill(tr!(status_unreadable), &[&unread.to_string()]);
+        status.report(StatusKind::Warning, line, None);
+    }
+    if let Some(why) = seed_failure {
+        error!("Could not set up the preset folder: {why}");
+        let line = fill(tr!(status_seed_failed), &[why]);
+        status.report(StatusKind::Error, line, None);
+    }
+}
+
 impl<B: ParamBackend> SharedApp<B> {
     /// The live rig as an unnamed preset: what a save would write.
     pub fn rig_preset(&self) -> Preset {
@@ -949,6 +978,32 @@ impl<B: ParamBackend> SharedApp<B> {
     pub fn refresh_edited(&mut self) {
         let rig = self.rig_preset();
         self.preset_handler.refresh_edited(&rig);
+        self.preset_handler.settle_gone(&mut self.status);
+    }
+}
+
+/// `future` resolved on a helper thread, bounded so a hung worker fails the test.
+#[cfg(test)]
+pub(crate) fn wait_store(future: StoreFuture) -> PresetMessage {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(iced::futures::executor::block_on(future));
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the store reply did not arrive")
+}
+
+#[cfg(test)]
+impl<B: ParamBackend> SharedApp<B> {
+    /// `message` as `update` handles it, with its store request awaited and the reply sent
+    /// through `update` too (tests have no runtime to run `Task::perform`).
+    pub(crate) fn update_preset_and_wait(&mut self, message: PresetMessage) {
+        let rig = self.rig_preset();
+        let (_, store) = self.preset_handler.step(message, &mut self.status, rig);
+        self.refresh_edited();
+        if let Some(future) = store {
+            let _ = self.update(Message::Preset(wait_store(future)));
+        }
     }
 }
 
@@ -1075,25 +1130,24 @@ mod tests {
         let _ = send(handler, &mut StatusSlot::default(), message, ir_bypassed);
     }
 
-    /// `message` through the handler with `status` as the slot; the messages its task sends.
+    /// `message` through the handler with `status` as the slot, a store request awaited and its
+    /// reply fed back; the messages the tasks send.
     fn send(
         handler: &mut PresetHandler,
         status: &mut StatusSlot,
         message: PresetMessage,
         ir_bypassed: bool,
     ) -> usize {
-        handler
-            .handle(
-                message,
-                status,
-                Vec::new(),
-                Some("cab.wav".to_owned()),
-                1.0,
-                ir_bypassed,
-                0,
-                InputFilterConfig::default(),
-            )
-            .units()
+        let live = rig_snapshot(
+            "",
+            Vec::new(),
+            Some("cab.wav".to_owned()),
+            1.0,
+            ir_bypassed,
+            0,
+            InputFilterConfig::default(),
+        );
+        drive(handler, status, message, &live)
     }
 
     /// The line the slot shows: its kind and text.
@@ -1115,7 +1169,25 @@ mod tests {
             };
             manager.save_preset(&preset, SaveMode::New).unwrap();
         }
-        PresetHandler::new(&dir.0).unwrap()
+        on_disk(dir)
+    }
+
+    /// The shared library over `dir` with every shipped name recorded as seeded, so only the
+    /// folder's own files are listed; the first selected.
+    fn on_disk(dir: &ScratchDir) -> PresetHandler {
+        use rustortion_core::preset::load_factory_presets;
+        use rustortion_core::preset::seed::SEED_RECORD;
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let names: Vec<String> = load_factory_presets()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        let record = serde_json::json!({ "version": 1, "names": names });
+        std::fs::write(dir.0.join(SEED_RECORD), record.to_string()).unwrap();
+        let library = PresetLibrary::open(&dir.0).unwrap();
+        let list = library.list();
+        PresetHandler::shared(PresetIo::spawn(library), list, None)
     }
 
     fn select(handler: &mut PresetHandler, name: &str) {
@@ -1230,7 +1302,7 @@ mod tests {
             handler.get_preset_by_name("B").is_some(),
             "asking deletes nothing"
         );
-        assert!(dir.0.read_dir().unwrap().count() == 3);
+        assert_eq!(files_named(&dir, "B"), 1, "asking deletes nothing on disk");
 
         // Yes sends `Delete`, which the app routes back here.
         let yes = PresetMessage::Gui(PresetGuiMessage::ConfirmOverwrite);
@@ -1262,23 +1334,20 @@ mod tests {
     }
 
     /// SS-8: a failed delete is an error line with the system's reason; nothing moves.
-    /// (A file already gone counts as deleted, so the failure is a folder in its place.)
-    #[cfg(target_os = "linux")]
+    /// (A file already gone counts as deleted, so the failure is a folder it cannot leave.)
+    #[cfg(unix)]
     #[test]
     fn a_failed_delete_reports_the_reason_and_keeps_the_selection() {
+        use std::os::unix::fs::PermissionsExt;
         crate::i18n::set_language(crate::i18n::Language::English);
         let dir = ScratchDir::new("delete-fails");
         let mut handler = handler_with(&dir, &["A", "B"]);
-        let file = std::fs::read_dir(&dir.0)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| {
-                serde_json::from_slice::<Preset>(&std::fs::read(path).unwrap())
-                    .is_ok_and(|preset| preset.name == "A")
-            })
-            .unwrap();
-        std::fs::remove_file(&file).unwrap();
-        std::fs::create_dir(&file).unwrap();
+        let _guard = RestorePerms(&dir.0);
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o500)).unwrap();
+        if std::fs::write(dir.0.join("probe.txt"), "x").is_ok() {
+            eprintln!("skipped: mode 500 does not block this user (root?)");
+            return;
+        }
         let mut status = StatusSlot::default();
         let sent = send(
             &mut handler,
@@ -1289,8 +1358,7 @@ mod tests {
         assert_eq!(sent, 0, "the rig is not reloaded");
         assert_eq!(handler.selected_preset_name(), Some("A"));
         assert_eq!(handler.get_available_presets(), ["A", "B"]);
-        // EISDIR: unlink(2) on a directory.
-        let reason = std::io::Error::from_raw_os_error(21).to_string();
+        let reason = std::io::Error::from_raw_os_error(13).to_string();
         assert_eq!(
             shown(&status),
             Some((StatusKind::Error, format!("Could not delete 'A': {reason}")))
@@ -1301,7 +1369,7 @@ mod tests {
     fn a_save_says_saved() {
         crate::i18n::set_language(crate::i18n::Language::English);
         let dir = ScratchDir::new("saved");
-        let mut handler = PresetHandler::new(&dir.0).unwrap();
+        let mut handler = on_disk(&dir);
         let mut status = StatusSlot::default();
         send(
             &mut handler,
@@ -1315,39 +1383,13 @@ mod tests {
         );
     }
 
-    /// SS-8: a failed save is an error line with the system's reason; the selection, the list
-    /// and the open name field stay.
-    #[test]
-    fn a_failed_save_reports_the_reason_and_leaves_the_selection() {
-        crate::i18n::set_language(crate::i18n::Language::English);
-        let dir = ScratchDir::new("save-fails");
-        let mut handler = handler_with(&dir, &["A"]);
-        std::fs::remove_dir_all(&dir.0).unwrap();
-        type_name(&mut handler, "Rig");
-        let mut status = StatusSlot::default();
-        send(
-            &mut handler,
-            &mut status,
-            PresetMessage::Save("Rig".to_owned()),
-            false,
-        );
-        assert_eq!(handler.selected_preset_name(), Some("A"));
-        assert_eq!(handler.get_available_presets(), ["A"]);
-        assert!(handler.is_save_input_visible(), "the field stays open");
-        let reason = std::io::Error::from_raw_os_error(2).to_string();
-        assert_eq!(
-            shown(&status),
-            Some((StatusKind::Error, format!("Could not save 'Rig': {reason}")))
-        );
-    }
-
     /// A-2: Update on a file changed elsewhere raises the prompt and a warning saying why,
     /// which goes once the prompt is answered.
     #[test]
     fn changed_elsewhere_warns_until_the_prompt_is_answered() {
         crate::i18n::set_language(crate::i18n::Language::English);
         let dir = ScratchDir::new("changed-warning");
-        let mut handler = PresetHandler::new(&dir.0).unwrap();
+        let mut handler = on_disk(&dir);
         save(&mut handler, PresetMessage::Save("Rig".to_owned()), false);
         let mut other = Manager::new(&dir.0).unwrap();
         other
@@ -1393,25 +1435,24 @@ mod tests {
             .clone()
     }
 
-    /// `message` through the handler with `rig` as the live rig; the messages its task sends.
+    /// `message` through the handler with `rig` as the live rig (as `handle` snapshots it);
+    /// the messages the tasks send.
     fn send_rig(
         handler: &mut PresetHandler,
         status: &mut StatusSlot,
         message: PresetMessage,
         rig: &Preset,
     ) -> usize {
-        handler
-            .handle(
-                message,
-                status,
-                rig.stages.clone(),
-                rig.ir_name.clone(),
-                rig.ir_gain,
-                rig.ir_enabled == Some(false),
-                rig.pitch_shift_semitones,
-                rig.input_filters,
-            )
-            .units()
+        let live = rig_snapshot(
+            "",
+            rig.stages.clone(),
+            rig.ir_name.clone(),
+            rig.ir_gain,
+            rig.ir_enabled == Some(false),
+            rig.pitch_shift_semitones,
+            rig.input_filters,
+        );
+        drive(handler, status, message, &live)
     }
 
     /// A rig as the app holds one (every field set, the IR on), at `pitch` semitones.
@@ -1441,7 +1482,7 @@ mod tests {
     #[test]
     fn every_save_moves_the_baseline() {
         let dir = ScratchDir::new("baseline-saves");
-        let mut handler = PresetHandler::new(&dir.0).unwrap();
+        let mut handler = on_disk(&dir);
         let mut status = StatusSlot::default();
         assert!(!handler.is_edited(&rig(5)), "no preset is never edited");
 
@@ -1469,7 +1510,7 @@ mod tests {
     #[test]
     fn update_and_revert_do_nothing_unless_edited() {
         let dir = ScratchDir::new("baseline-unedited");
-        let mut handler = PresetHandler::new(&dir.0).unwrap();
+        let mut handler = on_disk(&dir);
         save_rig(&mut handler, "Rig", &rig(0));
         let mut other = Manager::new(&dir.0).unwrap();
         let outside = Preset {
@@ -1507,7 +1548,7 @@ mod tests {
     fn a_rescan_moves_nothing_and_revert_sends_the_copy_in_memory() {
         crate::i18n::set_language(crate::i18n::Language::English);
         let dir = ScratchDir::new("baseline-rescan");
-        let mut handler = PresetHandler::new(&dir.0).unwrap();
+        let mut handler = on_disk(&dir);
         save_rig(&mut handler, "Rig", &rig(0));
 
         let mut other = Manager::new(&dir.0).unwrap();
@@ -1606,7 +1647,7 @@ mod tests {
             };
             manager.save_preset(&preset, SaveMode::New).unwrap();
         }
-        let mut handler = PresetHandler::new(&dir.0).unwrap();
+        let mut handler = on_disk(&dir);
         assert!(!handler.is_edited(&rig(1)));
         send_rig(
             &mut handler,
@@ -1631,7 +1672,7 @@ mod tests {
     #[test]
     fn every_save_path_writes_the_ir_switch() {
         let dir = ScratchDir::new("saves");
-        let mut handler = PresetHandler::new(&dir.0).unwrap();
+        let mut handler = on_disk(&dir);
 
         save(&mut handler, PresetMessage::Save("Rig".to_owned()), true);
         assert_eq!(stored_ir_enabled(&dir, "Rig"), Some(false));
@@ -1666,7 +1707,7 @@ mod tests {
     #[test]
     fn enter_saves_a_new_name_and_prompts_on_an_existing_one() {
         let dir = ScratchDir::new("enter");
-        let mut handler = PresetHandler::new(&dir.0).unwrap();
+        let mut handler = on_disk(&dir);
 
         type_name(&mut handler, "Rig");
         save(&mut handler, PresetMessage::Save("Rig".to_owned()), false);
@@ -1710,7 +1751,7 @@ mod tests {
     #[test]
     fn save_of_a_name_saved_elsewhere_raises_the_prompt() {
         let dir = ScratchDir::new("saved-elsewhere");
-        let mut handler = PresetHandler::new(&dir.0).unwrap();
+        let mut handler = on_disk(&dir);
 
         let mut other = Manager::new(&dir.0).unwrap();
         other
@@ -1743,7 +1784,7 @@ mod tests {
     #[test]
     fn update_after_an_outside_change_raises_the_prompt() {
         let dir = ScratchDir::new("changed-elsewhere");
-        let mut handler = PresetHandler::new(&dir.0).unwrap();
+        let mut handler = on_disk(&dir);
         save(&mut handler, PresetMessage::Save("Rig".to_owned()), false);
         assert_eq!(handler.selected_preset_name(), Some("Rig"));
 
@@ -1792,14 +1833,8 @@ mod tests {
         "Sabbath",
     ];
 
-    /// `future` resolved on a helper thread, bounded so a hung worker fails the test.
     fn wait(future: StoreFuture) -> PresetMessage {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(iced::futures::executor::block_on(future));
-        });
-        rx.recv_timeout(std::time::Duration::from_secs(10))
-            .expect("the store reply did not arrive")
+        wait_store(future)
     }
 
     /// `message` with `rig` live; a store request is awaited and its reply fed back (a reply
@@ -2225,7 +2260,7 @@ mod tests {
             PresetGuiMessage::ConfirmOverwrite,
         ] {
             let dir = ScratchDir::new("name-taken-warning");
-            let mut handler = PresetHandler::new(&dir.0).unwrap();
+            let mut handler = on_disk(&dir);
             let mut other = Manager::new(&dir.0).unwrap();
             other
                 .save_preset(&rig_with_ir(false), SaveMode::New)
@@ -2558,5 +2593,102 @@ mod tests {
         assert_eq!(handler.share_looks(), ShareLooks::default());
         let _ = handler.step(gui(PresetGuiMessage::ShowSave), &mut status, rig(0));
         assert_eq!(handler.save_name(), "Crunch copy");
+    }
+
+    // -- PS-4b: start-up lines, and a factory selection following its file (C5) -----------
+
+    use std::path::PathBuf;
+
+    /// SS-2 / §L: an import says how many and from where, folders comma-joined (Q5); files it
+    /// could not read outrank it as a warning with a count, named in the log (Q2); a folder
+    /// that could not be set up outranks both as an error.
+    #[test]
+    fn start_up_reports_the_import_then_what_failed() {
+        crate::i18n::set_language(crate::i18n::Language::English);
+        let migration = MigrationReport {
+            imported: vec![
+                ("Mine".into(), "Mine".into()),
+                ("Crunch".into(), "Crunch (imported)".into()),
+            ],
+            sources_read: vec![
+                PathBuf::from("/old/presets"),
+                PathBuf::from("/opt/rustortion/presets"),
+            ],
+            ..MigrationReport::default()
+        };
+        let mut status = StatusSlot::default();
+        report_preset_setup(&mut status, &migration, None);
+        assert_eq!(
+            shown(&status),
+            Some((
+                StatusKind::Info,
+                "Imported 2 presets from /old/presets, /opt/rustortion/presets".to_owned()
+            ))
+        );
+
+        let failing = MigrationReport {
+            unreadable: vec![PathBuf::from("/old/presets/Broken.json")],
+            failed: vec![(PathBuf::from("/old/presets/Big.json"), "denied".into())],
+            ..migration
+        };
+        let mut status = StatusSlot::default();
+        report_preset_setup(&mut status, &failing, None);
+        assert_eq!(
+            shown(&status),
+            warning("2 preset files could not be read. See the log.")
+        );
+
+        let mut status = StatusSlot::default();
+        report_preset_setup(&mut status, &failing, Some("Permission denied"));
+        assert_eq!(
+            shown(&status),
+            Some((
+                StatusKind::Error,
+                "Could not set up the preset folder: Permission denied".to_owned()
+            ))
+        );
+    }
+
+    /// A launch with nothing imported and a folder set up says nothing.
+    #[test]
+    fn a_quiet_start_up_says_nothing() {
+        let mut status = StatusSlot::default();
+        let read = MigrationReport {
+            sources_read: vec![PathBuf::from("/old/presets")],
+            ..MigrationReport::default()
+        };
+        report_preset_setup(&mut status, &read, None);
+        assert_eq!(shown(&status), None);
+    }
+
+    /// C5: a `Factory` selection (an old state, a fallback entry since seeded) with a user
+    /// preset of its name is that preset, on open and when a new list arrives; never gone.
+    #[test]
+    fn a_factory_selection_resolves_to_the_same_name_user_preset() {
+        crate::i18n::set_language(crate::i18n::Language::English);
+        let dir = ScratchDir::new("c5-open");
+        let handler = shared_with(&dir, &[("Crunch", 7)], Some(PresetRef::factory("Crunch")));
+        assert_eq!(handler.selected_ref(), Some(&PresetRef::user("Crunch")));
+        assert_eq!(
+            handler.get_selected_preset().unwrap().pitch_shift_semitones,
+            7
+        );
+
+        let dir = ScratchDir::new("c5-settle");
+        let mut handler = shared_with(&dir, &[], Some(PresetRef::factory("Crunch")));
+        assert_eq!(handler.selected_ref(), Some(&PresetRef::factory("Crunch")));
+        let mut status = StatusSlot::default();
+        write_user(&dir, "Crunch", 0);
+        let list = PresetLibrary::open(&dir.0).unwrap().list();
+        let sent = drive(
+            &mut handler,
+            &mut status,
+            poll_outcome(1, Some(list)),
+            &rig(0),
+        );
+        assert_eq!(sent, 0, "nothing is loaded");
+        assert_eq!(handler.selected_ref(), Some(&PresetRef::user("Crunch")));
+        assert!(!handler.share_looks().gone);
+        assert_eq!(shown(&status), None);
     }
 }
