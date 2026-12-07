@@ -1,0 +1,2 @@
+# Shipped presets are embedded and hashed byte for byte (PAST_SHIPPED_HASHES): never convert line endings.
+presets/*.json -text
