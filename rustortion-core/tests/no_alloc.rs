@@ -33,6 +33,7 @@ use rustortion_core::audio::engine::{Engine, EngineHandle, EngineMessage, Prepar
 use rustortion_core::audio::peak_meter::PeakMeter;
 use rustortion_core::audio::rt_drop::{RtDropHandle, RtDropReceiver};
 use rustortion_core::audio::samplers::Samplers;
+use rustortion_core::audio::stage_meters::STAGE_METER_SLOTS;
 use rustortion_core::ir::cabinet::{ConvolverType, DEFAULT_MAX_IR_MS, IrCabinet};
 use rustortion_core::ir::convolver::Convolver;
 use rustortion_core::ir::loader::IrLoader;
@@ -217,6 +218,65 @@ fn engine_process_does_not_allocate_with_oversampling() {
 
     let (input, mut output) = buffers();
     assert_engine_alloc_free(&mut engine, &input, &mut output, 32);
+}
+
+#[test]
+fn engine_process_with_stage_meters_does_not_allocate() {
+    // Covers: the per-block publish (take_meter on every stage, packed CAS per reading), the
+    // clear on a structural edit, and the clear in Engine::reset, at 1x and through the 4x FIFO.
+    for factor in [1.0, 4.0] {
+        let (mut engine, handle, _rx) = plugin_engine(factor);
+        let meters = engine.stage_meters_handle();
+        let rate = SAMPLE_RATE_F32 * factor as f32;
+        let mut chain = AmplifierChain::new();
+        chain.add_stage(Box::new(LevelStage::new(0.5)));
+        chain.add_stage(Box::new(NoiseGateStage::new(
+            -40.0, -20.0, 0.5, 10.0, 100.0, rate,
+        )));
+        chain.add_stage(Box::new(NoiseGateStage::new(
+            -40.0, -90.0, 0.5, 10.0, 100.0, rate,
+        )));
+        chain.set_bypassed(2, true);
+        handle.set_amp_chain(chain);
+
+        let mut seed = 1u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+        };
+        let input: Vec<f32> = (0..BUFFER_SIZE).map(|_| noise()).collect();
+        let mut output = vec![0.0_f32; BUFFER_SIZE];
+        engine.process(&input, &mut output).unwrap();
+
+        let violations = check_no_alloc(|| {
+            for i in 0..50 {
+                match i {
+                    10 => handle.swap_stages(0, 1),
+                    20 => handle.set_stage_bypassed(2, false),
+                    _ => {}
+                }
+                // From block 30, ragged blocks (the FIFO engages at 4x).
+                let n = if i < 30 { BUFFER_SIZE } else { 100 };
+                engine.process(&input[..n], &mut output[..n]).unwrap();
+            }
+            engine.reset();
+            for _ in 0..8 {
+                engine.process(&input[..100], &mut output[..100]).unwrap();
+            }
+        });
+        assert_eq!(
+            violations, 0,
+            "stage meters at {factor}x allocated {violations} time(s) on the RT path"
+        );
+
+        let mut out = [None; STAGE_METER_SLOTS];
+        assert!(meters.take_into(&mut out).is_some());
+        assert!(
+            out[0].is_some() && out[2].is_some(),
+            "both gates published: {out:?}"
+        );
+        assert!(out[1].is_none(), "the level stage has no meter");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -550,6 +610,7 @@ mod reset {
 
         let violations = check_no_alloc(|| {
             for stage in &mut stages {
+                let _ = stage.take_meter();
                 stage.reset();
             }
         });
