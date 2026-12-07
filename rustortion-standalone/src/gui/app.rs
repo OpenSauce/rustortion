@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
+use iced::keyboard::Key;
+use iced::keyboard::key::Named;
 use iced::widget::container;
 use iced::{Element, Length, Subscription, Task, Theme, time, time::Duration};
 use log::{debug, error, warn};
@@ -24,7 +26,8 @@ use rustortion_ui::handlers::hotkey::HotkeyHandler;
 use rustortion_ui::handlers::preset::PresetHandler;
 use rustortion_ui::i18n;
 use rustortion_ui::messages::{
-    HotkeyMessage, Message, MidiMessage, NamTabMessage, PresetMessage, TunerMessage,
+    HotkeyMessage, Message, MidiMessage, NamTabMessage, PresetMessage, SettingsMessage,
+    TunerMessage,
 };
 use rustortion_ui::stages::StageType;
 use rustortion_ui::theme::ColorTheme;
@@ -250,10 +253,17 @@ impl AmplifierApp {
             _ => None,
         };
 
-        if matches!(message, Message::KeyPressed(..))
-            && key_press_blocked(self.other_dialog_visible(), &self.shared.hotkey_handler)
-        {
-            return Task::none();
+        if let Message::KeyPressed(key, _) = &message {
+            match route_key(
+                key,
+                self.topmost_own_sheet(),
+                self.other_dialog_visible(),
+                &self.shared.hotkey_handler,
+            ) {
+                KeyRoute::Own(close) => return self.update(close),
+                KeyRoute::Blocked => return Task::none(),
+                KeyRoute::Shared => {}
+            }
         }
 
         // Handle SetStages with collapse state restoration from settings
@@ -415,6 +425,21 @@ impl AmplifierApp {
         task
     }
 
+    /// The topmost of this shell's sheets, in `view`'s order (the hotkey sheet is shared's).
+    const fn topmost_own_sheet(&self) -> Option<OwnSheet> {
+        if self.settings_handler.is_visible() {
+            Some(OwnSheet::Settings)
+        } else if self.tuner_handler.is_visible() {
+            Some(OwnSheet::Tuner)
+        } else if self.midi_handler.is_visible() {
+            Some(OwnSheet::Midi {
+                learning: self.midi_handler.is_learning(),
+            })
+        } else {
+            None
+        }
+    }
+
     /// Dialogs other than the hotkey dialog; any of them swallows every key press.
     const fn other_dialog_visible(&self) -> bool {
         self.settings_handler.is_visible()
@@ -456,10 +481,54 @@ impl AmplifierApp {
     }
 }
 
-/// Whether a key press is kept from the shared update. The hotkey dialog passes keys only
-/// while learning, where the shared update captures them instead of firing mapped hotkeys.
-const fn key_press_blocked(other_dialog_visible: bool, hotkeys: &HotkeyHandler) -> bool {
-    other_dialog_visible || (hotkeys.is_visible() && !hotkeys.is_learning())
+/// A sheet the standalone shell draws itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnSheet {
+    Settings,
+    Tuner,
+    Midi { learning: bool },
+}
+
+impl OwnSheet {
+    /// What Esc sends: the sheet's Close (Toggle for the tuner), or Cancel while learning.
+    const fn escape_message(self) -> Message {
+        match self {
+            Self::Settings => Message::Settings(SettingsMessage::Close),
+            Self::Tuner => Message::Tuner(TunerMessage::Toggle),
+            Self::Midi { learning: true } => Message::Midi(MidiMessage::CancelLearning),
+            Self::Midi { learning: false } => Message::Midi(MidiMessage::Close),
+        }
+    }
+}
+
+/// Where `AmplifierApp::update` sends a key press.
+enum KeyRoute {
+    /// Esc over one of this shell's sheets: send that sheet's message instead.
+    Own(Message),
+    /// The shared update handles it (hotkeys, the hotkey sheet, Save As, the overwrite prompt).
+    Shared,
+    Blocked,
+}
+
+/// Esc goes to the topmost sheet, else to the shared update. Other keys are blocked by any
+/// dialog; the hotkey dialog passes them only while learning, where shared captures them.
+const fn route_key(
+    key: &Key,
+    own_sheet: Option<OwnSheet>,
+    other_dialog_visible: bool,
+    hotkeys: &HotkeyHandler,
+) -> KeyRoute {
+    if matches!(key, Key::Named(Named::Escape)) {
+        return match own_sheet {
+            Some(sheet) => KeyRoute::Own(sheet.escape_message()),
+            None => KeyRoute::Shared,
+        };
+    }
+    if other_dialog_visible || (hotkeys.is_visible() && !hotkeys.is_learning()) {
+        KeyRoute::Blocked
+    } else {
+        KeyRoute::Shared
+    }
 }
 
 /// BC-1.5: the selected preset's stored IR switch wins at start-up; presets without one
@@ -580,15 +649,44 @@ mod tests {
         other_dialog_visible: bool,
         key: &str,
     ) -> Option<Task<Message>> {
-        if key_press_blocked(other_dialog_visible, &app.hotkey_handler) {
-            return None;
+        let key = Key::Character(key.into());
+        match route_key(&key, None, other_dialog_visible, &app.hotkey_handler) {
+            KeyRoute::Blocked => return None,
+            KeyRoute::Own(msg) => panic!("{msg:?} with no own sheet open"),
+            KeyRoute::Shared => {}
         }
-        match app.update(Message::KeyPressed(
-            Key::Character(key.into()),
-            Modifiers::empty(),
-        )) {
-            UpdateResult::Handled(task) => Some(task),
+        Some(shared_key(app, key))
+    }
+
+    fn shared_key(app: &mut SharedApp<NullBackend>, key: Key) -> Task<Message> {
+        match app.update(Message::KeyPressed(key, Modifiers::empty())) {
+            UpdateResult::Handled(task) => task,
             UpdateResult::Unhandled(msg) => panic!("shared update left {msg:?} unhandled"),
+        }
+    }
+
+    fn esc() -> Key {
+        Key::Named(Named::Escape)
+    }
+
+    /// The Esc path of `AmplifierApp::update` with no own sheet open: the shared task.
+    fn escape_to_shared(
+        app: &mut SharedApp<NullBackend>,
+        other_dialog_visible: bool,
+    ) -> Task<Message> {
+        match route_key(&esc(), None, other_dialog_visible, &app.hotkey_handler) {
+            KeyRoute::Shared => shared_key(app, esc()),
+            KeyRoute::Blocked => panic!("Esc was blocked"),
+            KeyRoute::Own(msg) => panic!("{msg:?} with no own sheet open"),
+        }
+    }
+
+    fn own_escape(sheet: OwnSheet, other_dialog_visible: bool) -> Message {
+        let hotkeys = HotkeyHandler::new(HotkeySettings::default());
+        match route_key(&esc(), Some(sheet), other_dialog_visible, &hotkeys) {
+            KeyRoute::Own(msg) => msg,
+            KeyRoute::Shared => panic!("Esc over {sheet:?} went to shared"),
+            KeyRoute::Blocked => panic!("Esc over {sheet:?} was blocked"),
         }
     }
 
@@ -683,6 +781,78 @@ mod tests {
         assert_eq!(fired.units(), 1, "k selects its mapped preset");
         let unmapped = press(&mut app, false, "x").expect("no dialog: key reaches shared");
         assert_eq!(unmapped.units(), 0, "an unmapped key does nothing");
+    }
+
+    #[test]
+    fn escape_sends_each_own_sheets_close_button_message() {
+        // The same messages as the sheets' Close buttons (`dialogs/{settings,tuner,midi}.rs`).
+        assert!(matches!(
+            own_escape(OwnSheet::Settings, true),
+            Message::Settings(SettingsMessage::Close)
+        ));
+        assert!(matches!(
+            own_escape(OwnSheet::Tuner, true),
+            Message::Tuner(TunerMessage::Toggle)
+        ));
+        assert!(matches!(
+            own_escape(OwnSheet::Midi { learning: false }, true),
+            Message::Midi(MidiMessage::Close)
+        ));
+    }
+
+    #[test]
+    fn escape_while_learning_midi_cancels_the_learning_not_the_sheet() {
+        assert!(matches!(
+            own_escape(OwnSheet::Midi { learning: true }, true),
+            Message::Midi(MidiMessage::CancelLearning)
+        ));
+    }
+
+    #[test]
+    fn escape_closes_the_idle_hotkey_sheet_past_the_key_guard() {
+        let mut app = shared_with_k_mapped();
+        hotkey(&mut app, HotkeyMessage::Open);
+        let _ = escape_to_shared(&mut app, false);
+        assert!(!app.hotkey_handler.is_visible());
+    }
+
+    #[test]
+    fn escape_cancels_hotkey_learning_and_keeps_the_sheet() {
+        let mut app = shared_with_k_mapped();
+        hotkey(&mut app, HotkeyMessage::Open);
+        hotkey(&mut app, HotkeyMessage::StartLearning);
+        let task = escape_to_shared(&mut app, false);
+        assert_eq!(task.units(), 0);
+        assert!(!app.hotkey_handler.is_learning());
+        assert!(app.hotkey_handler.is_visible());
+    }
+
+    #[test]
+    fn escape_cancels_the_overwrite_prompt_past_the_key_guard() {
+        use rustortion_core::preset::Preset;
+        use rustortion_ui::messages::PresetGuiMessage;
+        let mut app = shared_with_k_mapped();
+        app.preset_handler = PresetHandler::new_from_presets(vec![Preset {
+            name: "Lead".to_owned(),
+            ..Preset::default()
+        }]);
+        let _ = app.update(Message::Preset(PresetMessage::Gui(
+            PresetGuiMessage::ShowSave,
+        )));
+        let _ = app.update(Message::Preset(PresetMessage::Save("Lead".to_owned())));
+        assert!(app.preset_handler.is_overwrite_confirmation_visible());
+        // `other_dialog_visible` is true while the prompt is up.
+        let _ = escape_to_shared(&mut app, true);
+        assert!(!app.preset_handler.is_overwrite_confirmation_visible());
+    }
+
+    #[test]
+    fn escape_with_nothing_open_fires_no_hotkey() {
+        let mut app = shared_with_k_mapped();
+        app.hotkey_handler = HotkeyHandler::new(HotkeySettings {
+            mappings: vec![HotkeyMapping::new("Escape".into(), vec![], "Lead".into())],
+        });
+        assert_eq!(escape_to_shared(&mut app, false).units(), 0);
     }
 
     #[test]

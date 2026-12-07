@@ -345,15 +345,7 @@ impl<B: ParamBackend> SharedApp<B> {
             Subscription::none()
         };
 
-        let keyboard_sub = keyboard::listen().filter_map(|event| match event {
-            keyboard::Event::KeyPressed {
-                key,
-                modifiers,
-                repeat: false,
-                ..
-            } => Some(Message::KeyPressed(key, modifiers)),
-            _ => None,
-        });
+        let keyboard_sub = iced::event::listen_with(key_message);
 
         Subscription::batch(vec![rebuild_sub, peak_meter_sub, keyboard_sub])
     }
@@ -405,4 +397,25 @@ impl<B: ParamBackend> SharedApp<B> {
     fn update_processor_chain(&self) {
         self.backend.set_amp_chain(&self.stages);
     }
+}
+
+/// Key presses no widget took, plus Esc even when a focused text field took it to blur
+/// itself (Esc must still cancel Save As).
+fn key_message(
+    event: iced::Event,
+    status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    let iced::Event::Keyboard(keyboard::Event::KeyPressed {
+        key,
+        modifiers,
+        repeat: false,
+        ..
+    }) = event
+    else {
+        return None;
+    };
+    let escape = matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape));
+    (escape || status == iced::event::Status::Ignored)
+        .then_some(Message::KeyPressed(key, modifiers))
 }

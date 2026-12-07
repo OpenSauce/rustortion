@@ -108,6 +108,11 @@ impl MidiHandler {
         self.dialog.is_visible()
     }
 
+    /// Waiting for, or holding, a MIDI input to map.
+    pub const fn is_learning(&self) -> bool {
+        self.dialog.is_learning()
+    }
+
     pub fn get_selected_controller(&self) -> Option<String> {
         self.dialog.get_selected_controller()
     }
