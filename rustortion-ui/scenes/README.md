@@ -27,8 +27,9 @@ needs a system font, so there is no ZH_CN dialog scene.
 `standalone-status-*-rail-800x600` and `plugin-status-error-rail-900x700` are the AMP tab with the
 tab row's status slot showing each kind (RL-3 §SS): a hint, an info line, a save, a recording with
 its Open Folder action, a clip warning and a save error; the recording and error lines are cut at
-the slot's edge. `src/scenes/checks.rs` checks against the same scene with an empty slot that only
-the slot's pixels change.
+the slot's edge. `standalone-status-imported-rail-800x600` is the first launch's one-time import
+line (PS-4b), built by `report_preset_setup` as start-up calls it. `src/scenes/checks.rs` checks
+against the same scene with an empty slot that only the slot's pixels change.
 `standalone-bar-*-rail-800x600` are the preset bar's states (RL-3 §TB, rows of `states.png`): the
 first preset (‹ off), no preset, Save As opened on the selected preset's copy (`Scene Crunch copy`)
 and typed, the overwrite prompt (and a name cut at 240 px), the delete prompt, recording under and
