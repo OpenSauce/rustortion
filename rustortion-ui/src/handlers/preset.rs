@@ -167,6 +167,8 @@ pub struct PresetHandler {
     looks: ShareLooks,
     /// The vanished selection already warned about, so it warns once (TB-15a).
     gone_warned: Option<PresetRef>,
+    /// A selection `show_selected` put up already gone: warned about as a project's preset.
+    gone_shown: Option<PresetRef>,
 }
 
 impl PresetHandler {
@@ -203,6 +205,7 @@ impl PresetHandler {
             preset_bar: PresetBar::new(),
             looks: ShareLooks::default(),
             gone_warned: None,
+            gone_shown: None,
         };
         handler.refresh_list();
         let selected = selected
@@ -213,10 +216,12 @@ impl PresetHandler {
     }
 
     /// The listed ref `preset_ref` stands for: itself, or for an unlisted `Factory` ref the
-    /// user preset of that name (C5). `None`: not listed.
+    /// user preset of that name (C5). `None`: not listed. The local store lists user refs only.
     fn resolve_ref(&self, preset_ref: &PresetRef) -> Option<PresetRef> {
         match &self.store {
-            Store::Local(_) => self.entry(preset_ref).map(|_| preset_ref.clone()),
+            Store::Local(_) => self
+                .entry(preset_ref)
+                .map(|_| PresetRef::user(preset_ref.name.clone())),
             Store::Shared(shared) => shared.list.resolve(preset_ref).cloned(),
         }
     }
@@ -529,6 +534,7 @@ impl PresetHandler {
     /// Warn once that the selected file went (TB-15a); the rig and the selection stay.
     fn warn_if_gone(&mut self, status: &mut StatusSlot) {
         if !self.selection_gone() {
+            self.gone_shown = None;
             self.forget_gone(status);
             return;
         }
@@ -536,7 +542,12 @@ impl PresetHandler {
             return;
         }
         if let Some(selected) = &self.selected {
-            let text = fill(tr!(status_deleted_elsewhere), &[&selected.name]);
+            let words = if self.gone_shown.as_ref() == Some(selected) {
+                tr!(status_gone_from_folder)
+            } else {
+                tr!(status_deleted_elsewhere)
+            };
+            let text = fill(words, &[&selected.name]);
             status.report_as(DELETED_ELSEWHERE, StatusKind::Warning, text, None);
         }
         self.gone_warned.clone_from(&self.selected);
@@ -892,6 +903,21 @@ impl PresetHandler {
     pub fn get_preset_by_name(&self, name: &str) -> Option<&Preset> {
         let preset_ref = self.resolve_name(name)?;
         self.entry(&preset_ref).map(|(p, _)| p)
+    }
+
+    /// Show `preset_ref` selected without loading it (the plugin's restored or host-picked
+    /// preset): via C5, else unlisted and shown gone. A no-op when that preset already shows.
+    pub fn show_selected(&mut self, preset_ref: &PresetRef) {
+        let target = self
+            .resolve_ref(preset_ref)
+            .unwrap_or_else(|| preset_ref.clone());
+        if self.selected.as_ref() == Some(&target) {
+            return;
+        }
+        self.select(Some(target));
+        self.load_pending = 0;
+        // C2: its warning, at the next settle, says the project's settings play.
+        self.gone_shown = self.selected.clone().filter(|_| self.selection_gone());
     }
 
     /// Select `name` (a user preset first), its stored state the new baseline; the caller
@@ -2741,5 +2767,107 @@ mod tests {
         assert_eq!(handler.selected_ref(), Some(&PresetRef::user("Crunch")));
         assert!(!handler.share_looks().gone);
         assert_eq!(shown(&status), None);
+    }
+
+    const GONE_FROM_FOLDER: &str =
+        "'Gone' is no longer in the preset folder. The project's saved settings are loaded.";
+
+    /// Q1/C2: the plugin shows a preset the folder no longer has: it stays selected with the
+    /// deleted look, nothing loads, and the next settle words it for a project. A pick
+    /// withdraws it; a later delete elsewhere is worded as before.
+    #[test]
+    fn show_selected_keeps_an_unlisted_ref_as_deleted() {
+        crate::i18n::set_language(crate::i18n::Language::English);
+        let dir = ScratchDir::new("show-gone");
+        let mut handler = shared_with(&dir, &[("A", 1), ("B", 2)], None);
+        let mut status = StatusSlot::default();
+        handler.show_selected(&PresetRef::user("Gone"));
+        assert_eq!(handler.selected_ref(), Some(&PresetRef::user("Gone")));
+        assert!(handler.share_looks().gone);
+        assert!(!handler.load_in_flight(), "show_selected loads nothing");
+        assert!(
+            !handler.is_edited(&rig(9)),
+            "no baseline for a file that is gone"
+        );
+
+        let sent = drive(&mut handler, &mut status, PresetMessage::Poll, &rig(1));
+        assert_eq!(sent, 0);
+        assert_eq!(shown(&status), warning(GONE_FROM_FOLDER));
+
+        drive(
+            &mut handler,
+            &mut status,
+            PresetMessage::Pick(PresetRef::user("B")),
+            &rig(1),
+        );
+        assert_eq!(shown(&status), None, "the pick withdrew the line");
+
+        std::fs::remove_file(dir.0.join("B.json")).unwrap();
+        drive(&mut handler, &mut status, PresetMessage::Poll, &rig(2));
+        assert_eq!(
+            shown(&status),
+            warning("'B' was deleted in another window. It is still loaded.")
+        );
+    }
+
+    /// C5 through `show_selected`: a `Factory` ref with a user file of its name shows that file,
+    /// whose bytes are the baseline.
+    #[test]
+    fn show_selected_resolves_factory_to_user() {
+        let dir = ScratchDir::new("show-c5");
+        let mut handler = shared_with(&dir, &[("A", 1), ("Crunch", 7)], None);
+        assert_eq!(handler.selected_ref(), Some(&PresetRef::user("A")));
+        handler.show_selected(&PresetRef::factory("Crunch"));
+        assert_eq!(handler.selected_ref(), Some(&PresetRef::user("Crunch")));
+        assert!(!handler.share_looks().gone);
+        assert!(!handler.is_edited(&rig(7)));
+        assert!(handler.is_edited(&rig(1)));
+
+        // The local store has one namespace: the listed (user) ref of that name.
+        let mut local = PresetHandler::new_from_presets(
+            ["A", "B"]
+                .map(|name| Preset {
+                    name: name.to_owned(),
+                    ..Preset::default()
+                })
+                .to_vec(),
+        );
+        local.show_selected(&PresetRef::factory("B"));
+        assert_eq!(local.selected_ref(), Some(&PresetRef::user("B")));
+        assert_eq!(local.selected_preset_index(), Some(1));
+    }
+
+    /// C8: showing what is already shown keeps the baseline (the bytes this window loaded, not
+    /// the file's newer ones), also when the ref given is the `Factory` ref the shown user file
+    /// resolves from.
+    #[test]
+    fn show_selected_is_a_no_op_when_shown() {
+        let dir = ScratchDir::new("show-no-op");
+        let mut handler = shared_with(&dir, &[("A", 1), ("Crunch", 7)], None);
+        let mut status = StatusSlot::default();
+        write_user(&dir, "A", 3);
+        drive(&mut handler, &mut status, PresetMessage::Poll, &rig(1));
+        assert_eq!(
+            handler.get_selected_preset().unwrap().pitch_shift_semitones,
+            3
+        );
+        handler.show_selected(&PresetRef::user("A"));
+        handler.refresh_edited(&rig(1));
+        assert!(
+            !handler.shows_edited(),
+            "the baseline was reset to the file"
+        );
+
+        handler.show_selected(&PresetRef::factory("Crunch"));
+        assert_eq!(handler.selected_ref(), Some(&PresetRef::user("Crunch")));
+        write_user(&dir, "Crunch", 8);
+        drive(&mut handler, &mut status, PresetMessage::Poll, &rig(7));
+        handler.show_selected(&PresetRef::factory("Crunch"));
+        assert_eq!(handler.selected_ref(), Some(&PresetRef::user("Crunch")));
+        handler.refresh_edited(&rig(7));
+        assert!(
+            !handler.shows_edited(),
+            "the baseline was reset to the file"
+        );
     }
 }
