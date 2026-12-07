@@ -11,8 +11,9 @@ use rustortion_core::nam::{ModelInfo, registry};
 
 use super::look::{Look, text_body};
 use super::selection::{PaneState, nam_stage_indices};
+use super::status::{self, NamStatus};
 use super::tree::leaf_label;
-use super::view::{LINE_HEIGHT, NamViewContext, format_khz, rate_differs};
+use super::view::{LINE_HEIGHT, NamViewContext, format_khz};
 use crate::components::widgets::common::{
     HEADER_LEAD, SliderSpec, TEXT_BUTTON_PADDING, icon_button, tip,
 };
@@ -51,10 +52,7 @@ pub(super) fn stage_pane<'a>(ctx: &NamViewContext<'a>, pane: &PaneState) -> Elem
     };
     let bypassed = stage.bypassed();
     let look = Look::new(bypassed);
-    let title = key.map_or_else(
-        || tr!(nam_no_model_loaded).to_owned(),
-        |k| leaf_label(k).to_owned(),
-    );
+    let title = pane_title(key);
     // Extracted once at load, so this is cheap per frame.
     let info = key.and_then(registry::info);
     let native_rate = match pane {
@@ -65,21 +63,20 @@ pub(super) fn stage_pane<'a>(ctx: &NamViewContext<'a>, pane: &PaneState) -> Elem
     };
 
     let mut groups: Vec<Element<'a, Message>> = Vec::new();
-    if matches!(pane, PaneState::Missing { .. }) {
-        groups.push(inset(
-            text(tr!(nam_model_not_found)).style(look.text(theme::text_warning)),
-            BODY_INSET,
-        ));
-    }
-    if let Some(native) = native_rate
-        && rate_differs(native, ctx.engine_sample_rate())
-    {
-        groups.push(rate_notice(
-            native,
-            ctx.device_sample_rate,
-            ctx.oversampling,
-            look,
-        ));
+    if let Some((words, rate)) = notice(status::of_config(cfg, ctx.engine_sample_rate())) {
+        groups.push(match rate {
+            Some(native) => rate_notice(
+                words,
+                native,
+                ctx.device_sample_rate,
+                ctx.oversampling,
+                look,
+            ),
+            None => inset(
+                text(words).style(look.text(theme::text_warning)),
+                BODY_INSET,
+            ),
+        });
     }
     groups.push(cab_line(info.as_deref(), ctx.ir_bypassed, look));
     groups.push(gain_sliders(idx, cfg, look));
@@ -482,9 +479,29 @@ fn detail_rows<'a>(info: Option<&ModelInfo>, native_rate: u32, look: Look) -> El
     )
 }
 
+/// The band's title: the model's leaf name, or that no model is loaded.
+pub(super) fn pane_title(key: Option<&str>) -> String {
+    key.map_or_else(
+        || tr!(nam_no_model_loaded).to_owned(),
+        |k| leaf_label(k).to_owned(),
+    )
+}
+
+/// The pane's notice (SG-13): the status's words, and the model's rate when that is the
+/// problem. An empty stage has none: its title already says it.
+pub(super) fn notice(status: NamStatus) -> Option<(&'static str, Option<u32>)> {
+    match status {
+        NamStatus::Ready | NamStatus::Empty => None,
+        NamStatus::Missing | NamStatus::RateMismatch { .. } => {
+            status.reason().map(|words| (words, status.mismatch_rate()))
+        }
+    }
+}
+
 /// The engine passes a mismatched model through dry (no resampling): say so, with both
 /// rates and the setting that would make it run. Text only, no tinted box (N-8).
 fn rate_notice<'a>(
+    title: &'static str,
     native: u32,
     device_rate: u32,
     oversampling: u32,
@@ -502,7 +519,7 @@ fn rate_notice<'a>(
     let small = |s: String| text(s).size(TYPE_META).wrapping(Wrapping::WordOrGlyph);
     inset(
         column![
-            text(tr!(nam_rate_mismatch_title))
+            text(title)
                 .style(look.text(theme::text_warning))
                 .wrapping(Wrapping::WordOrGlyph),
             small(format!("{}: {}", tr!(nam_rate_model), format_khz(native)))

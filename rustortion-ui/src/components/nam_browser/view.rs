@@ -11,6 +11,7 @@ use rustortion_core::nam::registry;
 use super::NamBrowser;
 use super::pane::stage_pane;
 use super::selection::{PaneState, pane_state};
+use super::status::model_status;
 use super::tree::{ListRow, model_tree, visible_rows};
 use crate::components::widgets::common::{TEXT_BUTTON_PADDING, icon_button, tip};
 use crate::font::EMBEDDED_FONT;
@@ -138,9 +139,9 @@ fn models_clickable(chain_full: bool, pane: &PaneState) -> bool {
     !(chain_full && *pane == PaneState::NoStage)
 }
 
-/// The engine passes a model at another rate through dry; 1 Hz of slack for rounding.
-pub(super) const fn rate_differs(model_hz: u32, engine_hz: u32) -> bool {
-    model_hz.abs_diff(engine_hz) > 1
+/// A list row's rate marker: the model's rate when a stage holding it would mismatch (SG-13).
+pub(super) const fn list_marker(model_hz: u32, engine_hz: u32) -> Option<u32> {
+    model_status(Some(model_hz), engine_hz).mismatch_rate()
 }
 
 // --- Left pane ---
@@ -246,7 +247,7 @@ fn list_row<'a>(
                 depth,
                 label,
                 folder,
-                rate_differs(rate_hz, engine_rate).then_some(rate_hz),
+                list_marker(rate_hz, engine_rate),
                 is_loaded,
                 on_press,
             )
@@ -455,10 +456,9 @@ mod tests {
     }
 
     #[test]
-    fn a_rate_one_hertz_off_still_matches() {
-        assert!(rate_differs(44_100, 48_000));
-        assert!(!rate_differs(48_000, 48_000));
-        assert!(!rate_differs(47_999, 48_000));
-        assert!(rate_differs(48_000, 96_000));
+    fn no_rate_marker_while_the_engine_rate_is_unknown() {
+        assert_eq!(list_marker(44_100, 48_000), Some(44_100));
+        assert_eq!(list_marker(44_100, 0), None);
+        assert_eq!(list_marker(48_000, 48_000), None);
     }
 }

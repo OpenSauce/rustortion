@@ -158,6 +158,7 @@ impl<B: ParamBackend> SharedApp<B> {
                     can_move_down,
                     bypassed,
                     theme: self.theme,
+                    engine_rate: self.nam_engine_rate(),
                 },
             ));
         }
