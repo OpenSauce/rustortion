@@ -173,8 +173,10 @@ impl Default for RustortionParams {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host_state::CurrentPreset;
     use rustortion_core::amp::stages::level::LevelConfig;
     use rustortion_core::preset::stage_config::StageConfig;
+    use rustortion_core::preset::{Preset, PresetRef};
     use std::collections::BTreeMap;
 
     #[test]
@@ -269,6 +271,87 @@ mod tests {
             params.serialize_fields()["chain_state"],
             r#"[{"Level":{"gain":0.5,"bypassed":false}}]"#
         );
+
+        // A recorded current preset adds its own key; the others are unchanged.
+        assert!(
+            params
+                .chain_state
+                .store_current_from_editor(crunch_at_4(), params.chain_state.revision())
+        );
+        let fields = params.serialize_fields();
+        let keys: Vec<&str> = fields.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            [
+                "active_tab",
+                "chain_state",
+                "color_theme",
+                "current_preset",
+                "editor_size",
+                "ir_name",
+                "oversampling_factor"
+            ]
+        );
+        let current: serde_json::Value = serde_json::from_str(&fields["current_preset"]).unwrap();
+        assert_eq!(
+            current["preset_ref"],
+            serde_json::json!({"source": "Factory", "name": "Crunch"})
+        );
+        assert_eq!(current["host_idx"], 4);
+        assert_eq!(current["preset"]["name"], "Crunch");
+    }
+
+    fn crunch_at_4() -> CurrentPreset {
+        CurrentPreset {
+            preset_ref: PresetRef::factory("Crunch"),
+            host_idx: 4,
+            preset: Preset {
+                name: "Crunch".to_owned(),
+                ..Preset::default()
+            },
+        }
+    }
+
+    /// Through the real derive: a bad `current_preset` costs only itself.
+    #[test]
+    fn unreadable_current_preset_loads_rest_of_state() {
+        let params = RustortionParams::default();
+        let fields: BTreeMap<String, String> = [
+            ("chain_state", r#"[{"Level":{"gain":0.25}}]"#),
+            ("current_preset", r#"{"preset_ref":"Crunch","host_idx":4}"#),
+            ("ir_name", r#""Loaded Cab""#),
+            ("oversampling_factor", "4"),
+            ("active_tab", r#""Cabinet""#),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+
+        params.deserialize_fields(&fields);
+        assert!(params.chain_state.current().is_none());
+        assert_eq!(params.chain_state.generation(), 1);
+        assert_eq!(params.chain_state.get().map(|s| s.len()), Some(1));
+        assert_eq!(params.saved_ir_or(None).as_deref(), Some("Loaded Cab"));
+        assert_eq!(
+            params
+                .oversampling_factor
+                .load(std::sync::atomic::Ordering::Relaxed),
+            4
+        );
+        assert_eq!(*params.active_tab.lock().unwrap(), Tab::Cabinet);
+    }
+
+    /// Through the real derive, with the other persisted fields beside it.
+    #[test]
+    fn current_preset_round_trips_through_the_params() {
+        let saved = RustortionParams::default();
+        assert!(saved.chain_state.clear_for_preset(0, crunch_at_4()));
+        let restored = RustortionParams::default();
+        restored.deserialize_fields(&saved.serialize_fields());
+        let current = restored.chain_state.current().expect("restored");
+        assert_eq!(current.preset_ref, PresetRef::factory("Crunch"));
+        assert_eq!(current.host_idx, 4);
+        assert!(restored.chain_state.get().is_none());
     }
 
     /// Through the real derive: one load is one bump, and the cabinet is in place by then.

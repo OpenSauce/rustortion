@@ -1,14 +1,64 @@
 //! Detecting host state loads: the persisted stage chain and the pure decisions built on it.
 
+use crate::factory::PluginPresets;
 use nice_plug::params::persist::{deserialize_field, serialize_field};
 use nice_plug::prelude::{ParamPtr, Params};
 use rustortion_core::preset::stage_config::StageConfig;
+use rustortion_core::preset::{LEGACY_FACTORY_ORDER, Preset, PresetRef};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Persist key of the stage chain. Unchanged since chain persistence shipped.
 pub const CHAIN_STATE_KEY: &str = "chain_state";
+
+/// Persist key of [`CurrentPreset`]; written only when there is one.
+pub const CURRENT_PRESET_KEY: &str = "current_preset";
+
+/// The selected preset by identity, with the bytes it had when selected and the
+/// `preset_idx` value it was selected under.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CurrentPreset {
+    pub preset_ref: PresetRef,
+    pub host_idx: i32,
+    pub preset: Preset,
+}
+
+impl CurrentPreset {
+    const fn identity(&self) -> (&PresetRef, i32) {
+        (&self.preset_ref, self.host_idx)
+    }
+}
+
+#[derive(Default)]
+struct ChainSlot {
+    stages: Option<Vec<StageConfig>>,
+    current: Option<CurrentPreset>,
+}
+
+/// Chain, current preset and counters, read under one lock.
+pub struct ChainView {
+    pub stages: Option<Vec<StageConfig>>,
+    pub current: Option<CurrentPreset>,
+    pub revision: u64,
+    pub edits: u64,
+}
+
+impl ChainView {
+    /// The preset this state shows: for a chain, the current one (else the legacy index);
+    /// chainless, the one that plays.
+    #[must_use]
+    pub fn shown_preset(&self, preset_idx: i32, list: &PluginPresets) -> Option<CurrentPreset> {
+        match (&self.stages, &self.current) {
+            (Some(_), Some(current)) => Some(current.clone()),
+            (Some(_), None) => resolve_chainless(None, preset_idx, list).map(|r| r.current),
+            (None, current) => {
+                resolve_chainless(current.as_ref(), preset_idx, list).map(|r| r.current)
+            }
+        }
+    }
+}
 
 /// The chain that plays: `Some` stages, or `None` for the preset at `preset_idx`.
 ///
@@ -17,18 +67,18 @@ pub const CHAIN_STATE_KEY: &str = "chain_state";
 /// The mutex is a leaf lock: nothing else is ever locked while it is held.
 #[derive(Default)]
 pub struct PersistedChain {
-    stages: Mutex<Option<Vec<StageConfig>>>,
+    slot: Mutex<ChainSlot>,
     /// Host state loads so far.
     generation: AtomicU64,
-    /// Changes not made by the editor (loads included). Bumped under `stages`' lock.
+    /// Changes not made by the editor (loads included). Bumped under the slot's lock.
     revision: AtomicU64,
-    /// Accepted editor writes. Bumped under `stages`' lock.
+    /// Accepted editor writes. Bumped under the slot's lock.
     edits: AtomicU64,
 }
 
 impl PersistedChain {
-    fn lock(&self) -> MutexGuard<'_, Option<Vec<StageConfig>>> {
-        self.stages.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, ChainSlot> {
+        self.slot.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Number of host state loads so far. One atomic load: safe on the audio thread.
@@ -43,13 +93,13 @@ impl PersistedChain {
 
     /// The chain as last loaded by the host or written by the editor.
     pub fn get(&self) -> Option<Vec<StageConfig>> {
-        self.lock().clone()
+        self.lock().stages.clone()
     }
 
     /// The chain and the revision it belongs to, read under one lock.
     pub fn get_with_revision(&self) -> (Option<Vec<StageConfig>>, u64) {
         let guard = self.lock();
-        (guard.clone(), self.revision())
+        (guard.stages.clone(), self.revision())
     }
 
     /// Number of accepted editor writes. One atomic load.
@@ -61,7 +111,38 @@ impl PersistedChain {
     /// compares the count after installing, to catch an edit made meanwhile.
     pub fn get_with_edits(&self) -> (Option<Vec<StageConfig>>, u64) {
         let guard = self.lock();
-        (guard.clone(), self.edits())
+        (guard.stages.clone(), self.edits())
+    }
+
+    /// Chain, current preset and both counters in one read, for a restore or the editor.
+    pub fn snapshot(&self) -> ChainView {
+        let guard = self.lock();
+        ChainView {
+            stages: guard.stages.clone(),
+            current: guard.current.clone(),
+            revision: self.revision(),
+            edits: self.edits(),
+        }
+    }
+
+    /// The selected preset, if one was recorded.
+    pub fn current(&self) -> Option<CurrentPreset> {
+        self.lock().current.clone()
+    }
+
+    /// The selected preset's identity, without its snapshot.
+    pub fn current_ref(&self) -> Option<PresetRef> {
+        self.lock().current.as_ref().map(|c| c.preset_ref.clone())
+    }
+
+    /// The current preset's identity and whether a chain is stored, in one read.
+    pub fn identity(&self) -> (Option<(PresetRef, i32)>, bool) {
+        let guard = self.lock();
+        let identity = guard
+            .current
+            .as_ref()
+            .map(|c| (c.preset_ref.clone(), c.host_idx));
+        (identity, guard.stages.is_some())
     }
 
     /// Editor write, made only if nothing else changed the chain since the editor saw
@@ -72,20 +153,53 @@ impl PersistedChain {
         if self.revision() != seen_revision {
             return false;
         }
-        *guard = stages;
+        guard.stages = stages;
         self.edits.fetch_add(1, Ordering::AcqRel);
         drop(guard);
         true
     }
 
-    /// A host preset change: the preset at `preset_idx` plays from now on. Yields (false)
-    /// to a host load that landed after `generation` was read; its restore follows.
-    pub fn clear_for_preset(&self, generation: u64) -> bool {
+    /// The editor picked `current`; refused (false) for an editor that has not seen the
+    /// latest change. Bumps nothing: the pick's own chain write uses the same revision.
+    pub fn store_current_from_editor(&self, current: CurrentPreset, seen_revision: u64) -> bool {
+        let mut guard = self.lock();
+        if self.revision() != seen_revision {
+            return false;
+        }
+        guard.current = Some(current);
+        drop(guard);
+        true
+    }
+
+    /// Record what a chainless restore resolved, unless anything changed since it read
+    /// the state at `seen_revision` with `expected` as the current identity. Bumps nothing.
+    pub fn adopt_resolved(
+        &self,
+        seen_revision: u64,
+        expected: Option<(&PresetRef, i32)>,
+        current: CurrentPreset,
+    ) -> bool {
+        let mut guard = self.lock();
+        if self.revision() != seen_revision
+            || guard.stages.is_some()
+            || guard.current.as_ref().map(CurrentPreset::identity) != expected
+        {
+            return false;
+        }
+        guard.current = Some(current);
+        drop(guard);
+        true
+    }
+
+    /// A host preset change: `current` plays from now on. Yields (false) to a host load
+    /// that landed after `generation` was read; its restore follows.
+    pub fn clear_for_preset(&self, generation: u64, current: CurrentPreset) -> bool {
         let mut guard = self.lock();
         if self.generation() != generation {
             return false;
         }
-        *guard = None;
+        guard.stages = None;
+        guard.current = Some(current);
         // Bumped before the guard drops, so a snapshot never pairs the old chain with it.
         self.revision.fetch_add(1, Ordering::AcqRel);
         drop(guard);
@@ -99,9 +213,9 @@ impl PersistedChain {
         self.revision.fetch_add(1, Ordering::AcqRel);
     }
 
-    fn load_from_host(&self, stages: Option<Vec<StageConfig>>) {
+    fn load_from_host(&self, stages: Option<Vec<StageConfig>>, current: Option<CurrentPreset>) {
         let mut guard = self.lock();
-        *guard = stages;
+        *guard = ChainSlot { stages, current };
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.revision.fetch_add(1, Ordering::AcqRel);
         drop(guard);
@@ -116,8 +230,8 @@ unsafe impl Params for PersistedChain {
 
     fn serialize_fields(&self) -> BTreeMap<String, String> {
         let mut serialized = BTreeMap::new();
-        let result = serialize_field(&*self.lock());
-        match result {
+        let guard = self.lock();
+        match serialize_field(&guard.stages) {
             Ok(data) => {
                 serialized.insert(CHAIN_STATE_KEY.to_owned(), data);
             }
@@ -125,6 +239,16 @@ unsafe impl Params for PersistedChain {
                 nice_plug::nice_debug_assert_failure!("Could not serialize chain_state: {}", err);
             }
         }
+        // Omitted when `None`, so a state with no current preset keeps today's bytes.
+        if let Some(current) = &guard.current {
+            match serialize_field(current) {
+                Ok(data) => {
+                    serialized.insert(CURRENT_PRESET_KEY.to_owned(), data);
+                }
+                Err(err) => log::warn!("Could not serialize current_preset: {err}"),
+            }
+        }
+        drop(guard);
         serialized
     }
 
@@ -144,7 +268,91 @@ unsafe impl Params for PersistedChain {
                         None
                     }
                 });
-        self.load_from_host(stages);
+        // Absent (an older state) or unreadable: `None`, and the legacy index rule applies.
+        let current = serialized.get(CURRENT_PRESET_KEY).and_then(|data| {
+            deserialize_field::<CurrentPreset>(data)
+                .inspect_err(|err| log::warn!("Could not deserialize current_preset: {err}"))
+                .ok()
+        });
+        self.load_from_host(stages, current);
+    }
+}
+
+/// A chainless restore's answer: the preset to play, and whether to record it.
+pub struct Resolved {
+    pub current: CurrentPreset,
+    pub capture: bool,
+}
+
+/// Where a chainless state's preset comes from.
+enum Source {
+    Snapshot,
+    /// This host index of the list.
+    Listed(usize),
+}
+
+/// The restore rules for a chainless state with a snapshot taken at `snapshot_idx`.
+fn source(snapshot_idx: Option<i32>, preset_idx: i32, list: &PluginPresets) -> Option<Source> {
+    let Some(snapshot_idx) = snapshot_idx else {
+        // Rule 4: a state saved before `current_preset`; its index meant the legacy list.
+        let name = LEGACY_FACTORY_ORDER.get(usize::try_from(preset_idx).ok()?)?;
+        return list
+            .host_index(&PresetRef::factory(*name))
+            .map(Source::Listed);
+    };
+    if snapshot_idx == preset_idx {
+        // Rule 2: the index it was saved with.
+        return Some(Source::Snapshot);
+    }
+    // Rule 3: the index moved without a task. One with no preset leaves the snapshot playing.
+    Some(match list.at_host(preset_idx) {
+        Some(_) => Source::Listed(usize::try_from(preset_idx).ok()?),
+        None => Source::Snapshot,
+    })
+}
+
+/// The preset a chainless state plays, or `None` to leave the engine's chain alone.
+#[must_use]
+pub fn resolve_chainless(
+    current: Option<&CurrentPreset>,
+    preset_idx: i32,
+    list: &PluginPresets,
+) -> Option<Resolved> {
+    match source(current.map(|c| c.host_idx), preset_idx, list)? {
+        Source::Snapshot => Some(Resolved {
+            current: current?.clone(),
+            capture: false,
+        }),
+        Source::Listed(host) => {
+            let entry = list.entries().get(host)?;
+            Some(Resolved {
+                current: CurrentPreset {
+                    preset_ref: entry.preset_ref.clone(),
+                    host_idx: preset_idx,
+                    preset: entry.preset.clone(),
+                },
+                capture: true,
+            })
+        }
+    }
+}
+
+/// [`ChainView::shown_preset`]'s identity, from [`PersistedChain::identity`].
+#[must_use]
+pub fn shown_ref(
+    identity: Option<(&PresetRef, i32)>,
+    chained: bool,
+    preset_idx: i32,
+    list: &PluginPresets,
+) -> Option<PresetRef> {
+    let snapshot_idx = match identity {
+        Some((preset_ref, _)) if chained => return Some(preset_ref.clone()),
+        Some((_, host_idx)) => Some(host_idx),
+        None => None,
+    };
+    match source(snapshot_idx, preset_idx, list)? {
+        Source::Snapshot => identity.map(|(r, _)| r.clone()),
+        Source::Listed(host) => list.entries().get(host).map(|e| e.preset_ref.clone()),
     }
 }
 
@@ -223,6 +431,259 @@ mod tests {
             .collect()
     }
 
+    /// A factory preset `name` at `host_idx` whose snapshot is one Level stage of `gain`.
+    fn current(name: &str, host_idx: i32, gain: f32) -> CurrentPreset {
+        CurrentPreset {
+            preset_ref: PresetRef::factory(name),
+            host_idx,
+            preset: Preset {
+                name: name.to_owned(),
+                stages: vec![StageConfig::Level(LevelConfig {
+                    gain,
+                    bypassed: false,
+                })],
+                ..Preset::default()
+            },
+        }
+    }
+
+    fn identity_of(chain: &PersistedChain) -> Option<(String, i32)> {
+        chain.current().map(|c| (c.preset_ref.name, c.host_idx))
+    }
+
+    fn snapshot_gain(current: &CurrentPreset) -> f32 {
+        levels(&current.preset.stages)[0].0
+    }
+
+    // --- PS-5a: `current_preset` ---
+
+    #[test]
+    fn current_preset_round_trips_in_state() {
+        let saved = PersistedChain::default();
+        assert!(saved.clear_for_preset(0, current("Crunch", 4, 0.3)));
+        let state = saved.serialize_fields();
+        assert_eq!(state["chain_state"], "null");
+        assert!(state.contains_key(CURRENT_PRESET_KEY));
+
+        let restored = PersistedChain::default();
+        restored.deserialize_fields(&state);
+        let back = restored.current().expect("current_preset restored");
+        assert_eq!(back.preset_ref, PresetRef::factory("Crunch"));
+        assert_eq!(back.host_idx, 4);
+        assert_eq!(back.preset.name, "Crunch");
+        assert!((snapshot_gain(&back) - 0.3).abs() < f32::EPSILON);
+        assert!(restored.get().is_none());
+    }
+
+    #[test]
+    fn absent_current_preset_is_not_serialised() {
+        let chain = PersistedChain::default();
+        assert_eq!(chain.serialize_fields(), fields(Some("null")));
+        editor_store(&chain, &two_stages());
+        assert_eq!(chain.serialize_fields(), fields(Some(TWO_STAGES_JSON)));
+    }
+
+    #[test]
+    fn a_state_without_current_preset_clears_it() {
+        let chain = PersistedChain::default();
+        assert!(chain.clear_for_preset(0, current("Crunch", 4, 0.3)));
+        chain.deserialize_fields(&fields(Some("null")));
+        assert!(chain.current().is_none());
+        assert_eq!(chain.generation(), 1);
+    }
+
+    #[test]
+    fn an_unreadable_current_preset_loads_none_and_keeps_the_chain() {
+        let chain = PersistedChain::default();
+        assert!(chain.clear_for_preset(0, current("Crunch", 4, 0.3)));
+        let mut state = fields(Some(TWO_STAGES_JSON));
+        state.insert(
+            CURRENT_PRESET_KEY.to_owned(),
+            r#"{"host_idx":"four"}"#.to_owned(),
+        );
+        chain.deserialize_fields(&state);
+        assert!(chain.current().is_none());
+        assert_eq!(levels(&chain.get().unwrap()), [(0.5, false), (2.0, true)]);
+        assert_eq!(chain.generation(), 1);
+    }
+
+    #[test]
+    fn a_stale_editors_current_preset_is_refused() {
+        let chain = PersistedChain::default();
+        assert!(chain.store_current_from_editor(current("Clean", 1, 0.3), chain.revision()));
+        let old = chain.revision();
+        chain.mark_changed();
+        assert!(!chain.store_current_from_editor(current("Crunch", 4, 1.0), old));
+        assert_eq!(identity_of(&chain), Some(("Clean".to_owned(), 1)));
+
+        // Accepted with the latest revision, and it bumps nothing.
+        let revision = chain.revision();
+        assert!(chain.store_current_from_editor(current("Crunch", 4, 1.0), revision));
+        assert_eq!(identity_of(&chain), Some(("Crunch".to_owned(), 4)));
+        assert_eq!(chain.revision(), revision);
+        assert!(chain.store_from_editor(&two_stages(), revision));
+    }
+
+    #[test]
+    fn adopt_resolved_writes_when_nothing_moved() {
+        let chain = PersistedChain::default();
+        let revision = chain.revision();
+        assert!(chain.adopt_resolved(revision, None, current("Bitey", 0, 1.0)));
+        assert_eq!(identity_of(&chain), Some(("Bitey".to_owned(), 0)));
+        assert_eq!(chain.revision(), revision, "a bump would refuse the editor");
+
+        let crunch = PresetRef::factory("Bitey");
+        assert!(chain.adopt_resolved(revision, Some((&crunch, 0)), current("Crunch", 4, 1.0)));
+        assert_eq!(identity_of(&chain), Some(("Crunch".to_owned(), 4)));
+    }
+
+    #[test]
+    fn adopt_resolved_is_refused_after_the_revision_moved() {
+        let chain = PersistedChain::default();
+        let revision = chain.revision();
+        chain.mark_changed();
+        assert!(!chain.adopt_resolved(revision, None, current("Bitey", 0, 1.0)));
+        assert!(chain.current().is_none());
+    }
+
+    #[test]
+    fn adopt_resolved_is_refused_once_a_chain_is_stored() {
+        let chain = PersistedChain::default();
+        let revision = chain.revision();
+        editor_store(&chain, &two_stages());
+        assert_eq!(chain.revision(), revision);
+        assert!(!chain.adopt_resolved(revision, None, current("Bitey", 0, 1.0)));
+        assert!(chain.current().is_none());
+    }
+
+    #[test]
+    fn adopt_resolved_is_refused_when_the_current_preset_changed() {
+        let chain = PersistedChain::default();
+        let revision = chain.revision();
+        // A GUI pick between the restore's read and its capture (no revision bump).
+        assert!(chain.store_current_from_editor(current("Djent", 5, 1.0), revision));
+        assert!(!chain.adopt_resolved(revision, None, current("Bitey", 0, 1.0)));
+        assert_eq!(identity_of(&chain), Some(("Djent".to_owned(), 5)));
+
+        let djent = PresetRef::factory("Djent");
+        assert!(!chain.adopt_resolved(revision, Some((&djent, 4)), current("Bitey", 0, 1.0)));
+        let clean = PresetRef::factory("Clean");
+        assert!(!chain.adopt_resolved(revision, Some((&clean, 5)), current("Bitey", 0, 1.0)));
+        assert_eq!(identity_of(&chain), Some(("Djent".to_owned(), 5)));
+    }
+
+    #[test]
+    fn a_preset_clear_sets_the_current_preset_with_the_chain() {
+        let chain = PersistedChain::default();
+        editor_store(&chain, &two_stages());
+        let view = chain.snapshot();
+        assert!(view.current.is_none() && view.stages.is_some());
+        assert!(chain.clear_for_preset(chain.generation(), current("Crunch", 4, 0.3)));
+        let view = chain.snapshot();
+        assert!(view.stages.is_none());
+        assert_eq!(view.current.map(|c| c.host_idx), Some(4));
+        assert_eq!(view.revision, chain.revision());
+        assert_eq!(view.edits, 1);
+        // A clear refused for a newer load leaves the loaded state alone.
+        let generation = chain.generation();
+        chain.deserialize_fields(&fields(Some(TWO_STAGES_JSON)));
+        assert!(!chain.clear_for_preset(generation, current("Djent", 5, 1.0)));
+        assert!(chain.current().is_none());
+    }
+
+    // --- PS-5a: the restore rules, over a list in non-name order ---
+
+    /// Host order Zed, Alpha, Mid: display order (by name) differs from it.
+    fn three() -> PluginPresets {
+        let named = |name: &str| Preset {
+            name: name.to_owned(),
+            ..Preset::default()
+        };
+        PluginPresets::factory(vec![named("Zed"), named("Alpha"), named("Mid")])
+    }
+
+    fn resolved(
+        current: Option<&CurrentPreset>,
+        idx: i32,
+        list: &PluginPresets,
+    ) -> Option<(String, i32, bool)> {
+        resolve_chainless(current, idx, list)
+            .map(|r| (r.current.preset_ref.name, r.current.host_idx, r.capture))
+    }
+
+    #[test]
+    fn rule_2_plays_the_snapshot_at_its_own_index() {
+        let snap = current("Alpha", 1, 0.3);
+        let r = resolve_chainless(Some(&snap), 1, &three()).unwrap();
+        assert!(!r.capture);
+        assert!((snapshot_gain(&r.current) - 0.3).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn rule_3_resolves_a_moved_index_through_the_list() {
+        let snap = current("Alpha", 1, 0.3);
+        assert_eq!(
+            resolved(Some(&snap), 2, &three()),
+            Some(("Mid".to_owned(), 2, true))
+        );
+    }
+
+    #[test]
+    fn rule_3_with_no_preset_at_the_index_keeps_the_snapshot() {
+        let snap = current("Alpha", 1, 0.3);
+        let r = resolve_chainless(Some(&snap), 200, &three()).unwrap();
+        assert_eq!(r.current.preset_ref, PresetRef::factory("Alpha"));
+        assert_eq!(r.current.host_idx, 1);
+        assert!(!r.capture);
+        assert!((snapshot_gain(&r.current) - 0.3).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn rule_4_reads_the_index_through_the_legacy_order() {
+        let list = crate::factory::plugin_presets();
+        assert_eq!(
+            resolved(None, 4, list),
+            Some(("Crunch".to_owned(), 4, true))
+        );
+        assert_eq!(resolved(None, 0, list), Some(("Bitey".to_owned(), 0, true)));
+        assert_eq!(
+            resolved(None, 11, list),
+            Some(("Sabbath".to_owned(), 11, true))
+        );
+        // Out of range, or a legacy name the list lacks: nothing (today's fallback).
+        assert_eq!(resolved(None, 12, list), None);
+        assert_eq!(resolved(None, -1, list), None);
+        assert_eq!(resolved(None, 0, &three()), None);
+    }
+
+    #[test]
+    fn the_shown_ref_follows_the_same_rules() {
+        let list = three();
+        let alpha = PresetRef::factory("Alpha");
+        // Chained: the current preset, whatever the index.
+        assert_eq!(
+            shown_ref(Some((&alpha, 1)), true, 0, &list),
+            Some(alpha.clone())
+        );
+        // Chainless: rule 2, rule 3 (and its out-of-range case).
+        assert_eq!(
+            shown_ref(Some((&alpha, 1)), false, 1, &list),
+            Some(alpha.clone())
+        );
+        assert_eq!(
+            shown_ref(Some((&alpha, 1)), false, 0, &list),
+            Some(PresetRef::factory("Zed"))
+        );
+        assert_eq!(shown_ref(Some((&alpha, 1)), false, 9, &list), Some(alpha));
+        // No current preset: rule 4, chained or not.
+        let factory = crate::factory::plugin_presets();
+        assert_eq!(
+            shown_ref(None, true, 4, factory),
+            Some(PresetRef::factory("Crunch"))
+        );
+        assert_eq!(shown_ref(None, false, 12, factory), None);
+    }
+
     #[test]
     fn host_load_bumps_the_generation_and_editor_write_does_not() {
         let chain = PersistedChain::default();
@@ -290,7 +751,7 @@ mod tests {
         assert_eq!(levels(&chain.get().unwrap()), [(0.25, false)]);
 
         let seen = chain.revision();
-        assert!(chain.clear_for_preset(chain.generation()));
+        assert!(chain.clear_for_preset(chain.generation(), current("Crunch", 4, 1.0)));
         assert!(!chain.store_from_editor(&two_stages(), seen));
         assert!(chain.get().is_none());
 
@@ -307,7 +768,7 @@ mod tests {
         editor_store(&chain, &two_stages());
         let generation = chain.generation();
         chain.deserialize_fields(&fields(Some(r#"[{"Level":{"gain":0.25}}]"#)));
-        assert!(!chain.clear_for_preset(generation));
+        assert!(!chain.clear_for_preset(generation, current("Crunch", 4, 1.0)));
         assert_eq!(levels(&chain.get().unwrap()), [(0.25, false)]);
     }
 
@@ -316,7 +777,7 @@ mod tests {
         let chain = PersistedChain::default();
         editor_store(&chain, &two_stages());
         let (generation, revision) = (chain.generation(), chain.revision());
-        assert!(chain.clear_for_preset(generation));
+        assert!(chain.clear_for_preset(generation, current("Crunch", 4, 1.0)));
         assert!(chain.get().is_none());
         assert_eq!(
             chain.generation(),
@@ -324,8 +785,13 @@ mod tests {
             "a bump would queue RestoreHostState"
         );
         assert_eq!(chain.revision(), revision + 1);
-        // Serialised as a chainless state, exactly as before.
-        assert_eq!(chain.serialize_fields(), fields(Some("null")));
+        // Serialised as a chainless state, as before, plus the preset that now plays.
+        let state = chain.serialize_fields();
+        assert_eq!(state["chain_state"], "null");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&state[CURRENT_PRESET_KEY]).unwrap()["host_idx"],
+            4
+        );
     }
 
     #[test]

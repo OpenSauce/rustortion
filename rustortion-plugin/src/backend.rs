@@ -12,6 +12,7 @@ use rustortion_core::preset::stage_config::StageConfig;
 use rustortion_ui::backend::{Capabilities, ExternalEvent, ParamBackend};
 
 use crate::SharedState;
+use crate::host_state::{CurrentPreset, resolve_chainless};
 use crate::params::RustortionParams;
 
 /// How long a GUI write may wait for the host's echo before host values win again.
@@ -197,11 +198,14 @@ impl PluginBackend {
 
     /// Send the engine what `chain_state` (or the preset) says plays, and wake the editor.
     fn repair_chain(&self) {
-        let (chain, _) = self.params.chain_state.get_with_revision();
-        let stages = chain.or_else(|| {
-            self.shared_state
-                .preset_at(self.params.preset_idx.value())
-                .map(|p| p.stages)
+        let view = self.params.chain_state.snapshot();
+        let stages = view.stages.or_else(|| {
+            resolve_chainless(
+                view.current.as_ref(),
+                self.params.preset_idx.value(),
+                self.shared_state.presets(),
+            )
+            .map(|r| r.current.preset.stages)
         });
         if let (Some(stages), Some((engine, sr))) = (stages, self.engine_with_effective_rate()) {
             engine.set_amp_chain(build_chain(&stages, sr));
@@ -448,10 +452,33 @@ impl ParamBackend for PluginBackend {
         self.notify_host_param_changed(param.as_ptr(), param.preview_normalized(semitones));
     }
 
+    /// `index` is the editor's (display) position; the host param takes the host index.
     fn set_preset_index(&self, index: usize) {
+        let Some((host_idx, entry)) = self.shared_state.presets().by_display(index) else {
+            log::debug!("GUI preset pick {index} ignored: no such preset");
+            return;
+        };
+        let Ok(idx) = i32::try_from(host_idx) else {
+            return;
+        };
+        // Only a new preset is captured: every PresetMessage (keystrokes too) lands here.
+        // The sync guard below is a temporary, so the chain lock is never taken under it.
+        if self.params.chain_state.current_ref().as_ref() != Some(&entry.preset_ref) {
+            let current = CurrentPreset {
+                preset_ref: entry.preset_ref.clone(),
+                host_idx: idx,
+                preset: entry.preset.clone(),
+            };
+            let seen = self.seen_revision.load(Ordering::Acquire);
+            if !self
+                .params
+                .chain_state
+                .store_current_from_editor(current, seen)
+            {
+                log::debug!("GUI preset capture refused: the state changed under the editor");
+            }
+        }
         let param = &self.params.preset_idx;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let idx = index as i32;
         // On every write, so the echo always stands for the latest pick.
         self.shared_state.arm_preset_echo(idx);
         self.lock_sync().preset_idx = Some(Pending::new(idx));
