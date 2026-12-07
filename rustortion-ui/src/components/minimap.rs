@@ -126,14 +126,15 @@ pub fn blocks(facts: &ChainFacts<'_>) -> Vec<Block> {
         state: block_state(facts.active_tab == tab, bypassed, warning),
         on_press: Some(on_press),
     };
+    // With both filters off the word is left out (user decision, replacing IN-4's `-`).
     let filter_label = match (
         facts.input_filters.hp_enabled,
         facts.input_filters.lp_enabled,
     ) {
-        (true, true) => "HP/LP",
-        (true, false) => "HP",
-        (false, true) => "LP",
-        (false, false) => "-",
+        (true, true) => Some("HP/LP"),
+        (true, false) => Some("HP"),
+        (false, true) => Some("LP"),
+        (false, false) => None,
     };
 
     let mut out = Vec::with_capacity(facts.stages.len() + 4);
@@ -142,13 +143,15 @@ pub fn blocks(facts: &ChainFacts<'_>) -> Vec<Block> {
         state: BlockState::Fixed,
         on_press: None,
     });
-    out.push(tab_block(
-        filter_label,
-        Tab::Io,
-        false,
-        false,
-        Message::TabSelected(Tab::Io),
-    ));
+    if let Some(label) = filter_label {
+        out.push(tab_block(
+            label,
+            Tab::Io,
+            false,
+            false,
+            Message::TabSelected(Tab::Io),
+        ));
+    }
     for (idx, stage) in facts.stages.iter().enumerate() {
         let tab = tab_for_stage(stage);
         // A NAM block opens its own stage; the rest just switch tabs.
@@ -422,6 +425,35 @@ mod tests {
         let b = chain_blocks(&[pre], Tab::Amp, true, false);
         assert_eq!(b[2].label, "Pre");
         assert_eq!(b[2].state, BlockState::Bypassed);
+    }
+
+    #[test]
+    fn the_filter_word_names_the_filters_on_and_is_left_out_when_both_are_off() {
+        // User decision (supersedes IN-4's `-`): both off → no word, so no extra `›` either.
+        let stages = [StageConfig::from(StageType::NoiseGate)];
+        let labels = |hp_enabled, lp_enabled| -> Vec<&str> {
+            let filters = InputFilterConfig {
+                hp_enabled,
+                lp_enabled,
+                ..InputFilterConfig::default()
+            };
+            blocks(&ChainFacts {
+                stages: &stages,
+                input_filters: &filters,
+                active_tab: Tab::Amp,
+                engine_rate: 48_000,
+                model_rate: &rates,
+                ir_loaded: true,
+                ir_bypassed: false,
+            })
+            .iter()
+            .map(|b| b.label)
+            .collect()
+        };
+        assert_eq!(labels(true, true), ["IN", "HP/LP", "NG", "CAB", "OUT"]);
+        assert_eq!(labels(true, false), ["IN", "HP", "NG", "CAB", "OUT"]);
+        assert_eq!(labels(false, true), ["IN", "LP", "NG", "CAB", "OUT"]);
+        assert_eq!(labels(false, false), ["IN", "NG", "CAB", "OUT"]);
     }
 
     #[test]
