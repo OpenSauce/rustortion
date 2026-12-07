@@ -401,6 +401,7 @@ pub struct Translations {
     pub status_delete_failed: &'static str,
     pub status_changed_elsewhere: &'static str,
     pub status_removed: &'static str,
+    pub status_reverted: &'static str,
     pub status_recorded: &'static str,
     pub status_record_failed: &'static str,
     pub status_models_found: &'static str,
@@ -730,6 +731,7 @@ pub static EN: Translations = Translations {
     status_delete_failed: "Could not delete '{}': {}",
     status_changed_elsewhere: "'{}' was changed in another window.",
     status_removed: "Removed {}",
+    status_reverted: "Reverted to '{}'",
     status_recorded: "Recorded {} to {}",
     status_record_failed: "Could not start recording: {}",
     status_models_found: "Found {} models",
@@ -1050,6 +1052,7 @@ pub static ZH_CN: Translations = Translations {
     status_delete_failed: "无法删除 '{}'：{}",
     status_changed_elsewhere: "'{}' 已在另一个窗口中被更改。",
     status_removed: "已移除 {}",
+    status_reverted: "已还原为 '{}'",
     status_recorded: "已录制 {}，保存到 {}",
     status_record_failed: "无法开始录音：{}",
     status_models_found: "找到 {} 个模型",
@@ -1227,7 +1230,7 @@ mod tests {
 
     #[test]
     fn preset_bar_keys_match_rl3_section_l() {
-        let keys: [(Getter, &str, &str); 14] = [
+        let keys: [(Getter, &str, &str); 15] = [
             (|t| t.revert, "Revert", "还原"),
             (|t| t.factory, "Factory", "出厂"),
             (|t| t.prev_preset, "Previous preset", "上一个预设"),
@@ -1256,6 +1259,7 @@ mod tests {
                 "已录制 {}，保存到 {}",
             ),
             (|t| t.status_removed, "Removed {}", "已移除 {}"),
+            (|t| t.status_reverted, "Reverted to '{}'", "已还原为 '{}'"),
             (|t| t.preset_gone, "Deleted", "已删除"),
             (
                 |t| t.hint_gone_no_delete,

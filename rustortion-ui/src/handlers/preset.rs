@@ -4,6 +4,8 @@ use iced::Task;
 use log::{debug, error};
 use std::path::Path;
 
+use crate::app::SharedApp;
+use crate::backend::ParamBackend;
 use crate::components::preset_bar::{BarModel, PresetBar, Prompt, ShareLooks};
 use crate::components::status_slot::{StatusKind, StatusSlot};
 use crate::i18n::fill;
@@ -15,43 +17,140 @@ use rustortion_core::preset::{InputFilterConfig, Manager, Preset, SaveError, Sav
 /// The status line a `ChangedElsewhere` save raises; it goes when the prompt is answered (TB-15).
 const CHANGED_ELSEWHERE: &str = "preset-changed-elsewhere";
 
+/// The selected preset as this window loaded or last saved it (UN-7): a copy, never re-read
+/// from disk and never moved by a rescan.
+struct Baseline {
+    preset: Preset,
+    /// `preset.stages` serialised once (`StageConfig` has no `PartialEq`).
+    stages: serde_json::Value,
+    /// Loaded, and the rig not yet seen: a load leaves the IR alone where the preset names none,
+    /// so those fields are taken from the rig.
+    open: bool,
+}
+
+impl Baseline {
+    fn new(preset: Preset, open: bool) -> Self {
+        let stages = stages_value(&preset.stages);
+        Self {
+            preset,
+            stages,
+            open,
+        }
+    }
+
+    /// Fill what the load left alone from `rig`, once.
+    fn settle(&mut self, rig: &Preset) {
+        if std::mem::take(&mut self.open) {
+            let b = &mut self.preset;
+            b.ir_name = b.ir_name.take().or_else(|| rig.ir_name.clone());
+            b.ir_enabled = b.ir_enabled.or(rig.ir_enabled);
+        }
+    }
+
+    /// Whether `rig` differs in anything a preset stores (UN-2); name and notes aside.
+    fn differs(&self, rig: &Preset) -> bool {
+        let b = &self.preset;
+        let unset = |field_is_none: bool| self.open && field_is_none;
+        let (bf, rf) = (&b.input_filters, &rig.input_filters);
+        let same = (unset(b.ir_name.is_none()) || b.ir_name == rig.ir_name)
+            && (unset(b.ir_enabled.is_none()) || b.ir_enabled == rig.ir_enabled)
+            && gains_match(b.ir_gain, rig.ir_gain)
+            && b.pitch_shift_semitones == rig.pitch_shift_semitones
+            && bf.hp_enabled == rf.hp_enabled
+            && bf.lp_enabled == rf.lp_enabled
+            && cutoffs_match(bf.hp_cutoff, rf.hp_cutoff)
+            && cutoffs_match(bf.lp_cutoff, rf.lp_cutoff)
+            && self.stages == stages_value(&rig.stages);
+        !same
+    }
+}
+
+fn stages_value(stages: &[StageConfig]) -> serde_json::Value {
+    serde_json::to_value(stages).unwrap_or_default()
+}
+
+/// Equal after a host parameter's normalised round trip (the plugin's `gains_match`).
+fn gains_match(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 1e-4 * a.abs().max(b.abs()).max(1.0)
+}
+
+fn cutoffs_match(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.01
+}
+
 pub struct PresetHandler {
     available_presets: Vec<String>,
     preset_manager: Manager,
     selected_preset: Option<String>,
+    baseline: Option<Baseline>,
+    /// `is_edited` as of the last `refresh_edited`, for the bar's view.
+    edited: bool,
     preset_bar: PresetBar,
     looks: ShareLooks,
 }
 
 impl PresetHandler {
     pub fn new(preset_dir: impl AsRef<Path>) -> Result<Self> {
-        let preset_manager = Manager::new(preset_dir)?;
-
-        let presets = preset_names(&preset_manager);
-        let selected_preset = presets.first().cloned();
-        let preset_bar = PresetBar::new();
-
-        Ok(Self {
-            available_presets: presets,
-            preset_manager,
-            selected_preset,
-            preset_bar,
-            looks: ShareLooks::default(),
-        })
+        Ok(Self::with_manager(Manager::new(preset_dir)?))
     }
 
     /// Create a read-only preset handler from a pre-loaded list of presets.
     /// Used by the plugin to serve embedded factory presets without filesystem access.
     pub fn new_from_presets(presets: Vec<Preset>) -> Self {
-        let available_presets: Vec<String> = presets.iter().map(|p| p.name.clone()).collect();
-        let selected_preset = available_presets.first().cloned();
-        Self {
+        Self::with_manager(Manager::new_from_presets(presets))
+    }
+
+    /// The first preset selected.
+    fn with_manager(preset_manager: Manager) -> Self {
+        let available_presets = preset_names(&preset_manager);
+        let first = available_presets.first().cloned();
+        let mut handler = Self {
             available_presets,
-            preset_manager: Manager::new_from_presets(presets),
-            selected_preset,
+            preset_manager,
+            selected_preset: None,
+            baseline: None,
+            edited: false,
             preset_bar: PresetBar::new(),
             looks: ShareLooks::default(),
+        };
+        handler.select(first);
+        handler
+    }
+
+    /// Select `name` and take its stored state as the baseline (UN-7).
+    fn select(&mut self, name: Option<String>) {
+        self.baseline = name
+            .as_deref()
+            .and_then(|n| self.preset_manager.get_preset_by_name(n))
+            .map(|p| Baseline::new(p.clone(), true));
+        self.selected_preset = name;
+    }
+
+    /// Whether `rig` differs from the selected preset as this window loaded or last saved it
+    /// (TB-8, UN-7). Computed on every call; no preset selected is never edited.
+    pub fn is_edited(&self, rig: &Preset) -> bool {
+        self.baseline.as_ref().is_some_and(|b| b.differs(rig))
+    }
+
+    /// Recompute the bar's mark against `rig`; the app calls it after every message.
+    pub fn refresh_edited(&mut self, rig: &Preset) {
+        if let Some(baseline) = &mut self.baseline {
+            baseline.settle(rig);
         }
+        self.edited = self.is_edited(rig);
+    }
+
+    /// The edited mark the bar shows, as of the last `refresh_edited`.
+    pub const fn shows_edited(&self) -> bool {
+        self.edited
+    }
+
+    /// What `Revert` sends against `rig`: the baseline's load, or `None` when not edited (TB-9).
+    pub fn revert_messages(&self, rig: &Preset) -> Option<Vec<Message>> {
+        self.baseline
+            .as_ref()
+            .filter(|b| b.differs(rig))
+            .map(|b| preset_load_messages(b.preset.clone()))
     }
 
     /// Results and failures go to `status` (SS-8).
@@ -69,16 +168,22 @@ impl PresetHandler {
     ) -> Task<Message> {
         use crate::messages::PresetMessage;
 
-        let snapshot = move |name: &str| {
-            rig_snapshot(
-                name,
-                stages,
-                ir_name,
-                ir_gain,
-                ir_bypassed,
-                pitch_shift_semitones,
-                input_filters,
-            )
+        let rig = rig_snapshot(
+            "",
+            stages,
+            ir_name,
+            ir_gain,
+            ir_bypassed,
+            pitch_shift_semitones,
+            input_filters,
+        );
+        if let Some(baseline) = &mut self.baseline {
+            baseline.settle(&rig);
+        }
+        let edited = self.is_edited(&rig);
+        let snapshot = |name: &str| Preset {
+            name: name.to_owned(),
+            ..rig.clone()
         };
 
         match message {
@@ -126,9 +231,24 @@ impl PresetHandler {
                     self.save_preset(&snapshot(&name), SaveMode::ConfirmedOverwrite, status);
                 }
             }
+            // TB-5: nothing to write unless edited; a vanished file is written again (TB-15a).
+            PresetMessage::Update if !edited && !self.looks.gone => {
+                debug!("Update ignored: the preset is not edited");
+            }
             PresetMessage::Update => {
                 if let Some(name) = self.selected_preset.clone() {
                     self.save_preset(&snapshot(&name), SaveMode::Update, status);
+                }
+            }
+            // TB-9: the baseline, not the file, in one step; off while not edited.
+            PresetMessage::Revert => {
+                if let Some(messages) = self.revert_messages(&rig) {
+                    let name = self
+                        .baseline
+                        .as_ref()
+                        .map_or("", |b| b.preset.name.as_str());
+                    status.report(StatusKind::Info, fill(tr!(status_reverted), &[name]), None);
+                    return Task::batch(messages.into_iter().map(Task::done));
                 }
             }
             PresetMessage::Delete(preset_name) => {
@@ -169,6 +289,7 @@ impl PresetHandler {
             next,
             manages_presets,
             looks: self.looks,
+            edited: self.edited,
         })
     }
 
@@ -243,9 +364,10 @@ impl PresetHandler {
         self.preset_manager.get_preset_by_name(name)
     }
 
+    /// Select `name`, its stored state the new baseline; the caller loads the rig.
     pub fn load_preset_by_name(&mut self, name: &str) {
         if self.preset_manager.get_preset_by_name(name).is_some() {
-            self.selected_preset = Some(name.to_owned());
+            self.select(Some(name.to_owned()));
             debug!("Loaded preset: {name}");
         }
     }
@@ -266,7 +388,7 @@ impl PresetHandler {
         if self.selected_preset.as_deref() == Some(preset_name) {
             let list = &self.available_presets;
             let at = at.unwrap_or(0).min(list.len().saturating_sub(1));
-            self.selected_preset = list.get(at).cloned();
+            self.select(list.get(at).cloned());
         }
         Ok(())
     }
@@ -277,6 +399,7 @@ impl PresetHandler {
             Ok(()) => {
                 debug!("Saved preset: {name}");
                 self.selected_preset = Some(name.clone());
+                self.baseline = Some(Baseline::new(preset.clone(), false));
                 self.preset_bar.show_save_input(false);
 
                 self.available_presets = preset_names(&self.preset_manager);
@@ -326,6 +449,32 @@ fn preset_names(manager: &Manager) -> Vec<String> {
         .collect()
 }
 
+impl<B: ParamBackend> SharedApp<B> {
+    /// The live rig as an unnamed preset: what a save would write.
+    pub fn rig_preset(&self) -> Preset {
+        rig_snapshot(
+            "",
+            self.stages.clone(),
+            self.ir_cabinet_control.get_selected_ir(),
+            self.ir_cabinet_control.get_gain(),
+            self.ir_cabinet_control.is_bypassed(),
+            self.pitch_shift_control.get_semitones(),
+            self.input_filter_config,
+        )
+    }
+
+    /// TB-8 / UN-7: the rig differs from the selected preset as this window loaded or saved it.
+    pub fn is_edited(&self) -> bool {
+        self.preset_handler.is_edited(&self.rig_preset())
+    }
+
+    /// Bring the bar's edited mark up to date; `update` calls it after every message.
+    pub fn refresh_edited(&mut self) {
+        let rig = self.rig_preset();
+        self.preset_handler.refresh_edited(&rig);
+    }
+}
+
 /// The live rig as a preset named `name`. Every save stores the IR switch (BC-1.1).
 fn rig_snapshot(
     name: &str,
@@ -352,7 +501,7 @@ fn build_preset_load_tasks(preset: Preset) -> Task<Message> {
 }
 
 /// What loading `preset` sends. A preset without `ir_enabled` leaves the IR switch alone.
-fn preset_load_messages(preset: Preset) -> Vec<Message> {
+pub(crate) fn preset_load_messages(preset: Preset) -> Vec<Message> {
     let mut messages = vec![Message::SetStages(preset.stages)];
     if let Some(ir_name) = preset.ir_name {
         messages.push(Message::IrSelected(ir_name));
@@ -733,7 +882,8 @@ mod tests {
             .unwrap();
 
         let mut status = StatusSlot::default();
-        send(&mut handler, &mut status, PresetMessage::Update, false);
+        // Bypassing the IR is the edit Update has to write.
+        send(&mut handler, &mut status, PresetMessage::Update, true);
         assert_eq!(handler.prompt(), Some(&Prompt::Overwrite("Rig".to_owned())));
         assert_eq!(
             shown(&status),
@@ -760,6 +910,241 @@ mod tests {
                 gone: false
             }
         );
+    }
+
+    /// `name` as it is on disk now.
+    fn stored(dir: &ScratchDir, name: &str) -> Preset {
+        Manager::new(&dir.0)
+            .unwrap()
+            .get_preset_by_name(name)
+            .unwrap()
+            .clone()
+    }
+
+    /// `message` through the handler with `rig` as the live rig; the messages its task sends.
+    fn send_rig(
+        handler: &mut PresetHandler,
+        status: &mut StatusSlot,
+        message: PresetMessage,
+        rig: &Preset,
+    ) -> usize {
+        handler
+            .handle(
+                message,
+                status,
+                rig.stages.clone(),
+                rig.ir_name.clone(),
+                rig.ir_gain,
+                rig.ir_enabled == Some(false),
+                rig.pitch_shift_semitones,
+                rig.input_filters,
+            )
+            .units()
+    }
+
+    /// A rig as the app holds one (every field set, the IR on), at `pitch` semitones.
+    fn rig(pitch: i32) -> Preset {
+        Preset {
+            name: String::new(),
+            stages: vec![StageConfig::from(crate::stages::StageType::Preamp)],
+            ir_name: Some("cab.wav".to_owned()),
+            ir_gain: 0.5,
+            pitch_shift_semitones: pitch,
+            ir_enabled: Some(true),
+            ..Preset::default()
+        }
+    }
+
+    fn pitches(messages: &[Message]) -> Vec<i32> {
+        messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::PitchShiftChanged(p) => Some(*p),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// UN-7: Save As, Update and an overwrite each make what they wrote the baseline.
+    #[test]
+    fn every_save_moves_the_baseline() {
+        let dir = ScratchDir::new("baseline-saves");
+        let mut handler = PresetHandler::new(&dir.0).unwrap();
+        let mut status = StatusSlot::default();
+        assert!(!handler.is_edited(&rig(5)), "no preset is never edited");
+
+        send_rig(
+            &mut handler,
+            &mut status,
+            PresetMessage::Save("Rig".into()),
+            &rig(0),
+        );
+        assert!(!handler.is_edited(&rig(0)), "Save As");
+        assert!(handler.is_edited(&rig(2)));
+
+        send_rig(&mut handler, &mut status, PresetMessage::Update, &rig(2));
+        assert_eq!(stored(&dir, "Rig").pitch_shift_semitones, 2);
+        assert!(!handler.is_edited(&rig(2)), "Update");
+        assert!(handler.is_edited(&rig(0)));
+
+        let confirmed = PresetMessage::SaveConfirmed("Rig".into());
+        send_rig(&mut handler, &mut status, confirmed, &rig(3));
+        assert!(!handler.is_edited(&rig(3)), "overwrite");
+    }
+
+    /// TB-5 / TB-9: unedited, Update writes nothing (not even to find the file changed) and
+    /// Revert sends nothing; neither says anything.
+    #[test]
+    fn update_and_revert_do_nothing_unless_edited() {
+        let dir = ScratchDir::new("baseline-unedited");
+        let mut handler = PresetHandler::new(&dir.0).unwrap();
+        save_rig(&mut handler, "Rig", &rig(0));
+        let mut other = Manager::new(&dir.0).unwrap();
+        let outside = Preset {
+            name: "Rig".into(),
+            ..rig(9)
+        };
+        other.save_preset(&outside, SaveMode::Update).unwrap();
+
+        let mut status = StatusSlot::default();
+        assert_eq!(
+            send_rig(&mut handler, &mut status, PresetMessage::Update, &rig(0)),
+            0
+        );
+        assert!(
+            !handler.is_overwrite_confirmation_visible(),
+            "it never wrote"
+        );
+        assert_eq!(stored(&dir, "Rig").pitch_shift_semitones, 9);
+        assert!(handler.revert_messages(&rig(0)).is_none());
+        assert_eq!(
+            send_rig(&mut handler, &mut status, PresetMessage::Revert, &rig(0)),
+            0
+        );
+        assert_eq!(shown(&status), None);
+    }
+
+    fn save_rig(handler: &mut PresetHandler, name: &str, rig: &Preset) {
+        let save = PresetMessage::Save(name.to_owned());
+        send_rig(handler, &mut StatusSlot::default(), save, rig);
+    }
+
+    /// UN-7 / TB-15a: a rescan reads the changed file, but the baseline and the mark stay;
+    /// Revert sends the copy in memory, not the disk, and says so (TB-9).
+    #[test]
+    fn a_rescan_moves_nothing_and_revert_sends_the_copy_in_memory() {
+        crate::i18n::set_language(crate::i18n::Language::English);
+        let dir = ScratchDir::new("baseline-rescan");
+        let mut handler = PresetHandler::new(&dir.0).unwrap();
+        save_rig(&mut handler, "Rig", &rig(0));
+
+        let mut other = Manager::new(&dir.0).unwrap();
+        let changed = Preset {
+            name: "Rig".into(),
+            ..rig(9)
+        };
+        other.save_preset(&changed, SaveMode::Update).unwrap();
+        let taken = Preset {
+            name: "Other".into(),
+            ..rig(1)
+        };
+        other.save_preset(&taken, SaveMode::New).unwrap();
+
+        // Save As a name the other window took: the manager rescans and the prompt comes up.
+        let mut status = StatusSlot::default();
+        send_rig(
+            &mut handler,
+            &mut status,
+            PresetMessage::Save("Other".into()),
+            &rig(4),
+        );
+        assert!(handler.is_overwrite_confirmation_visible());
+        assert_eq!(
+            handler
+                .get_preset_by_name("Rig")
+                .unwrap()
+                .pitch_shift_semitones,
+            9,
+            "the rescan read the disk"
+        );
+        let no = PresetMessage::Gui(PresetGuiMessage::CancelOverwrite);
+        send_rig(&mut handler, &mut status, no, &rig(4));
+        assert_eq!(handler.selected_preset_name(), Some("Rig"));
+        assert!(!handler.is_edited(&rig(0)), "the baseline did not move");
+        assert!(handler.is_edited(&rig(4)));
+
+        let messages = handler.revert_messages(&rig(4)).unwrap();
+        assert_eq!(pitches(&messages), [0], "the copy in memory, not the file");
+        let mut status = StatusSlot::default();
+        let sent = send_rig(&mut handler, &mut status, PresetMessage::Revert, &rig(4));
+        assert_eq!(sent, messages.len());
+        assert_eq!(
+            shown(&status),
+            Some((StatusKind::Info, "Reverted to 'Rig'".to_owned()))
+        );
+    }
+
+    /// A preset without an IR or IR switch leaves both as they were on load, so the baseline
+    /// takes them from the rig: not edited until they change, and Revert puts them back.
+    #[test]
+    fn a_legacy_preset_takes_the_ir_the_load_left_alone() {
+        let legacy = Preset {
+            name: "Old".into(),
+            ir_name: None,
+            ir_enabled: None,
+            ..rig(0)
+        };
+        let mut handler = PresetHandler::new_from_presets(vec![legacy]);
+        let playing = Preset {
+            ir_enabled: Some(false),
+            ..rig(0)
+        };
+        assert!(!handler.is_edited(&playing), "before the rig is seen");
+        handler.refresh_edited(&playing);
+        assert!(!handler.shows_edited());
+
+        let other_ir = Preset {
+            ir_name: Some("other.wav".into()),
+            ..playing.clone()
+        };
+        assert!(handler.is_edited(&other_ir));
+        assert!(handler.is_edited(&rig(0)), "the IR switched back on");
+        let messages = handler.revert_messages(&other_ir).unwrap();
+        assert!(
+            messages
+                .iter()
+                .any(|m| matches!(m, Message::IrBypassed(true)))
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| matches!(m, Message::IrSelected(n) if n == "cab.wav"))
+        );
+    }
+
+    /// TB-15: deleting the selected preset loads the next, whose stored state is the baseline.
+    #[test]
+    fn deleting_the_selected_preset_takes_the_next_one_as_baseline() {
+        let dir = ScratchDir::new("baseline-delete");
+        let mut manager = Manager::new(&dir.0).unwrap();
+        for (name, pitch) in [("A", 1), ("B", 2)] {
+            let preset = Preset {
+                name: name.into(),
+                ..rig(pitch)
+            };
+            manager.save_preset(&preset, SaveMode::New).unwrap();
+        }
+        let mut handler = PresetHandler::new(&dir.0).unwrap();
+        assert!(!handler.is_edited(&rig(1)));
+        send_rig(
+            &mut handler,
+            &mut StatusSlot::default(),
+            PresetMessage::Delete("A".into()),
+            &rig(1),
+        );
+        assert_eq!(handler.selected_preset_name(), Some("B"));
+        assert!(!handler.is_edited(&rig(2)));
+        assert!(handler.is_edited(&rig(1)));
     }
 
     fn stored_ir_enabled(dir: &ScratchDir, name: &str) -> Option<bool> {
@@ -891,15 +1276,18 @@ mod tests {
         assert_eq!(handler.selected_preset_name(), Some("Rig"));
 
         let mut other = Manager::new(&dir.0).unwrap();
-        other
-            .save_preset(&rig_with_ir(false), SaveMode::Update)
-            .unwrap();
+        let outside = Preset {
+            pitch_shift_semitones: 7,
+            ..rig_with_ir(true)
+        };
+        other.save_preset(&outside, SaveMode::Update).unwrap();
 
-        save(&mut handler, PresetMessage::Update, false);
+        // Edited (IR bypassed), so Update acts, and finds the file changed.
+        save(&mut handler, PresetMessage::Update, true);
         assert!(handler.is_overwrite_confirmation_visible());
         assert_eq!(
-            stored_ir_enabled(&dir, "Rig"),
-            Some(false),
+            stored(&dir, "Rig").pitch_shift_semitones,
+            7,
             "outside change lost"
         );
 

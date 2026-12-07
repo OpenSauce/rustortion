@@ -826,3 +826,298 @@ fn the_status_tick_ends_a_timed_line() {
     assert_eq!(status_text(&app), None);
     assert!(!app.status.needs_tick());
 }
+
+// -- Edited mark and Revert (RL-3d1) ------------------------------------------
+
+/// A stored preset with every rig field set: three amp stages (one NAM), an IR on at 0.5.
+fn crunch() -> rustortion_core::preset::Preset {
+    rustortion_core::preset::Preset {
+        stages: vec![
+            stage(StageType::Preamp),
+            stage(StageType::ToneStack),
+            nam(Some("a")),
+        ],
+        ir_name: Some("cab.wav".to_owned()),
+        ir_gain: 0.5,
+        ir_enabled: Some(true),
+        ..preset_named("Crunch")
+    }
+}
+
+/// `message` through `update`, then what its task sends for a load or a Revert, delivered as
+/// the runtime would. Returns how many messages the task carried.
+fn send_settled(app: &mut SharedApp<MockBackend>, message: Message) -> usize {
+    let selected = app.preset_handler.selected_preset_name().map(str::to_owned);
+    let reverting = matches!(message, Message::Preset(PresetMessage::Revert));
+    let revert = app.preset_handler.revert_messages(&app.rig_preset());
+    let units = match app.update(message) {
+        UpdateResult::Handled(task) => task.units(),
+        UpdateResult::Unhandled(msg) => panic!("{msg:?} unhandled"),
+    };
+    let moved = app.preset_handler.selected_preset_name() != selected.as_deref();
+    let then = if reverting {
+        revert.unwrap_or_default()
+    } else if moved {
+        app.preset_handler
+            .get_selected_preset()
+            .map(crate::handlers::preset::preset_load_messages)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    for m in then {
+        let _ = app.update(m);
+    }
+    units
+}
+
+fn load(app: &mut SharedApp<MockBackend>, name: &str) {
+    send_settled(app, Message::Preset(PresetMessage::Select(name.to_owned())));
+}
+
+/// The standalone with `Crunch` loaded (Lead is first in the list, so this is a real switch).
+fn crunch_app() -> SharedApp<MockBackend> {
+    let mut app = standalone_app();
+    let lead = rustortion_core::preset::Preset {
+        pitch_shift_semitones: 2,
+        ..preset_named("Lead")
+    };
+    app.preset_handler = PresetHandler::new_from_presets(vec![lead, crunch()]);
+    load(&mut app, "Crunch");
+    assert_eq!(app.preset_handler.selected_preset_name(), Some("Crunch"));
+    assert!(!edited(&app), "a fresh load is not edited");
+    app
+}
+
+/// The mark as computed; the bar's copy must agree after every update.
+fn edited(app: &SharedApp<MockBackend>) -> bool {
+    assert_eq!(
+        app.is_edited(),
+        app.preset_handler.shows_edited(),
+        "the bar's mark is stale"
+    );
+    app.is_edited()
+}
+
+fn preamp_gain(gain: f32) -> Message {
+    Message::Stage(
+        0,
+        crate::stages::StageMessage::Preamp(crate::stages::PreampMessage::GainChanged(gain)),
+    )
+}
+
+/// UN-2: each change to what a preset stores marks it edited, and setting the value back
+/// clears the mark (TB-8).
+#[test]
+fn each_preset_change_marks_edited_and_setting_it_back_clears_it() {
+    let gain = match &crunch().stages[0] {
+        StageConfig::Preamp(cfg) => cfg.gain,
+        other => panic!("{:?}", other.stage_type()),
+    };
+    let f = InputFilterConfig::default();
+    let pairs: Vec<(&str, Message, Message)> = vec![
+        (
+            "stage parameter",
+            preamp_gain(gain + 1.0),
+            preamp_gain(gain),
+        ),
+        (
+            "stage bypass",
+            Message::ToggleStageBypass(1),
+            Message::ToggleStageBypass(1),
+        ),
+        ("add a stage", Message::AddStage, Message::RemoveStage(3)),
+        (
+            "move a stage",
+            Message::MoveStageDown(0),
+            Message::MoveStageUp(1),
+        ),
+        (
+            "NAM model",
+            Message::Nam(NamTabMessage::ModelClicked("b".into())),
+            Message::Nam(NamTabMessage::ModelClicked("a".into())),
+        ),
+        (
+            "IR",
+            Message::IrSelected("other.wav".into()),
+            Message::IrSelected("cab.wav".into()),
+        ),
+        (
+            "IR level",
+            Message::IrGainChanged(0.7),
+            Message::IrGainChanged(0.5),
+        ),
+        (
+            "IR bypass",
+            Message::IrBypassed(true),
+            Message::IrBypassed(false),
+        ),
+        (
+            "pitch shift",
+            Message::PitchShiftChanged(-3),
+            Message::PitchShiftChanged(0),
+        ),
+        (
+            "highpass on / off",
+            Message::InputFilterHighpassToggle(!f.hp_enabled),
+            Message::InputFilterHighpassToggle(f.hp_enabled),
+        ),
+        (
+            "highpass cutoff",
+            Message::InputFilterHighpassCutoff(f.hp_cutoff + 50.0),
+            Message::InputFilterHighpassCutoff(f.hp_cutoff),
+        ),
+        (
+            "lowpass on / off",
+            Message::InputFilterLowpassToggle(!f.lp_enabled),
+            Message::InputFilterLowpassToggle(f.lp_enabled),
+        ),
+        (
+            "lowpass cutoff",
+            Message::InputFilterLowpassCutoff(f.lp_cutoff - 1000.0),
+            Message::InputFilterLowpassCutoff(f.lp_cutoff),
+        ),
+    ];
+    for (kind, change, back) in pairs {
+        let mut app = crunch_app();
+        let _ = app.update(change);
+        assert!(edited(&app), "{kind}: not marked");
+        let _ = app.update(back);
+        assert!(!edited(&app), "{kind}: set back, still marked");
+    }
+
+    // No message puts a removed stage back.
+    let mut app = crunch_app();
+    let _ = app.update(Message::RemoveStage(0));
+    assert!(edited(&app), "remove a stage");
+}
+
+/// UN-3: the open tab, collapsed stages, oversampling, the palette and the settings sheet are
+/// not preset edits. (The IN / OUT trims arrive with RL-3i.)
+#[test]
+fn view_and_engine_settings_never_mark_edited() {
+    let mut app = crunch_app();
+    for m in [
+        Message::TabSelected(Tab::Io),
+        Message::TabSelected(Tab::Amp),
+        Message::ToggleStageCollapse(0),
+        Message::ToggleAllStagesCollapse,
+        Message::OversamplingChanged(4),
+        Message::ThemeChanged(ColorTheme::Rail),
+        Message::OpenSettingsSheet,
+        Message::RebuildTick,
+    ] {
+        let label = format!("{m:?}");
+        let _ = app.update(m);
+        assert!(!edited(&app), "{label}");
+    }
+}
+
+/// TB-9: Revert restores the stored state exactly in one step, says so, and clears the mark.
+#[test]
+fn revert_restores_the_stored_state_exactly() {
+    crate::i18n::set_language(crate::i18n::Language::English);
+    let mut app = crunch_app();
+    for m in [
+        preamp_gain(9.0),
+        Message::ToggleStageBypass(1),
+        Message::MoveStageDown(0),
+        Message::AddStage,
+        Message::Nam(NamTabMessage::ModelClicked("b".into())),
+        Message::IrSelected("other.wav".into()),
+        Message::IrGainChanged(0.9),
+        Message::IrBypassed(true),
+        Message::PitchShiftChanged(5),
+        Message::InputFilterHighpassToggle(false),
+        Message::InputFilterLowpassCutoff(3000.0),
+    ] {
+        let _ = app.update(m);
+    }
+    assert!(edited(&app));
+
+    assert!(send_settled(&mut app, Message::Preset(PresetMessage::Revert)) > 0);
+    let want = crunch();
+    assert_eq!(
+        serde_json::to_value(&app.stages).unwrap(),
+        serde_json::to_value(&want.stages).unwrap()
+    );
+    assert_eq!(app.ir_cabinet_control.get_selected_ir(), want.ir_name);
+    assert!((app.ir_cabinet_control.get_gain() - 0.5).abs() < f32::EPSILON);
+    assert!(!app.ir_cabinet_control.is_bypassed());
+    assert_eq!(app.pitch_shift_control.get_semitones(), 0);
+    let (got, stored) = (app.input_filter_config, InputFilterConfig::default());
+    assert_eq!(
+        (got.hp_enabled, got.lp_enabled, got.hp_cutoff, got.lp_cutoff),
+        (
+            stored.hp_enabled,
+            stored.lp_enabled,
+            stored.hp_cutoff,
+            stored.lp_cutoff
+        )
+    );
+    assert!(!edited(&app), "reverted, still marked");
+    assert_eq!(status_text(&app).as_deref(), Some("Reverted to 'Crunch'"));
+    assert_eq!(app.preset_handler.selected_preset_name(), Some("Crunch"));
+}
+
+/// TB-5: unedited, Revert and Update send nothing and say nothing.
+#[test]
+fn revert_and_update_act_only_while_edited() {
+    let mut app = crunch_app();
+    app.status = StatusSlot::default();
+    for m in [PresetMessage::Revert, PresetMessage::Update] {
+        assert_eq!(send_settled(&mut app, Message::Preset(m)), 0);
+    }
+    assert_eq!(status_text(&app), None);
+    assert!(!edited(&app));
+}
+
+/// TB-10: switching presets while edited never prompts; the new preset is the baseline.
+#[test]
+fn switching_presets_while_edited_loads_without_a_prompt() {
+    let mut app = crunch_app();
+    let _ = app.update(Message::PitchShiftChanged(7));
+    assert!(edited(&app));
+    load(&mut app, "Lead");
+    assert_eq!(app.preset_handler.selected_preset_name(), Some("Lead"));
+    assert!(app.preset_handler.prompt().is_none());
+    assert_eq!(app.pitch_shift_control.get_semitones(), 2);
+    assert!(!edited(&app), "Lead as loaded");
+    load(&mut app, "Crunch");
+    assert!(!edited(&app), "Crunch's stored state, not its edits");
+}
+
+/// UN-7: Update writes the rig and makes it the baseline, so the mark clears.
+#[test]
+fn update_clears_the_mark_and_a_later_change_sets_it_again() {
+    use rustortion_core::preset::{Manager, SaveMode};
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe
+        .parent()
+        .unwrap()
+        .join(format!("app-edited-update-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    Manager::new(&dir)
+        .unwrap()
+        .save_preset(&crunch(), SaveMode::New)
+        .unwrap();
+
+    let mut app = standalone_app();
+    app.preset_handler = PresetHandler::new(&dir).unwrap();
+    for m in crate::handlers::preset::preset_load_messages(crunch()) {
+        let _ = app.update(m);
+    }
+    assert!(!edited(&app));
+    let _ = app.update(Message::PitchShiftChanged(4));
+    assert!(edited(&app));
+    let _ = app.update(Message::Preset(PresetMessage::Update));
+    let stored = Manager::new(&dir)
+        .unwrap()
+        .get_preset_by_name("Crunch")
+        .map(|p| p.pitch_shift_semitones);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(stored, Some(4));
+    assert!(!edited(&app), "Update moved the baseline");
+    let _ = app.update(Message::PitchShiftChanged(0));
+    assert!(edited(&app), "the stored state is now 4");
+}

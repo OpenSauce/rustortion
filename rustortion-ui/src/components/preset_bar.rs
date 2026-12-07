@@ -6,7 +6,7 @@ use std::fmt;
 use iced::time::{Duration, Instant};
 use iced::widget::text::Wrapping;
 use iced::widget::{Id, Space, button, container, operation, row, stack, text, text_input};
-use iced::{Alignment, Color, Element, Length, Task, Theme};
+use iced::{Alignment, Color, Element, Length, Padding, Task, Theme};
 
 use crate::components::status_slot::HintKey;
 use crate::components::widgets::common::{
@@ -45,6 +45,10 @@ const UNDO_GLYPH: &str = "\u{21a9}";
 const REDO_GLYPH: &str = "\u{21aa}";
 /// The pick list's handle (`styled_pick_list`).
 const HANDLE_GLYPH: &str = "\u{2304}";
+/// TB-8: the edited mark after the name; only the `*` takes a colour.
+const EDITED_MARK: &str = " *";
+/// F-6a: the mark is cut here, before the handle's glyph.
+const MARK_CUT: f32 = PRESET_LIST_WIDTH - SPACE_M - GLYPH_SIZE;
 const RECORD_MARK: &str = "\u{25cf}";
 const STOP_MARK: &str = "\u{25a0}";
 /// The widest elapsed time the Record button makes room for (TB-16).
@@ -122,14 +126,24 @@ pub struct BarModel {
     /// Without storage the three save words are absent (TB-20, row A6).
     pub manages_presets: bool,
     pub looks: ShareLooks,
+    /// The rig differs from the selected preset as loaded or last saved (TB-8, UN-7).
+    pub edited: bool,
 }
 
 impl BarModel {
-    /// `Update` writes the selected user preset; a vanished one is written again (TB-15a).
-    /// Edited is RL-3d1's, so until then a user preset can always be updated.
+    /// `Update` writes the selected user preset while edited; a vanished one is written again
+    /// whether or not (TB-5, TB-15a).
     const fn can_update(&self) -> bool {
         let l = self.looks;
-        self.manages_presets && self.selected.is_some() && !l.busy && (!l.factory || l.gone)
+        self.manages_presets
+            && self.selected.is_some()
+            && !l.busy
+            && (l.gone || (!l.factory && self.edited))
+    }
+
+    /// `Revert` acts while the selected preset is edited, in both hosts (TB-5, TB-20).
+    const fn can_revert(&self) -> bool {
+        self.selected.is_some() && self.edited
     }
 
     const fn can_delete(&self) -> bool {
@@ -139,7 +153,16 @@ impl BarModel {
 
     /// Why `Update` is off, for its hint (TB-5).
     fn update_hint(&self) -> Option<&'static str> {
-        (self.looks.factory && !self.looks.gone).then(|| tr!(hint_factory_read_only))
+        let l = self.looks;
+        if l.gone {
+            None
+        } else if l.factory {
+            Some(tr!(hint_factory_read_only))
+        } else if self.selected.is_some() && !l.busy && !self.edited {
+            Some(tr!(hint_nothing_to_save))
+        } else {
+            None
+        }
     }
 
     fn delete_hint(&self) -> Option<&'static str> {
@@ -228,14 +251,21 @@ pub fn fit_question(make: impl Fn(&str) -> String, name: &str) -> String {
 }
 
 /// The pick list while a prompt is up: the same box, disabled colours, no hover, no menu
-/// (TB-17, F-5: `pick_list` has no disabled state).
-pub fn locked_list(value: Option<&str>) -> Element<'static, Message> {
+/// (TB-17, F-5: `pick_list` has no disabled state). The edited ` *` is disabled too (TB-8).
+pub fn locked_list(value: Option<&str>, edited: bool) -> Element<'static, Message> {
     let shown = value.map_or_else(|| tr!(select_preset).to_owned(), str::to_owned);
     let font = if value.is_some() {
         HEAD_FONT
     } else {
         EMBEDDED_FONT
     };
+    let mark = (edited && value.is_some()).then(|| {
+        text(EDITED_MARK)
+            .size(TYPE_BODY)
+            .font(HEAD_FONT)
+            .wrapping(Wrapping::None)
+            .style(theme::text_disabled)
+    });
     container(
         row![
             text(shown)
@@ -243,12 +273,15 @@ pub fn locked_list(value: Option<&str>) -> Element<'static, Message> {
                 .font(font)
                 .wrapping(Wrapping::None)
                 .style(theme::text_disabled),
-            Space::new().width(Length::Fill),
+        ]
+        .push(mark)
+        .push(Space::new().width(Length::Fill))
+        .push(
             text(HANDLE_GLYPH)
                 .size(GLYPH_SIZE)
                 .font(EMBEDDED_FONT)
                 .style(theme::text_disabled),
-        ]
+        )
         .align_y(Alignment::Center),
     )
     .width(PRESET_LIST_WIDTH)
@@ -262,6 +295,36 @@ pub fn locked_list(value: Option<&str>) -> Element<'static, Message> {
             .border(iced::Border::default().rounded(RADIUS))
     })
     .into()
+}
+
+/// The accent ` *` laid over the stock list (F-6a). The list still draws the name; a transparent
+/// copy laid out with the list's font, size and padding puts the mark right after it. Text takes
+/// no pointer events, so hover, clicks and the menu stay the list's.
+fn edited_mark(name: String) -> Element<'static, Message> {
+    let hidden = text(name)
+        .size(TYPE_BODY)
+        .font(HEAD_FONT)
+        .wrapping(Wrapping::None)
+        .color(Color::TRANSPARENT);
+    let mark = text(EDITED_MARK)
+        .size(TYPE_BODY)
+        .font(HEAD_FONT)
+        .wrapping(Wrapping::None)
+        .style(|t: &Theme| text::Style {
+            color: Some(Palette::of(t).accent),
+        });
+    container(row![hidden, mark])
+        .width(MARK_CUT)
+        .height(FIELD_HEIGHT)
+        .padding(Padding {
+            top: FIELD_PAD_Y,
+            right: 0.0,
+            bottom: FIELD_PAD_Y,
+            left: SPACE_M,
+        })
+        .align_y(Alignment::Center)
+        .clip(true)
+        .into()
 }
 
 #[derive(Debug, Default)]
@@ -378,7 +441,7 @@ impl PresetBar {
         );
 
         let list: Element<'static, Message> = if locked {
-            locked_list(model.selected.as_deref())
+            locked_list(model.selected.as_deref(), model.edited)
         } else {
             let factory =
                 |name: &str| model.looks.factory && model.selected.as_deref() == Some(name);
@@ -391,13 +454,16 @@ impl PresetBar {
                 .selected
                 .clone()
                 .map(|name| PresetItem::new(name, model.looks.factory).closed());
-            styled_pick_list(items, selected, |item: PresetItem| {
+            let list = styled_pick_list(items, selected, |item: PresetItem| {
                 PresetMessage::Select(item.name).into()
             })
             .placeholder(tr!(select_preset))
             .font(HEAD_FONT)
-            .width(PRESET_LIST_WIDTH)
-            .into()
+            .width(PRESET_LIST_WIDTH);
+            match model.selected.clone().filter(|_| model.edited) {
+                Some(name) => stack![list, edited_mark(name)].into(),
+                None => list.into(),
+            }
         };
 
         let mid = match &self.prompt {
@@ -446,10 +512,11 @@ impl PresetBar {
                     model.delete_hint().map(|h| ("delete", h)),
                 ));
         }
-        // Revert and the history glyphs are drawn off until RL-3d1 / RL-3d2 wire them.
+        // Revert works without storage too (TB-20); the history glyphs wait for RL-3d2.
+        let revert = model.can_revert().then(|| PresetMessage::Revert.into());
         words = words.push(word(
             tr!(revert),
-            None,
+            revert,
             theme::text_button,
             Some(("revert", tr!(hint_nothing_to_revert))),
         ));
@@ -749,6 +816,7 @@ mod tests {
         assert_eq!(PresetItem::new("Lead".into(), false).to_string(), "Lead");
     }
 
+    /// An edited user preset, `Clean`, under `looks`.
     fn model(looks: ShareLooks) -> BarModel {
         BarModel {
             presets: vec!["Clean".into(), "Lead".into()],
@@ -757,7 +825,51 @@ mod tests {
             next: Some("Lead".into()),
             manages_presets: true,
             looks,
+            edited: true,
         }
+    }
+
+    /// TB-5, TB-8: unedited, `Update` and `Revert` are off and `Update` says why; edited, both
+    /// act. `Revert` acts without storage too (TB-20).
+    #[test]
+    fn update_and_revert_act_only_while_edited() {
+        crate::i18n::set_language(crate::i18n::Language::English);
+        let edited = model(ShareLooks::default());
+        assert!(edited.can_update() && edited.can_revert());
+        assert_eq!(edited.update_hint(), None);
+
+        let unedited = BarModel {
+            edited: false,
+            ..edited.clone()
+        };
+        assert!(!unedited.can_update() && !unedited.can_revert());
+        assert_eq!(unedited.update_hint(), Some("No changes to save."));
+        assert!(unedited.can_delete(), "Delete does not care");
+
+        let plugin = BarModel {
+            manages_presets: false,
+            ..edited.clone()
+        };
+        assert!(plugin.can_revert() && !plugin.can_update());
+
+        let factory = BarModel {
+            looks: ShareLooks {
+                factory: true,
+                ..ShareLooks::default()
+            },
+            ..edited.clone()
+        };
+        assert!(!factory.can_update() && factory.can_revert(), "TB-11");
+        assert_eq!(
+            factory.update_hint(),
+            Some("Factory presets are read-only. Save As... makes a copy.")
+        );
+
+        let none = BarModel {
+            selected: None,
+            ..edited
+        };
+        assert!(!none.can_revert() && !none.can_update());
     }
 
     /// TB-5, TB-5a, TB-11, TB-15a: which words act under each PS-SHARE state.
@@ -785,6 +897,15 @@ mod tests {
             ..ShareLooks::default()
         });
         assert!(gone.can_update() && !gone.can_delete());
+        let gone_unedited = BarModel {
+            edited: false,
+            ..gone
+        };
+        assert!(
+            gone_unedited.can_update(),
+            "TB-15a: written again, edited or not"
+        );
+        assert_eq!(gone_unedited.update_hint(), None);
 
         let none = BarModel {
             selected: None,
