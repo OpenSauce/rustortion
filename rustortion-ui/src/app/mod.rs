@@ -1,4 +1,5 @@
 mod chain;
+pub mod gate_meters;
 mod header;
 mod keys;
 mod layout;
@@ -20,19 +21,21 @@ use crate::components::peak_meter::PeakMeterDisplay;
 use crate::components::pitch_shift_control::PitchShiftControl;
 use crate::components::preset_bar::Recording;
 use crate::components::settings_sheet;
-use crate::components::status_slot::{self, StatusKind, StatusSlot};
+use crate::components::status_slot::{self, HintKey, StatusKind, StatusSlot};
 use crate::components::widgets::common::SPACING_NORMAL;
+use crate::components::widgets::gate_dot::{self, DotState};
 use crate::handlers::hotkey::HotkeyHandler;
 use crate::handlers::preset::PresetHandler;
 use crate::i18n::fill;
-use crate::messages::{Message, PresetMessage, StatusMessage};
+use crate::messages::{Message, NamTabMessage, PresetMessage, StatusMessage};
 use crate::stages::{
     ParamUpdate, StageCategory, StageConfig, StageType, apply_stage_config, stage_type_label,
 };
-use crate::tabs::Tab;
+use crate::tabs::{Tab, tab_for_stage};
 use crate::theme::ColorTheme;
 pub use crate::theme::{tab_active as tab_button_active, tab_inactive as tab_button_inactive};
 use crate::tr;
+use gate_meters::GateMeters;
 pub use layout::view_tab_panel;
 use layout::{content_column, on_list_edge, on_word_edge};
 use rustortion_core::preset::InputFilterConfig;
@@ -76,6 +79,8 @@ pub struct SharedApp<B: ParamBackend> {
     pub show_settings: bool,
     /// The status and hint slot in the tab row; `status.report(..)` shows a result there.
     pub status: StatusSlot,
+    /// Stage readings per chain position, for the gate dots (NG-4).
+    pub gate_meters: GateMeters,
 }
 
 impl<B: ParamBackend> SharedApp<B> {
@@ -88,6 +93,9 @@ impl<B: ParamBackend> SharedApp<B> {
         let result = self.apply(message);
         // UN-7: the edited mark is recomputed after every change, never set by one.
         self.refresh_edited();
+        if !self.gate_poll_wanted() {
+            self.gate_meters.stopped();
+        }
         result
     }
 
@@ -105,7 +113,9 @@ impl<B: ParamBackend> SharedApp<B> {
             }
             Message::SetStages(stages) => {
                 self.show_stages(stages);
+                let mark = self.gate_meters.mark();
                 self.update_processor_chain();
+                self.gate_meters.edit_sent(mark);
                 self.backend.persist_chain_state(&self.stages);
             }
             Message::SetInputFilters(config) => {
@@ -130,7 +140,13 @@ impl<B: ParamBackend> SharedApp<B> {
             }
             Message::RebuildTick => self.flush_dirty_params(),
             Message::AddStage => {
-                self.insert_stage(StageConfig::from(self.selected_stage_type));
+                let mark = self.gate_meters.mark();
+                if self
+                    .insert_stage(StageConfig::from(self.selected_stage_type))
+                    .is_some()
+                {
+                    self.gate_meters.edit_sent(mark);
+                }
             }
             Message::RemoveStage(idx) => {
                 if idx < self.stages.len() {
@@ -143,7 +159,9 @@ impl<B: ParamBackend> SharedApp<B> {
                     self.stages.remove(idx);
                     self.collapsed_stages.remove(idx);
                     self.nam_browser.chain_edited(ChainEdit::Removed(idx));
+                    let mark = self.gate_meters.mark();
                     self.backend.remove_stage(idx);
+                    self.gate_meters.edit_sent(mark);
                     self.backend.persist_chain_state(&self.stages);
                 }
             }
@@ -158,7 +176,9 @@ impl<B: ParamBackend> SharedApp<B> {
                         self.stages.swap(prev, idx);
                         self.collapsed_stages.swap(prev, idx);
                         self.nam_browser.chain_edited(ChainEdit::Swapped(prev, idx));
+                        let mark = self.gate_meters.mark();
                         self.backend.swap_stages(prev, idx);
+                        self.gate_meters.edit_sent(mark);
                         self.backend.persist_chain_state(&self.stages);
                     }
                 }
@@ -173,7 +193,9 @@ impl<B: ParamBackend> SharedApp<B> {
                         self.stages.swap(idx, next);
                         self.collapsed_stages.swap(idx, next);
                         self.nam_browser.chain_edited(ChainEdit::Swapped(idx, next));
+                        let mark = self.gate_meters.mark();
                         self.backend.swap_stages(idx, next);
+                        self.gate_meters.edit_sent(mark);
                         self.backend.persist_chain_state(&self.stages);
                     }
                 }
@@ -236,7 +258,9 @@ impl<B: ParamBackend> SharedApp<B> {
                 self.oversampling_factor = factor;
                 self.backend.set_oversampling(factor);
                 self.flush_dirty_params();
+                let mark = self.gate_meters.mark();
                 self.backend.set_amp_chain(&self.stages);
+                self.gate_meters.edit_sent(mark);
             }
             Message::Stage(idx, stage_msg) => {
                 if let Some(stage) = self.stages.get_mut(idx) {
@@ -247,14 +271,26 @@ impl<B: ParamBackend> SharedApp<B> {
                         }
                         Some(ParamUpdate::NeedsStageRebuild) => {
                             self.flush_dirty_params();
+                            let mark = self.gate_meters.mark();
                             self.backend.rebuild_stage(idx, &self.stages[idx]);
+                            self.gate_meters.edit_sent(mark);
                             self.backend.persist_chain_state(&self.stages);
                         }
                         None => {}
                     }
                 }
             }
-            Message::Nam(msg) => self.handle_nam(msg),
+            Message::Nam(msg) => {
+                // A model click can add a stage; a rescan rebuilds every NAM stage.
+                let mark = self.gate_meters.mark();
+                let (len, rescan) = (self.stages.len(), matches!(msg, NamTabMessage::Rescan));
+                self.handle_nam(msg);
+                let rebuilt =
+                    rescan && self.stages.iter().any(|s| matches!(s, StageConfig::Nam(_)));
+                if self.stages.len() != len || rebuilt {
+                    self.gate_meters.edit_sent(mark);
+                }
+            }
             Message::Hotkey(msg) => return self.handle_hotkey(msg),
             Message::KeyPressed(key, modifiers) => {
                 return self.handle_key_pressed(&key, modifiers);
@@ -269,6 +305,7 @@ impl<B: ParamBackend> SharedApp<B> {
                     self.peak_meter_display.update(info, xrun_count, cpu_load);
                 }
             }
+            Message::StageMeterPoll(now) => self.poll_stage_meters(now),
             Message::ThemeChanged(theme) => self.theme = theme,
             // Only a shell without a Settings dialog has the ⚙ that opens the sheet.
             Message::OpenSettingsSheet => {
@@ -327,6 +364,44 @@ impl<B: ParamBackend> SharedApp<B> {
         self.stages = stages;
         self.dirty_params.clear();
         self.nam_browser.chain_edited(ChainEdit::Replaced);
+        // C3e: readings belong to the old list's positions.
+        self.gate_meters.clear();
+    }
+
+    // -- Gate dots (NG-4) ------------------------------------------------------
+
+    /// Poll only with stage meters and a gate that is not bypassed on the open tab (R-3).
+    pub fn gate_poll_wanted(&self) -> bool {
+        self.backend.capabilities().has_stage_meters
+            && self.stages.iter().any(|s| {
+                matches!(s, StageConfig::NoiseGate(_))
+                    && !s.bypassed()
+                    && tab_for_stage(s) == self.active_tab
+            })
+    }
+
+    /// The dot for the stage at `idx`, by D-4: none unless a gate, not bypassed, with meters.
+    pub fn gate_dot(&self, idx: usize) -> Option<DotState> {
+        let stage @ StageConfig::NoiseGate(cfg) = self.stages.get(idx)? else {
+            return None;
+        };
+        if stage.bypassed() || !self.backend.capabilities().has_stage_meters {
+            return None;
+        }
+        Some(gate_dot::dot_state(
+            self.gate_meters.reading(idx),
+            cfg.range_db,
+        ))
+    }
+
+    /// One take, then the hint follows the dot under the pointer (D-7).
+    fn poll_stage_meters(&mut self, now: iced::time::Instant) {
+        self.gate_meters.poll(&self.backend, now);
+        if let Some(key @ HintKey::GateDot { stage }) = self.status.hint_key()
+            && let Some(state) = self.gate_dot(stage)
+        {
+            self.status.retext_hint(key, gate_dot::hint_text(state));
+        }
     }
 
     // -- View methods --------------------------------------------------------
@@ -393,6 +468,12 @@ impl<B: ParamBackend> SharedApp<B> {
             Subscription::none()
         };
 
+        let gate_sub = if self.gate_poll_wanted() {
+            time::every(gate_meters::POLL_INTERVAL).map(Message::StageMeterPoll)
+        } else {
+            Subscription::none()
+        };
+
         let busy_sub = if self.preset_handler.is_saving() {
             time::every(PRESET_BUSY_INTERVAL).map(|_| Message::Preset(PresetMessage::BusyTick))
         } else {
@@ -406,6 +487,7 @@ impl<B: ParamBackend> SharedApp<B> {
             status_sub,
             preset_sub,
             busy_sub,
+            gate_sub,
         ])
     }
 

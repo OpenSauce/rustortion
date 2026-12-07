@@ -159,6 +159,7 @@ impl<B: ParamBackend> SharedApp<B> {
                     bypassed,
                     theme: self.theme,
                     engine_rate: self.nam_engine_rate(),
+                    gate_dot: self.gate_dot(abs_idx),
                 },
             ));
         }

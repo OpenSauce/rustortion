@@ -14,6 +14,8 @@ use crate::messages::{
 };
 use crate::theme;
 
+mod gate;
+
 #[derive(Debug, Clone, PartialEq)]
 enum Call {
     AddStage(usize),
@@ -26,11 +28,28 @@ enum Call {
 struct MockBackend {
     calls: Mutex<Vec<Call>>,
     capabilities: Capabilities,
+    meters: Mutex<MeterFeed>,
+}
+
+/// What `take_stage_meters` returns: the engine's generation and the readings since the last take.
+#[derive(Default)]
+struct MeterFeed {
+    generation: u32,
+    readings: Vec<(usize, rustortion_core::amp::stages::StageMeter)>,
+    /// Structural edits bump the generation at once, as an engine applying them before the poll.
+    bump_on_edit: bool,
 }
 
 impl MockBackend {
     fn record(&self, call: Call) {
         self.calls.lock().unwrap().push(call);
+    }
+
+    fn structural_edit(&self) {
+        let mut feed = self.meters.lock().unwrap();
+        if feed.bump_on_edit {
+            feed.generation += 1;
+        }
     }
 }
 
@@ -40,16 +59,23 @@ impl ParamBackend for MockBackend {
     }
     fn rebuild_stage(&self, stage_idx: usize, _config: &StageConfig) {
         self.record(Call::RebuildStage(stage_idx));
+        self.structural_edit();
     }
-    fn set_amp_chain(&self, _stages: &[StageConfig]) {}
+    fn set_amp_chain(&self, _stages: &[StageConfig]) {
+        self.structural_edit();
+    }
     fn set_bypass(&self, _stage_idx: usize, _bypassed: bool) {}
     fn add_stage(&self, idx: usize, _config: &StageConfig) {
         self.record(Call::AddStage(idx));
+        self.structural_edit();
     }
     fn remove_stage(&self, idx: usize) {
         self.record(Call::RemoveStage(idx));
+        self.structural_edit();
     }
-    fn swap_stages(&self, _a: usize, _b: usize) {}
+    fn swap_stages(&self, _a: usize, _b: usize) {
+        self.structural_edit();
+    }
     fn set_ir(&self, _path: &str) {}
     fn set_ir_bypass(&self, _bypassed: bool) {}
     fn set_ir_gain(&self, _gain: f32) {}
@@ -78,6 +104,17 @@ impl ParamBackend for MockBackend {
         self.record(Call::Rescan);
         Ok(0)
     }
+    fn take_stage_meters(
+        &self,
+        out: &mut [Option<rustortion_core::amp::stages::StageMeter>],
+    ) -> Option<u32> {
+        let feed = self.meters.lock().unwrap();
+        out.fill(None);
+        for &(idx, m) in &feed.readings {
+            out[idx] = Some(m);
+        }
+        Some(feed.generation)
+    }
 }
 
 fn app(stages: Vec<StageConfig>) -> SharedApp<MockBackend> {
@@ -85,6 +122,7 @@ fn app(stages: Vec<StageConfig>) -> SharedApp<MockBackend> {
         backend: MockBackend {
             calls: Mutex::new(Vec::new()),
             capabilities: Capabilities::plugin(),
+            meters: Mutex::new(MeterFeed::default()),
         },
         collapsed_stages: vec![false; stages.len()],
         stages,
@@ -103,6 +141,7 @@ fn app(stages: Vec<StageConfig>) -> SharedApp<MockBackend> {
         theme: ColorTheme::default(),
         show_settings: false,
         status: StatusSlot::default(),
+        gate_meters: GateMeters::default(),
     }
 }
 

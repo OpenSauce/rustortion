@@ -18,12 +18,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use iced::widget::container;
 use iced::{Element, Font, Length, Size};
+use rustortion_core::amp::stages::StageMeter;
 use rustortion_core::amp::stages::nam::NamConfig;
 use rustortion_core::ir::cabinet::DEFAULT_IR_GAIN;
 use rustortion_core::nam::{NamLoader, registry};
 use rustortion_core::preset::{InputFilterConfig, Preset, PresetLibrary, PresetRef};
 
 use crate::app::SharedApp;
+use crate::app::gate_meters::GateMeters;
 use crate::backend::ParamBackend;
 use crate::components::dialogs::common::over;
 use crate::components::dialogs::settings;
@@ -537,9 +539,91 @@ pub fn all() -> Vec<Scene> {
                 .report(StatusKind::Error, SCENE_SAVE_FAILED, None);
         }),
     ];
+    scenes.extend(gate_scenes());
     scenes.extend(bar_scenes());
     scenes.extend(shared_bar_scenes());
     scenes
+}
+
+/// NG-4 gate dot states (`claude/design/ng-gate/mockups`): the scene chain's gate at position 0,
+/// Range at mute, read through two polls (the first is discarded).
+fn gate_scenes() -> Vec<Scene> {
+    use Shell::{Plugin, Standalone};
+    vec![
+        status("standalone-gate-rest-rail-800x600", Standalone, |app| {
+            gate_reads(app, GATE_CLOSED);
+        }),
+        // The pointer on the dot: the slot names the state (D-7).
+        status("standalone-gate-open-rail-800x600", Standalone, |app| {
+            point_at_dot(app);
+            gate_reads(app, GATE_OPEN);
+        }),
+        Scene::new(
+            "standalone-gate-open-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || tab(Tab::Amp),
+        )
+        .with_prepare(|app| gate_reads(app, GATE_OPEN)),
+        status("standalone-gate-closing-rail-800x600", Standalone, |app| {
+            gate_reads(app, GATE_CLOSING);
+        }),
+        status(
+            "standalone-gate-collapsed-rail-800x600",
+            Standalone,
+            |app| {
+                let _ = app.update(Message::ToggleStageCollapse(0));
+                gate_reads(app, GATE_OPEN);
+            },
+        ),
+        status("standalone-gate-bypassed-rail-800x600", Standalone, |app| {
+            let _ = app.update(Message::ToggleStageBypass(0));
+            gate_reads(app, GATE_OPEN);
+        }),
+        // The plugin before the host activates: no reading at all.
+        status("plugin-gate-nodata-rail-900x700", Plugin, |app| {
+            point_at_dot(app);
+            gate_reads(app, &[]);
+        }),
+        status("plugin-gate-open-rail-900x700", Plugin, |app| {
+            gate_reads(app, GATE_OPEN);
+        }),
+    ]
+}
+
+const GATE_OPEN: &[Option<StageMeter>] = &[Some(StageMeter {
+    gain: 1.0,
+    level: 0.3,
+    open: true,
+})];
+/// −26 dB on the way to the mute floor.
+const GATE_CLOSING: &[Option<StageMeter>] = &[Some(StageMeter {
+    gain: 0.05,
+    level: 0.0007,
+    open: false,
+})];
+const GATE_CLOSED: &[Option<StageMeter>] = &[Some(StageMeter {
+    gain: 0.0,
+    level: 0.0007,
+    open: false,
+})];
+
+/// The backend reads `readings` from now on; two polls 33 ms apart show them.
+fn gate_reads(app: &mut SharedApp<SceneBackend>, readings: &'static [Option<StageMeter>]) {
+    app.backend.set_stage_meters(readings);
+    let t0 = iced::time::Instant::now();
+    let _ = app.update(Message::StageMeterPoll(t0));
+    let _ = app.update(Message::StageMeterPoll(
+        t0 + crate::app::gate_meters::POLL_INTERVAL,
+    ));
+}
+
+/// The pointer entered the first gate's dot; the poll writes the state's sentence.
+fn point_at_dot(app: &mut SharedApp<SceneBackend>) {
+    let _ = app.update(Message::Status(StatusMessage::Hint {
+        key: HintKey::GateDot { stage: 0 },
+        text: "".into(),
+    }));
 }
 
 /// The bar over the shared library (PS-4c): the looks come from the store, not from
@@ -707,6 +791,10 @@ pub fn zh_cn() -> Vec<Scene> {
             looks(app, |l| l.gone = true);
         }),
         zh("standalone-bar-zh-edited-rail-800x600", edit),
+        zh("standalone-gate-zh-rail-800x600", |app| {
+            point_at_dot(app);
+            gate_reads(app, GATE_CLOSED);
+        }),
         Scene::new(
             "plugin-amp-zh-900x700",
             Shell::Plugin,
@@ -944,6 +1032,7 @@ fn scene_app(backend: SceneBackend) -> SharedApp<SceneBackend> {
         theme: ColorTheme::default(),
         show_settings: false,
         status: StatusSlot::default(),
+        gate_meters: GateMeters::default(),
     }
 }
 
@@ -1255,6 +1344,57 @@ mod tests {
             assert!(!hashed.contains(&s.id), "{}", s.id);
         }
         assert!(all().iter().all(|s| s.language == Language::English));
+    }
+
+    #[test]
+    fn gate_scenes_show_the_dot_they_name_and_others_none() {
+        use crate::components::status_slot::{BarState, Shown};
+        use crate::components::widgets::gate_dot::DotState;
+        for (id, want, hint) in [
+            (
+                "standalone-gate-rest-rail-800x600",
+                Some(DotState::Closed),
+                None,
+            ),
+            (
+                "standalone-gate-open-rail-800x600",
+                Some(DotState::Open),
+                Some("Gate open: the signal is above the threshold."),
+            ),
+            ("standalone-gate-open-800x600", Some(DotState::Open), None),
+            (
+                "standalone-gate-closing-rail-800x600",
+                Some(DotState::Closing),
+                None,
+            ),
+            (
+                "standalone-gate-collapsed-rail-800x600",
+                Some(DotState::Open),
+                None,
+            ),
+            ("standalone-gate-bypassed-rail-800x600", None, None),
+            (
+                "plugin-gate-nodata-rail-900x700",
+                Some(DotState::NoData),
+                Some("No audio is reaching the gate."),
+            ),
+            ("plugin-gate-open-rail-900x700", Some(DotState::Open), None),
+            // D-4: no readings set, no dot.
+            ("standalone-amp-800x600", None, None),
+            ("plugin-amp-900x700", None, None),
+        ] {
+            let app = by_id(id)
+                .unwrap_or_else(|| panic!("missing scene {id}"))
+                .app();
+            assert_eq!(app.gate_dot(0), want, "{id}");
+            let shown = match app.status.shown(BarState::default()) {
+                Some(Shown::Hint(text)) => Some(text),
+                _ => None,
+            };
+            assert_eq!(shown, hint, "{id}");
+        }
+        let collapsed = by_id("standalone-gate-collapsed-rail-800x600").expect("scene");
+        assert!(collapsed.app().collapsed_stages[0]);
     }
 
     #[test]

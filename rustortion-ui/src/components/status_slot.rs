@@ -80,6 +80,8 @@ pub enum HintKey {
         stage: Option<usize>,
         field: &'static str,
     },
+    /// A noise gate's activity dot, by chain position; its text follows the state (D-7).
+    GateDot { stage: usize },
 }
 
 /// What the preset bar and the sheets show; a hint set under one state is stale under another,
@@ -246,6 +248,18 @@ impl StatusSlot {
                     self.hint = None;
                 }
             }
+        }
+    }
+
+    /// The control whose hint is set, shown or not.
+    pub fn hint_key(&self) -> Option<HintKey> {
+        self.hint.as_ref().map(|h| h.key)
+    }
+
+    /// Replace the text of `key`'s hint while the pointer stays on it; any other hint stays.
+    pub fn retext_hint(&mut self, key: HintKey, text: &'static str) {
+        if let Some(hint) = self.hint.as_mut().filter(|h| h.key == key) {
+            hint.text = Cow::Borrowed(text);
         }
     }
 
@@ -547,6 +561,23 @@ mod tests {
         assert_eq!(shown_text(&slot), Some(text), "B's hint went with A's exit");
         slot.update(StatusMessage::HintEnd(B), BarState::default());
         assert!(shown_text(&slot).is_none());
+    }
+
+    #[test]
+    fn retext_changes_only_the_hint_of_its_key() {
+        let dot = HintKey::GateDot { stage: 0 };
+        let mut slot = StatusSlot::default();
+        hint_from(&mut slot, dot, "Gate open", BarState::default());
+        assert_eq!(slot.hint_key(), Some(dot));
+        slot.retext_hint(dot, "Gate closed");
+        assert_eq!(shown_text(&slot), Some("Gate closed"));
+        // Another control's hint is never rewritten.
+        slot.retext_hint(HintKey::GateDot { stage: 1 }, "Gate closing");
+        assert_eq!(shown_text(&slot), Some("Gate closed"));
+        hint(&mut slot, "Ctrl-click resets", BarState::default());
+        slot.retext_hint(dot, "Gate open");
+        assert_eq!(shown_text(&slot), Some("Ctrl-click resets"));
+        assert_eq!(slot.hint_key(), Some(A));
     }
 
     #[test]
