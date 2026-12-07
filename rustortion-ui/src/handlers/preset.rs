@@ -21,12 +21,16 @@ use crate::stages::StageConfig;
 use crate::tr;
 use rustortion_core::preset::manager::Baseline;
 use rustortion_core::preset::{
-    InputFilterConfig, Manager, Preset, PresetList, PresetRef, SaveMode, Source,
+    InputFilterConfig, LibraryError, Manager, Preset, PresetList, PresetRef, SaveMode, Source,
 };
 
 /// The status line an overwrite prompt raised by a save elsewhere carries; it goes when the
 /// prompt is answered (TB-15).
 const CHANGED_ELSEWHERE: &str = "preset-changed-elsewhere";
+/// `Saving...` (TB-5a): withdrawn when the write's reply comes back.
+const SAVING: &str = "preset-saving";
+/// The vanished selection's warning (TB-15a): withdrawn when another preset is selected.
+const DELETED_ELSEWHERE: &str = "preset-deleted-elsewhere";
 
 /// A request on its way to the preset I/O worker; resolves to the `Stored` reply.
 pub type StoreFuture = Pin<Box<dyn Future<Output = PresetMessage> + Send>>;
@@ -135,9 +139,9 @@ enum Doing<'a> {
 
 pub struct PresetHandler {
     store: Store,
-    /// The listed presets in display order (TB-13: user A-Z, then factory A-Z).
+    /// The listed presets in display order: one A-Z list.
     refs: Vec<PresetRef>,
-    /// Their names in that order, a name shared by a user and a factory preset once.
+    /// Their names in that order, a name listed twice once.
     names: Vec<String>,
     selected: Option<PresetRef>,
     baseline: Option<EditBaseline>,
@@ -147,7 +151,10 @@ pub struct PresetHandler {
     /// after the next redraw, so until the rig matches the baseline the mark stays off.
     load_pending: usize,
     preset_bar: PresetBar,
+    /// Looks a scene forces on; the shared store adds its own (`share_looks`).
     looks: ShareLooks,
+    /// The vanished selection already warned about, so it warns once (TB-15a).
+    gone_warned: Option<PresetRef>,
 }
 
 impl PresetHandler {
@@ -190,6 +197,7 @@ impl PresetHandler {
             load_pending: 0,
             preset_bar: PresetBar::new(),
             looks: ShareLooks::default(),
+            gone_warned: None,
         };
         handler.refresh_list();
         let selected = selected
@@ -335,15 +343,7 @@ impl PresetHandler {
         };
 
         match message {
-            PresetMessage::Gui(msg) => {
-                if matches!(
-                    msg,
-                    PresetGuiMessage::ConfirmOverwrite | PresetGuiMessage::CancelOverwrite
-                ) {
-                    status.withdraw(CHANGED_ELSEWHERE);
-                }
-                return (self.preset_bar.handle(msg), None);
-            }
+            PresetMessage::Gui(msg) => return (self.gui(msg, status), None),
             // TB-17: while a prompt is up a selection from any source is ignored, so the
             // pending overwrite / delete keeps its target.
             PresetMessage::Select(_) | PresetMessage::Pick(_) if self.preset_bar.has_prompt() => {
@@ -351,10 +351,10 @@ impl PresetHandler {
             }
             PresetMessage::Select(name) => {
                 if let Some(preset_ref) = self.resolve_name(&name) {
-                    return (self.pick(preset_ref), None);
+                    return (self.pick(preset_ref, status), None);
                 }
             }
-            PresetMessage::Pick(preset_ref) => return (self.pick(preset_ref), None),
+            PresetMessage::Pick(preset_ref) => return (self.pick(preset_ref, status), None),
             // TB-5a: one write at a time.
             PresetMessage::Save(_)
             | PresetMessage::SaveConfirmed(_)
@@ -386,7 +386,7 @@ impl PresetHandler {
                 }
             }
             // TB-5: nothing to write unless edited; a vanished file is written again (TB-15a).
-            PresetMessage::Update if !edited && !self.looks.gone => {
+            PresetMessage::Update if !edited && !self.share_looks().gone => {
                 debug!("Update ignored: the preset is not edited");
             }
             PresetMessage::Update => {
@@ -407,6 +407,11 @@ impl PresetHandler {
             }
             PresetMessage::Delete(name) => return self.delete(&name, status),
             PresetMessage::Poll => return (Task::none(), self.poll()),
+            PresetMessage::BusyTick => {
+                if self.writing() {
+                    status.report_as(SAVING, StatusKind::Info, tr!(status_saving), None);
+                }
+            }
             PresetMessage::Stored(outcome) => return (self.settle(outcome, status), None),
         }
 
@@ -414,7 +419,7 @@ impl PresetHandler {
     }
 
     /// Select `preset_ref` and load it, unless it is already selected or not listed.
-    fn pick(&mut self, preset_ref: PresetRef) -> Task<Message> {
+    fn pick(&mut self, preset_ref: PresetRef, status: &mut StatusSlot) -> Task<Message> {
         if self.selected.as_ref() == Some(&preset_ref) {
             return Task::none();
         }
@@ -423,7 +428,62 @@ impl PresetHandler {
         };
         debug!("Loaded preset: {}", preset_ref.name);
         self.select(Some(preset_ref));
+        self.forget_gone(status);
         self.send_load(preset_load_messages(preset))
+    }
+
+    /// The bar's own messages; Save As opens on a copy of the selected preset's name, and the
+    /// delete prompt does not open for a file already gone (TB-15a).
+    fn gui(&mut self, msg: PresetGuiMessage, status: &mut StatusSlot) -> Task<Message> {
+        match msg {
+            PresetGuiMessage::ConfirmOverwrite | PresetGuiMessage::CancelOverwrite => {
+                status.withdraw(CHANGED_ELSEWHERE);
+            }
+            PresetGuiMessage::ShowSave => {
+                if let Some(selected) = &self.selected {
+                    let name = fill(tr!(preset_copy_name), &[&selected.name]);
+                    return self.preset_bar.open_save_with(name);
+                }
+            }
+            PresetGuiMessage::AskDelete(_) if self.share_looks().gone => {
+                debug!("Delete prompt refused: the selection cannot be deleted");
+                return Task::none();
+            }
+            _ => {}
+        }
+        self.preset_bar.handle(msg)
+    }
+
+    /// The selection is a preset the shared list no longer has (TB-15a).
+    fn selection_gone(&self) -> bool {
+        matches!(self.store, Store::Shared(_))
+            && self
+                .selected
+                .as_ref()
+                .is_some_and(|r| self.entry(r).is_none())
+    }
+
+    /// Warn once that the selected file went (TB-15a); the rig and the selection stay.
+    fn warn_if_gone(&mut self, status: &mut StatusSlot) {
+        if !self.selection_gone() {
+            self.forget_gone(status);
+            return;
+        }
+        if self.gone_warned == self.selected {
+            return;
+        }
+        if let Some(selected) = &self.selected {
+            let text = fill(tr!(status_deleted_elsewhere), &[&selected.name]);
+            status.report_as(DELETED_ELSEWHERE, StatusKind::Warning, text, None);
+        }
+        self.gone_warned.clone_from(&self.selected);
+    }
+
+    /// The vanished preset is no longer selected: its warning goes with its look (TB-15a).
+    fn forget_gone(&mut self, status: &mut StatusSlot) {
+        if self.gone_warned.take().is_some() {
+            status.withdraw(DELETED_ELSEWHERE);
+        }
     }
 
     const fn writing(&self) -> bool {
@@ -488,6 +548,11 @@ impl PresetHandler {
             .filter(|r| r.name == name)
             .or_else(|| self.resolve_name(name))
             .unwrap_or_else(|| PresetRef::user(name));
+        // TB-15a: a file already gone has nothing to delete.
+        if self.selected.as_ref() == Some(&target) && self.selection_gone() {
+            debug!("Delete ignored: {name} cannot be deleted");
+            return (Task::none(), None);
+        }
         let next = self.after_delete(&target);
         match &mut self.store {
             Store::Local(manager) => {
@@ -578,7 +643,10 @@ impl PresetHandler {
                 self.refresh_list();
             }
         }
-        match op {
+        if !matches!(op, StoreOp::Poll) {
+            status.withdraw(SAVING);
+        }
+        let task = match op {
             StoreOp::Save { preset, from, .. } => {
                 self.settle_save(*preset, from.as_ref(), result, status);
                 Task::none()
@@ -590,7 +658,9 @@ impl PresetHandler {
                 }
                 Task::none()
             }
-        }
+        };
+        self.warn_if_gone(status);
+        task
     }
 
     /// A save's result: the written preset becomes the selection and the baseline, unless the
@@ -701,17 +771,28 @@ impl PresetHandler {
         (prev, list.get(after).cloned())
     }
 
-    /// Draw the PS-SHARE states (factory, a save in flight, deleted elsewhere); PS-4 sets them.
+    /// Force the PS-SHARE looks (a save in flight, deleted elsewhere) for a scene.
     pub const fn set_share_looks(&mut self, looks: ShareLooks) {
         self.looks = looks;
     }
 
-    /// The looks the bar draws: a write in flight is busy (TB-5a).
-    pub const fn share_looks(&self) -> ShareLooks {
+    /// The looks the bar draws: a write in flight (TB-5a), a vanished selection (TB-15a),
+    /// each or'd with the ones a scene forces.
+    pub fn share_looks(&self) -> ShareLooks {
         ShareLooks {
             busy: self.looks.busy || self.writing(),
-            ..self.looks
+            gone: self.looks.gone || self.selection_gone(),
         }
+    }
+
+    /// A save or delete is on its way to disk: the app runs the 1 s `BusyTick` (TB-5a).
+    pub const fn is_saving(&self) -> bool {
+        self.writing()
+    }
+
+    /// The name typed in the Save As field.
+    pub fn save_name(&self) -> &str {
+        self.preset_bar.new_preset_name()
     }
 
     pub fn get_selected_preset(&self) -> Option<Preset> {
@@ -726,7 +807,7 @@ impl PresetHandler {
         self.selected.as_ref()
     }
 
-    /// The listed names in display order, a name shared by a user and a factory preset once.
+    /// The listed names in display order, a name listed twice once.
     pub fn get_available_presets(&self) -> &[String] {
         &self.names
     }
@@ -777,7 +858,7 @@ impl PresetHandler {
     }
 }
 
-/// TB-13: user presets A-Z, then factory presets A-Z.
+/// One A-Z list; of two presets with one name, the user's comes first.
 fn display_order(list: &PresetList) -> Vec<PresetRef> {
     let mut refs: Vec<PresetRef> = list
         .entries()
@@ -788,8 +869,8 @@ fn display_order(list: &PresetList) -> Vec<PresetRef> {
     refs
 }
 
-fn order_key(preset_ref: &PresetRef) -> (bool, &str) {
-    (preset_ref.source == Source::Factory, &preset_ref.name)
+fn order_key(preset_ref: &PresetRef) -> (&str, bool) {
+    (&preset_ref.name, preset_ref.source == Source::Factory)
 }
 
 /// `reply` as the `Stored` message it resolves to; `written` keeps a save's baseline.
@@ -821,15 +902,28 @@ fn report_failure(status: &mut StatusSlot, failure: &StoreFailure, doing: Doing<
         (StoreFailure::WorkerGone, _) => {
             (StatusKind::Error, tr!(status_preset_io_stopped).to_owned())
         }
-        (StoreFailure::NameReserved, Doing::Saving(name)) => {
-            (StatusKind::Warning, fill(tr!(save_factory_name), &[name]))
-        }
-        (StoreFailure::ReadOnly, Doing::Deleting(_)) => {
-            (StatusKind::Warning, tr!(hint_factory_no_delete).to_owned())
-        }
-        (StoreFailure::ReadOnly, _) => {
-            (StatusKind::Warning, tr!(hint_factory_read_only).to_owned())
-        }
+        // The library's own refusals (gone with PS-SEED, or its read-only fallback): its reason.
+        (StoreFailure::NameReserved, Doing::Saving(name)) => (
+            StatusKind::Error,
+            fill(
+                tr!(status_save_failed),
+                &[name, &LibraryError::NameReserved.to_string()],
+            ),
+        ),
+        (StoreFailure::ReadOnly, Doing::Saving(name)) => (
+            StatusKind::Error,
+            fill(
+                tr!(status_save_failed),
+                &[name, &LibraryError::ReadOnly.to_string()],
+            ),
+        ),
+        (StoreFailure::ReadOnly, Doing::Deleting(name)) => (
+            StatusKind::Error,
+            fill(
+                tr!(status_delete_failed),
+                &[name, &LibraryError::ReadOnly.to_string()],
+            ),
+        ),
         // A scan that failed before a write is that write's reason.
         (StoreFailure::Scan(reason), Doing::Polling) => (
             StatusKind::Error,
@@ -1303,7 +1397,6 @@ mod tests {
         assert_eq!(
             ShareLooks::default(),
             ShareLooks {
-                factory: false,
                 busy: false,
                 gone: false
             }
@@ -1789,13 +1882,26 @@ mod tests {
         })
     }
 
-    /// TB-13: the player's presets A-Z, then the factory ones A-Z; the first is selected.
+    /// One A-Z list, shipped and the player's together; of two with one name, the player's
+    /// comes first. The first is selected.
     #[test]
-    fn list_order_is_user_then_factory() {
+    fn list_order_is_one_a_to_z_list() {
         let dir = ScratchDir::new("shared-order");
         let handler = shared_with(&dir, &[("Zed", 0), ("Crunch", 0), ("Alpha", 0)], None);
-        let mut expected: Vec<PresetRef> = ["Alpha", "Crunch", "Zed"].map(PresetRef::user).to_vec();
-        expected.extend(FACTORY_A_Z.map(PresetRef::factory));
+        let mut expected: Vec<PresetRef> = FACTORY_A_Z.map(PresetRef::factory).to_vec();
+        expected.extend(["Alpha", "Crunch", "Zed"].map(PresetRef::user));
+        expected.sort_by(|a, b| {
+            (&a.name, a.source == Source::Factory).cmp(&(&b.name, b.source == Source::Factory))
+        });
+        assert_eq!(expected[0], PresetRef::user("Alpha"));
+        let crunch = expected.iter().position(|r| r.name == "Crunch").unwrap();
+        assert_eq!(
+            expected[crunch],
+            PresetRef::user("Crunch"),
+            "the player's first"
+        );
+        assert_eq!(expected[crunch + 1], PresetRef::factory("Crunch"));
+        assert_eq!(expected.last(), Some(&PresetRef::user("Zed")));
         assert_eq!(handler.refs, expected);
         assert_eq!(handler.selected_ref(), Some(&PresetRef::user("Alpha")));
         let crunch = handler.get_available_presets().iter();
@@ -1916,21 +2022,21 @@ mod tests {
         );
     }
 
-    /// A rescan keeps the selection by ref: its row moves, a user copy of a selected factory
+    /// A rescan keeps the selection by ref: its row moves, a user copy of a selected shipped
     /// name does not take it over, and nothing is loaded.
     #[test]
     fn rescan_keeps_selection_by_ref() {
         let dir = ScratchDir::new("shared-rescan");
         let mut handler = shared_with(&dir, &[("Mine", 1)], Some(PresetRef::user("Mine")));
         let mut status = StatusSlot::default();
-        assert_eq!(handler.selected_preset_index(), Some(0));
+        let at = handler.selected_preset_index().expect("listed");
 
         write_user(&dir, "Aaa", 2);
         let sent = drive(&mut handler, &mut status, PresetMessage::Poll, &rig(1));
         assert_eq!(sent, 0, "a rescan loads nothing");
         assert_eq!(handler.refs[0], PresetRef::user("Aaa"));
         assert_eq!(handler.selected_ref(), Some(&PresetRef::user("Mine")));
-        assert_eq!(handler.selected_preset_index(), Some(1));
+        assert_eq!(handler.selected_preset_index(), Some(at + 1));
         assert!(!handler.is_edited(&rig(1)));
 
         let clean = PresetMessage::Pick(PresetRef::factory("Clean"));
@@ -2009,10 +2115,10 @@ mod tests {
         );
     }
 
-    /// §7: a factory name refused by the library is a warning, never the overwrite prompt;
-    /// the name field stays open and nothing moves.
+    /// §7: a name the library still refuses (until PS-SEED) is a save error with its reason,
+    /// never the overwrite prompt; the name field stays open and nothing moves.
     #[test]
-    fn name_reserved_reply_warns_without_the_prompt() {
+    fn name_reserved_reply_is_a_save_error_without_the_prompt() {
         crate::i18n::set_language(crate::i18n::Language::English);
         let dir = ScratchDir::new("shared-reserved");
         let mut handler = shared_with(&dir, &[], None);
@@ -2028,8 +2134,8 @@ mod tests {
         assert_eq!(
             shown(&status),
             Some((
-                StatusKind::Warning,
-                "'Crunch' is a factory preset. Choose another name.".to_owned()
+                StatusKind::Error,
+                "Could not save 'Crunch': a factory preset already has this name".to_owned()
             ))
         );
         assert!(!dir.0.join("Crunch.json").exists());
@@ -2040,25 +2146,26 @@ mod tests {
     fn shared_delete_selects_the_next_and_loads_it() {
         crate::i18n::set_language(crate::i18n::Language::English);
         let dir = ScratchDir::new("shared-delete");
-        let user = [("A", 1), ("B", 2), ("C", 3)];
-        let mut handler = shared_with(&dir, &user, Some(PresetRef::user("B")));
+        // Named to sort after every shipped preset, so they end the one A-Z list.
+        let user = [("X", 1), ("Y", 2), ("Z", 3)];
+        let mut handler = shared_with(&dir, &user, Some(PresetRef::user("Y")));
         let mut status = StatusSlot::default();
 
-        let delete = PresetMessage::Delete("B".into());
+        let delete = PresetMessage::Delete("Y".into());
         let sent = drive(&mut handler, &mut status, delete, &rig(2));
         assert!(sent > 0, "the next one is loaded");
-        assert_eq!(handler.selected_ref(), Some(&PresetRef::user("C")));
+        assert_eq!(handler.selected_ref(), Some(&PresetRef::user("Z")));
         assert!(!handler.is_edited(&rig(3)));
-        assert!(!dir.0.join("B.json").exists());
+        assert!(!dir.0.join("Y.json").exists());
         assert_eq!(
             shown(&status),
-            Some((StatusKind::Success, "Deleted 'B'".to_owned()))
+            Some((StatusKind::Success, "Deleted 'Y'".to_owned()))
         );
 
-        // The last user preset is followed by the first factory one.
-        let delete = PresetMessage::Delete("C".into());
+        // The last in the list is followed by the one before it.
+        let delete = PresetMessage::Delete("Z".into());
         drive(&mut handler, &mut status, delete, &rig(3));
-        assert_eq!(handler.selected_ref(), Some(&PresetRef::factory("Bitey")));
+        assert_eq!(handler.selected_ref(), Some(&PresetRef::user("X")));
     }
 
     /// Replies can arrive out of order: a list only replaces one from an earlier request.
@@ -2250,5 +2357,217 @@ mod tests {
         let _ = handler.step(wait(first), &mut status, rig(0));
         let (_, next) = handler.step(PresetMessage::Poll, &mut status, rig(0));
         assert!(next.is_some(), "polls resume after the reply");
+    }
+
+    // -- The looks over the shared library (PS-4c) ----------------------------------------
+
+    fn gui(message: crate::messages::PresetGuiMessage) -> PresetMessage {
+        PresetMessage::Gui(message)
+    }
+
+    fn warning(text: &str) -> Option<(StatusKind, String)> {
+        Some((StatusKind::Warning, text.to_owned()))
+    }
+
+    /// Save As opens on "<name> copy" of the selected preset, shipped or the player's, focused
+    /// then selected so typing replaces it; with nothing selected it opens empty.
+    #[test]
+    fn save_as_opens_on_a_copy_of_the_selected_name() {
+        use crate::messages::PresetGuiMessage;
+        crate::i18n::set_language(crate::i18n::Language::English);
+        let dir = ScratchDir::new("shared-copy-name");
+        let mut handler = shared_with(&dir, &[("A", 1)], Some(PresetRef::factory("Crunch")));
+        let mut status = StatusSlot::default();
+
+        let (task, _) = handler.step(gui(PresetGuiMessage::ShowSave), &mut status, rig(0));
+        assert!(handler.is_save_input_visible());
+        assert_eq!(handler.save_name(), "Crunch copy");
+        assert_eq!(task.units(), 2, "focus, then select all");
+
+        let _ = handler.step(gui(PresetGuiMessage::CancelSave), &mut status, rig(0));
+        let pick = PresetMessage::Pick(PresetRef::user("A"));
+        drive(&mut handler, &mut status, pick, &rig(1));
+        let _ = handler.step(gui(PresetGuiMessage::ShowSave), &mut status, rig(1));
+        assert_eq!(handler.save_name(), "A copy");
+
+        let mut empty = PresetHandler::new_from_presets(Vec::new());
+        let _ = empty.step(gui(PresetGuiMessage::ShowSave), &mut status, rig(0));
+        assert!(empty.is_save_input_visible());
+        assert_eq!(empty.save_name(), "", "nothing selected");
+    }
+
+    /// A shipped preset is an ordinary preset: Update and Delete go to the store, and the
+    /// delete prompt opens.
+    #[test]
+    fn a_shipped_preset_takes_update_and_delete() {
+        use crate::messages::PresetGuiMessage;
+        let dir = ScratchDir::new("shared-shipped");
+        let crunch = PresetRef::factory("Crunch");
+        let mut handler = shared_with(&dir, &[("A", 1)], Some(crunch.clone()));
+        let mut status = StatusSlot::default();
+        assert_eq!(handler.share_looks(), ShareLooks::default());
+
+        let (_, update) = handler.step(PresetMessage::Update, &mut status, rig(7));
+        assert!(update.is_some(), "Update was refused");
+        let _ = wait(update.unwrap());
+        let mut handler = shared_with(&dir, &[], Some(crunch));
+        let ask = gui(PresetGuiMessage::AskDelete("Crunch".into()));
+        let _ = handler.step(ask, &mut status, rig(0));
+        assert_eq!(handler.prompt(), Some(&Prompt::Delete("Crunch".into())));
+        let (_, delete) = handler.step(PresetMessage::Delete("Crunch".into()), &mut status, rig(0));
+        assert!(delete.is_some(), "Delete was refused");
+    }
+
+    /// TB-15a: the selected file deleted elsewhere keeps the rig and the name, takes the
+    /// deleted look and warns once; Delete is refused, ‹ › go to where it sorted, and Update
+    /// writes the file again, edited or not.
+    #[test]
+    fn deleted_elsewhere_shows_tag_and_keeps_rig() {
+        use crate::components::status_slot::BarState;
+        use crate::messages::StatusMessage;
+        crate::i18n::set_language(crate::i18n::Language::English);
+        let dir = ScratchDir::new("shared-gone");
+        let mut handler = shared_with(&dir, &[("A", 1), ("B", 2)], None);
+        let mut status = StatusSlot::default();
+        let live = rig(1);
+        assert_eq!(handler.selected_ref(), Some(&PresetRef::user("A")));
+        assert!(!handler.share_looks().gone);
+
+        std::fs::remove_file(dir.0.join("A.json")).unwrap();
+        let sent = drive(&mut handler, &mut status, PresetMessage::Poll, &live);
+        assert_eq!(sent, 0, "nothing is loaded");
+        assert_eq!(handler.selected_ref(), Some(&PresetRef::user("A")));
+        assert!(!handler.refs.contains(&PresetRef::user("A")));
+        let looks = handler.share_looks();
+        assert!(looks.gone && !looks.busy, "{looks:?}");
+        assert!(!handler.is_edited(&live), "the rig is still A as loaded");
+        assert_eq!(
+            shown(&status),
+            warning("'A' was deleted in another window. It is still loaded.")
+        );
+
+        // Once: after it is dismissed, a later change does not warn again.
+        status.update(StatusMessage::Dismiss, BarState::default());
+        write_user(&dir, "C", 3);
+        drive(&mut handler, &mut status, PresetMessage::Poll, &live);
+        assert!(handler.share_looks().gone);
+        assert_eq!(shown(&status), None);
+
+        let delete = PresetMessage::Delete("A".into());
+        let (_, store) = handler.step(delete, &mut status, live.clone());
+        assert!(store.is_none(), "Delete is off for a vanished file");
+        assert_eq!(handler.neighbours(), (None, Some(PresetRef::user("B"))));
+
+        drive(&mut handler, &mut status, PresetMessage::Update, &live);
+        assert!(!handler.share_looks().gone);
+        assert_eq!(handler.selected_ref(), Some(&PresetRef::user("A")));
+        assert_eq!(stored(&dir, "A").pitch_shift_semitones, 1);
+        assert_eq!(
+            shown(&status),
+            Some((StatusKind::Success, "Saved 'A'".to_owned()))
+        );
+    }
+
+    /// TB-15a: picking another preset drops the vanished one for good: its warning goes with
+    /// its Deleted look, whether the pick comes from the list or a bare name.
+    #[test]
+    fn picking_another_preset_withdraws_the_deleted_warning() {
+        crate::i18n::set_language(crate::i18n::Language::English);
+        for pick in [
+            PresetMessage::Pick(PresetRef::user("B")),
+            PresetMessage::Select("B".into()),
+        ] {
+            let dir = ScratchDir::new("shared-gone-pick");
+            let mut handler = shared_with(&dir, &[("A", 1), ("B", 2)], None);
+            let mut status = StatusSlot::default();
+            std::fs::remove_file(dir.0.join("A.json")).unwrap();
+            drive(&mut handler, &mut status, PresetMessage::Poll, &rig(1));
+            assert_eq!(
+                shown(&status),
+                warning("'A' was deleted in another window. It is still loaded.")
+            );
+
+            drive(&mut handler, &mut status, pick.clone(), &rig(1));
+            assert_eq!(handler.selected_ref(), Some(&PresetRef::user("B")));
+            assert!(!handler.share_looks().gone, "{pick:?}");
+            assert_eq!(shown(&status), None, "{pick:?}: the warning stayed");
+        }
+    }
+
+    /// The gone warning, then a newer one over it: picking another preset withdraws only the
+    /// gone warning's own line, so the newer one survives.
+    #[test]
+    fn picking_keeps_other_warnings() {
+        crate::i18n::set_language(crate::i18n::Language::English);
+        let dir = ScratchDir::new("shared-pick-other");
+        let mut handler = shared_with(&dir, &[("A", 1), ("B", 2)], None);
+        let mut status = StatusSlot::default();
+        std::fs::remove_file(dir.0.join("A.json")).unwrap();
+        drive(&mut handler, &mut status, PresetMessage::Poll, &rig(1));
+        assert_eq!(
+            shown(&status),
+            warning("'A' was deleted in another window. It is still loaded.")
+        );
+        status.report(StatusKind::Warning, "Input clipped.", None);
+
+        let pick = PresetMessage::Pick(PresetRef::user("B"));
+        drive(&mut handler, &mut status, pick, &rig(1));
+        assert!(!handler.share_looks().gone);
+        assert_eq!(handler.gone_warned, None, "the gone warning is withdrawn");
+        assert_eq!(shown(&status), warning("Input clipped."));
+    }
+
+    /// TB-5a: a save or delete still out at the 1 s tick says `Saving...`; its reply takes the
+    /// line. Ticks with nothing written, or only a poll out, say nothing.
+    #[test]
+    fn saving_shows_on_the_tick_until_the_reply() {
+        crate::i18n::set_language(crate::i18n::Language::English);
+        let dir = ScratchDir::new("shared-saving");
+        let mut handler = shared_with(&dir, &[("A", 1)], None);
+        let mut status = StatusSlot::default();
+
+        let _ = handler.step(PresetMessage::BusyTick, &mut status, rig(4));
+        assert!(!handler.is_saving());
+        assert_eq!(shown(&status), None);
+        let (_, poll) = handler.step(PresetMessage::Poll, &mut status, rig(4));
+        let _ = handler.step(PresetMessage::BusyTick, &mut status, rig(4));
+        assert_eq!(shown(&status), None, "a poll is not a save");
+        let _ = handler.step(wait(poll.expect("poll")), &mut status, rig(4));
+
+        let save = PresetMessage::Save("Rig".into());
+        let (_, store) = handler.step(save, &mut status, rig(4));
+        assert!(handler.is_saving());
+        let _ = handler.step(PresetMessage::BusyTick, &mut status, rig(4));
+        assert_eq!(
+            shown(&status),
+            Some((StatusKind::Info, "Saving...".to_owned()))
+        );
+        let _ = handler.step(wait(store.expect("save")), &mut status, rig(4));
+        assert!(!handler.is_saving());
+        assert_eq!(
+            shown(&status),
+            Some((StatusKind::Success, "Saved 'Rig'".to_owned()))
+        );
+    }
+
+    /// The plugin's local store never takes the vanished or busy look; its Save As opens on the
+    /// copy's name too.
+    #[test]
+    fn a_local_store_never_takes_the_share_looks() {
+        use crate::messages::PresetGuiMessage;
+        let mut handler = PresetHandler::new_from_presets(
+            ["Crunch", "Mine"]
+                .map(|name| Preset {
+                    name: name.to_owned(),
+                    ..Preset::default()
+                })
+                .to_vec(),
+        );
+        let mut status = StatusSlot::default();
+        assert_eq!(handler.share_looks(), ShareLooks::default());
+        let _ = handler.step(PresetMessage::Select("Crunch".into()), &mut status, rig(0));
+        assert_eq!(handler.share_looks(), ShareLooks::default());
+        let _ = handler.step(gui(PresetGuiMessage::ShowSave), &mut status, rig(0));
+        assert_eq!(handler.save_name(), "Crunch copy");
     }
 }

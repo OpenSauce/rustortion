@@ -12,15 +12,16 @@ pub mod hashes;
 pub mod render;
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use iced::widget::container;
 use iced::{Element, Font, Length, Size};
 use rustortion_core::amp::stages::nam::NamConfig;
 use rustortion_core::ir::cabinet::DEFAULT_IR_GAIN;
 use rustortion_core::nam::{NamLoader, registry};
-use rustortion_core::preset::{InputFilterConfig, Preset};
+use rustortion_core::preset::{InputFilterConfig, Preset, PresetLibrary, PresetRef};
 
 use crate::app::SharedApp;
 use crate::backend::ParamBackend;
@@ -35,9 +36,12 @@ use crate::components::status_slot::{HintKey, StatusAction, StatusKind, StatusSl
 use crate::font::EMBEDDED_FONT;
 use crate::handlers::hotkey::HotkeyHandler;
 use crate::handlers::preset::PresetHandler;
+use crate::handlers::preset_io::PresetIo;
 use crate::hotkey::HotkeySettings;
 use crate::i18n::{self, Language};
-use crate::messages::{Message, NamTabMessage, PresetGuiMessage, PresetMessage, StatusMessage};
+use crate::messages::{
+    Message, NamTabMessage, PresetGuiMessage, PresetMessage, StatusMessage, StoreOp, StoreOutcome,
+};
 use crate::stages::{NamMessage, StageConfig, StageMessage, StageType};
 use crate::tabs::Tab;
 use crate::theme::ColorTheme;
@@ -534,10 +538,74 @@ pub fn all() -> Vec<Scene> {
         }),
     ];
     scenes.extend(bar_scenes());
+    scenes.extend(shared_bar_scenes());
     scenes
 }
 
-/// The preset bar's states (RL-3 §TB; rows of `states.png`, A1–A5 with the PS-SHARE looks).
+/// The bar over the shared library (PS-4c): the looks come from the store, not from
+/// `set_share_looks`. The four scene presets sit in the folder beside the shipped ones.
+fn shared_bar_scenes() -> Vec<Scene> {
+    vec![
+        // One A-Z list: `Scene Lead` sorts after every shipped name, so › is off; no tag.
+        bar("standalone-bar-shared-user-rail-800x600", |app| {
+            shared_store(app, Some(PresetRef::user("Scene Lead")));
+        }),
+        // TB-15a: the selected file deleted elsewhere, as the next poll reads it.
+        bar("standalone-bar-shared-gone-rail-800x600", |app| {
+            let dir = shared_store(app, Some(PresetRef::user(SCENE_PRESET)));
+            std::fs::remove_file(dir.join(format!("{SCENE_PRESET}.json"))).expect("scene preset");
+            let list = PresetLibrary::open(&dir).expect("scene library").list();
+            send_preset(
+                app,
+                PresetMessage::Stored(StoreOutcome {
+                    seq: 1,
+                    op: StoreOp::Poll,
+                    list: Some(list),
+                    result: Ok(None),
+                }),
+            );
+        }),
+        // TB-5a: Update on its way to disk past the 1 s tick.
+        bar("standalone-bar-shared-busy-rail-800x600", |app| {
+            shared_store(app, Some(PresetRef::user(SCENE_PRESET)));
+            edit(app);
+            send_preset(app, PresetMessage::Update);
+            send_preset(app, PresetMessage::BusyTick);
+        }),
+    ]
+}
+
+/// Puts `app` on the shared library over a fresh folder holding the scene presets, `selected`
+/// selected; the folder, for scenes that change it behind the store's back.
+fn shared_store(app: &mut SharedApp<SceneBackend>, selected: Option<PresetRef>) -> PathBuf {
+    let dir = scene_preset_dir();
+    for preset in scene_presets() {
+        let json = serde_json::to_string_pretty(&preset).expect("scene preset");
+        std::fs::write(dir.join(format!("{}.json", preset.name)), json).expect("scene preset");
+    }
+    let library = PresetLibrary::open(&dir).expect("scene library");
+    let list = library.list();
+    app.preset_handler = PresetHandler::shared(PresetIo::spawn(library), list, selected);
+    dir
+}
+
+/// A new, empty folder under `target/scene-presets/` (on disk); the first call in a process
+/// clears the folders earlier runs left.
+fn scene_preset_dir() -> PathBuf {
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let root = ROOT.get_or_init(|| {
+        let root = hashes::check_dir().with_file_name("scene-presets");
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    });
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = root.join(format!("{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("scene preset folder");
+    dir
+}
+
+/// The preset bar's states (RL-3 §TB; rows of `states.png`, A1–A3 with the PS-SHARE looks).
 fn bar_scenes() -> Vec<Scene> {
     vec![
         // The bar at rest on the scene preset as loaded: the reference the bar checks compare
@@ -551,7 +619,7 @@ fn bar_scenes() -> Vec<Scene> {
         bar("standalone-bar-empty-rail-800x600", |app| {
             app.preset_handler = PresetHandler::new_from_presets(Vec::new());
         }),
-        // Rows 9 and 10: the name field, empty then typed.
+        // Rows 9 and 10: the name field, opened on the selected preset's copy, then typed.
         bar("standalone-bar-save-rail-800x600", |app| {
             send_gui(app, PresetGuiMessage::ShowSave);
         }),
@@ -585,10 +653,6 @@ fn bar_scenes() -> Vec<Scene> {
         bar("standalone-bar-recording-hour-rail-800x600", |app| {
             record_for(app, 3723);
         }),
-        // Row 5: a factory preset (PS-SHARE look).
-        bar("standalone-bar-factory-rail-800x600", |app| {
-            looks(app, |l| l.factory = true);
-        }),
         // A1: a save in flight.
         bar("standalone-bar-busy-rail-800x600", |app| {
             looks(app, |l| l.busy = true);
@@ -603,17 +667,6 @@ fn bar_scenes() -> Vec<Scene> {
         // A3: the selected preset's file was deleted elsewhere.
         bar("standalone-bar-gone-rail-800x600", |app| {
             looks(app, |l| l.gone = true);
-        }),
-        // A4 and A5: Save As on a factory preset, then its own name refused.
-        bar("standalone-bar-factory-copy-rail-800x600", |app| {
-            looks(app, |l| l.factory = true);
-            type_name(app, "Scene Crunch copy");
-        }),
-        bar("standalone-bar-factory-refused-rail-800x600", |app| {
-            looks(app, |l| l.factory = true);
-            type_name(app, SCENE_PRESET);
-            let why = i18n::fill(crate::tr!(save_factory_name), &[SCENE_PRESET]);
-            app.status.report(StatusKind::Warning, why, None);
         }),
         // Row 4 (TB-8): edited: ` *` after the name, only the `*` accent; Update and Revert on.
         bar("standalone-bar-edited-rail-800x600", edit),
@@ -640,9 +693,6 @@ pub fn zh_cn() -> Vec<Scene> {
     let zh = |id, prepare| bar(id, prepare).in_zh_cn();
     vec![
         zh("standalone-bar-zh-rail-800x600", |_| {}),
-        zh("standalone-bar-zh-factory-rail-800x600", |app| {
-            looks(app, |l| l.factory = true);
-        }),
         zh("standalone-bar-zh-overwrite-rail-800x600", |app| {
             type_name(app, "Scene Lead");
             send_preset(app, PresetMessage::Save("Scene Lead".into()));
@@ -1147,9 +1197,52 @@ mod tests {
         let locked = bar("standalone-bar-edited-locked-rail-800x600");
         assert!(locked.shows_edited() && locked.prompt().is_some());
         let looks = |id: &str| bar(id).share_looks();
-        assert!(looks("standalone-bar-factory-rail-800x600").factory);
         assert!(looks("standalone-bar-busy-rail-800x600").busy);
         assert!(looks("standalone-bar-gone-rail-800x600").gone);
+    }
+
+    /// PS-4c: the shared scenes are in the state they name, their looks computed by the store
+    /// (no scene forces one), with the status line each state reports.
+    #[test]
+    fn shared_bar_scenes_take_their_looks_from_the_store() {
+        use crate::components::status_slot::{BarState, Shown};
+        let app = |id: &str| by_id(id).unwrap_or_else(|| panic!("missing {id}")).app();
+        let line = |app: &SharedApp<SceneBackend>| match app.status.shown(BarState::default()) {
+            Some(Shown::Line { kind, text, .. }) => Some((kind, text.to_owned())),
+            _ => None,
+        };
+
+        let user = app("standalone-bar-shared-user-rail-800x600");
+        let h = &user.preset_handler;
+        assert_eq!(h.share_looks(), ShareLooks::default());
+        assert!(!h.shows_edited());
+        let crunch = Some(PresetRef::user(SCENE_PRESET));
+        assert_eq!(
+            h.neighbours(),
+            (crunch, None),
+            "one A-Z list, Scene Lead last"
+        );
+
+        let gone = app("standalone-bar-shared-gone-rail-800x600");
+        assert!(gone.preset_handler.share_looks().gone);
+        assert_eq!(
+            gone.preset_handler.selected_preset_name(),
+            Some(SCENE_PRESET)
+        );
+        assert_eq!(
+            line(&gone),
+            Some((
+                StatusKind::Warning,
+                format!("'{SCENE_PRESET}' was deleted in another window. It is still loaded.")
+            ))
+        );
+
+        let saving = app("standalone-bar-shared-busy-rail-800x600");
+        assert!(saving.preset_handler.share_looks().busy && saving.is_edited());
+        assert_eq!(
+            line(&saving),
+            Some((StatusKind::Info, "Saving...".to_owned()))
+        );
     }
 
     /// ZH scenes are drawn by hand with system fonts; none is hashed, and building one here
