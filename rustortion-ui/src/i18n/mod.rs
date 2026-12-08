@@ -394,6 +394,13 @@ pub struct Translations {
     // Status slot hints (RL-3 §SS)
     pub hint_slider: &'static str,
 
+    // Level blocks (RL-3 SG-5, SG-6)
+    pub hint_trim_in: &'static str,
+    pub hint_trim_out: &'static str,
+    pub hint_clip_clear: &'static str,
+    pub status_in_clipped: &'static str,
+    pub status_out_clipped: &'static str,
+
     // Preset bar and its status lines (RL-3 §TB, §L); `{}` is filled by `i18n::fill`
     pub revert: &'static str,
     pub undo: &'static str,
@@ -763,6 +770,13 @@ pub static EN: Translations = Translations {
     // Status slot hints (RL-3 §SS)
     hint_slider: "Ctrl-click resets to the default",
 
+    // Level blocks (RL-3 SG-5, SG-6)
+    hint_trim_in: "Input level, before everything",
+    hint_trim_out: "Output level, after everything",
+    hint_clip_clear: "Clipped. Click to clear.",
+    status_in_clipped: "Input clipped. Lower IN, then click the meter to clear.",
+    status_out_clipped: "Output clipped. Lower OUT, then click the meter to clear.",
+
     // Preset bar and its status lines (RL-3 §TB, §L)
     revert: "Revert",
     undo: "Undo",
@@ -1123,6 +1137,13 @@ pub static ZH_CN: Translations = Translations {
     // Status slot hints (RL-3 §SS)
     hint_slider: "Ctrl+单击恢复默认值",
 
+    // Level blocks (RL-3 SG-5, SG-6)
+    hint_trim_in: "输入电平（位于所有处理之前）",
+    hint_trim_out: "输出电平（位于所有处理之后）",
+    hint_clip_clear: "已削波。单击清除。",
+    status_in_clipped: "输入削波。请调低输入，然后单击电平表清除。",
+    status_out_clipped: "输出削波。请调低输出，然后单击电平表清除。",
+
     // Preset bar and its status lines (RL-3 §TB, §L)
     revert: "还原",
     undo: "撤销",
@@ -1424,6 +1445,41 @@ mod tests {
             (|t| t.step_input_filters, "Input Filters", "输入滤波器"),
             (|t| t.step_load, "Load '{}'", "载入 '{}'"),
             (|t| t.revert, "Revert", "还原"),
+        ];
+        for (get, en, zh) in keys {
+            assert_eq!((get(&EN), get(&ZH_CN)), (en, zh));
+        }
+    }
+
+    /// RL-3i: the level blocks' hints and clip warnings, as RL-3 §L has them.
+    #[test]
+    fn level_block_keys_match_rl3_section_l() {
+        let keys: [(Getter, &str, &str); 5] = [
+            (
+                |t| t.hint_trim_in,
+                "Input level, before everything",
+                "输入电平（位于所有处理之前）",
+            ),
+            (
+                |t| t.hint_trim_out,
+                "Output level, after everything",
+                "输出电平（位于所有处理之后）",
+            ),
+            (
+                |t| t.hint_clip_clear,
+                "Clipped. Click to clear.",
+                "已削波。单击清除。",
+            ),
+            (
+                |t| t.status_in_clipped,
+                "Input clipped. Lower IN, then click the meter to clear.",
+                "输入削波。请调低输入，然后单击电平表清除。",
+            ),
+            (
+                |t| t.status_out_clipped,
+                "Output clipped. Lower OUT, then click the meter to clear.",
+                "输出削波。请调低输出，然后单击电平表清除。",
+            ),
         ];
         for (get, en, zh) in keys {
             assert_eq!((get(&EN), get(&ZH_CN)), (en, zh));
