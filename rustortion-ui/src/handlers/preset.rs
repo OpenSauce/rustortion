@@ -29,6 +29,8 @@ const CHANGED_ELSEWHERE: &str = "preset-changed-elsewhere";
 const SAVING: &str = "preset-saving";
 /// The vanished selection's warning (TB-15a): withdrawn when another preset is selected.
 const DELETED_ELSEWHERE: &str = "preset-deleted-elsewhere";
+/// RL-4 PR-3: the IR is still off after a load that left the switch alone; withdrawn once on.
+const IR_STILL_OFF: &str = "preset-ir-still-off";
 
 /// A request on its way to the preset I/O worker; resolves to the `Stored` reply.
 pub type StoreFuture = Pin<Box<dyn Future<Output = PresetMessage> + Send>>;
@@ -411,10 +413,12 @@ impl PresetHandler {
             }
             PresetMessage::Select(name) => {
                 if let Some(preset_ref) = self.resolve_name(&name) {
-                    return (self.pick(preset_ref, status), None);
+                    return (self.pick(preset_ref, status, &rig), None);
                 }
             }
-            PresetMessage::Pick(preset_ref) => return (self.pick(preset_ref, status), None),
+            PresetMessage::Pick(preset_ref) => {
+                return (self.pick(preset_ref, status, &rig), None);
+            }
             // TB-5a: one write at a time.
             PresetMessage::Save(_)
             | PresetMessage::SaveConfirmed(_)
@@ -486,8 +490,13 @@ impl PresetHandler {
         (Task::none(), None)
     }
 
-    /// Select `preset_ref` and load it, unless it is already selected or not listed.
-    fn pick(&mut self, preset_ref: PresetRef, status: &mut StatusSlot) -> Task<Message> {
+    /// Select `preset_ref` and load it over `rig`, unless it is already selected or not listed.
+    fn pick(
+        &mut self,
+        preset_ref: PresetRef,
+        status: &mut StatusSlot,
+        rig: &Preset,
+    ) -> Task<Message> {
         if self.selected.as_ref() == Some(&preset_ref) {
             return Task::none();
         }
@@ -497,6 +506,12 @@ impl PresetHandler {
         debug!("Loaded preset: {}", preset_ref.name);
         self.select(Some(preset_ref));
         self.forget_gone(status);
+        status.withdraw(IR_STILL_OFF);
+        if leaves_ir_off(&preset, rig) {
+            let turn_on = StatusAction::new(tr!(action_turn_on), Message::IrBypassed(false));
+            let line = tr!(status_ir_still_off);
+            status.report_for_preset(IR_STILL_OFF, StatusKind::Info, line, Some(turn_on));
+        }
         self.send_load(preset_load_messages(preset))
     }
 
@@ -1059,6 +1074,10 @@ impl<B: ParamBackend> SharedApp<B> {
         let rig = self.rig_preset();
         self.preset_handler.refresh_edited(&rig);
         self.preset_handler.settle_gone(&mut self.status);
+        // PR-3: `Turn On`, ⏻ or the host's `IR Bypass` turned it on; the line is no longer true.
+        if !self.ir_cabinet_control.is_bypassed() {
+            self.status.withdraw(IR_STILL_OFF);
+        }
     }
 }
 
@@ -1106,6 +1125,13 @@ fn rig_snapshot(
         input_filters,
     )
     .with_ir_enabled(!ir_bypassed)
+}
+
+/// PR-3: loading `preset` over `rig` leaves an off IR off although the preset names one.
+fn leaves_ir_off(preset: &Preset, rig: &Preset) -> bool {
+    preset.ir_enabled.is_none()
+        && rig.ir_enabled == Some(false)
+        && preset.ir_name.as_deref().is_some_and(|n| !n.is_empty())
 }
 
 /// What loading `preset` sends. A preset without `ir_enabled` leaves the IR switch alone.
@@ -1308,6 +1334,80 @@ mod tests {
 
     fn select(handler: &mut PresetHandler, name: &str) {
         save(handler, PresetMessage::Select(name.to_owned()), false);
+    }
+
+    /// The shown line's text and its action word with the message it sends.
+    fn line_and_action(status: &StatusSlot) -> Option<(String, Option<(String, Message)>)> {
+        use crate::components::status_slot::{BarState, Shown};
+        match status.shown(BarState::default())? {
+            Shown::Line { text, action, .. } => Some((
+                text.to_owned(),
+                action.map(|a| (a.label.to_string(), a.message.clone())),
+            )),
+            Shown::Hint(_) => None,
+        }
+    }
+
+    /// RL-4 PR-3: picking `b` with the IR off (`ir_bypassed`) beforehand; the line shown.
+    fn pick_b(b: Preset, ir_bypassed: bool) -> Option<(String, Option<(String, Message)>)> {
+        let mut handler = PresetHandler::new_from_presets(vec![a(), b]);
+        let mut status = StatusSlot::default();
+        let pick = PresetMessage::Select("B".to_owned());
+        send(&mut handler, &mut status, pick, ir_bypassed);
+        assert_eq!(handler.selected_preset_name(), Some("B"));
+        line_and_action(&status)
+    }
+
+    /// The first in the list, so selected at the start.
+    fn a() -> Preset {
+        Preset {
+            name: "A".to_owned(),
+            ..preset(None, None)
+        }
+    }
+
+    fn b(ir_name: Option<&str>, ir_enabled: Option<bool>) -> Preset {
+        Preset {
+            name: "B".to_owned(),
+            ..preset(ir_name, ir_enabled)
+        }
+    }
+
+    /// PR-3: the switch unset, the IR off and an IR named: the line, with `Turn On`.
+    #[test]
+    fn a_preset_that_leaves_the_ir_off_says_so_with_turn_on() {
+        let (text, action) = pick_b(b(Some("cab.wav"), None), true).expect("the line");
+        assert_eq!(text, "Cabinet IR is still off: not set by this preset.");
+        let (label, message) = action.expect("an action");
+        assert_eq!(label, "Turn On");
+        assert!(matches!(message, Message::IrBypassed(false)), "{message:?}");
+    }
+
+    /// PR-3: no line when the IR is on after the load, the preset stores the switch, or it
+    /// names no IR.
+    #[test]
+    fn no_ir_line_unless_the_switch_is_unset_the_ir_off_and_an_ir_named() {
+        let cases = [
+            ("IR on", b(Some("cab.wav"), None), false),
+            ("stores on", b(Some("cab.wav"), Some(true)), true),
+            ("stores off", b(Some("cab.wav"), Some(false)), true),
+            ("names no IR", b(None, None), true),
+            ("names an empty IR", b(Some(""), None), true),
+        ];
+        for (case, preset, ir_bypassed) in cases {
+            assert!(pick_b(preset, ir_bypassed).is_none(), "{case}");
+        }
+    }
+
+    /// PR-6: the host's preset change goes through `show_selected`, which says nothing.
+    #[test]
+    fn showing_a_host_picked_preset_says_nothing_about_the_ir() {
+        let mut handler = PresetHandler::new_from_presets(vec![a(), b(Some("cab.wav"), None)]);
+        handler.show_selected(&PresetRef::user("B"));
+        assert_eq!(handler.selected_preset_name(), Some("B"));
+        let mut status = StatusSlot::default();
+        send(&mut handler, &mut status, PresetMessage::Poll, true);
+        assert!(line_and_action(&status).is_none());
     }
 
     /// TB-4: ‹ and › select the neighbours in list order and stop at the ends, never wrapping.
