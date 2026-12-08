@@ -3,14 +3,16 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use nice_plug::context::gui::GuiContext;
-use nice_plug::prelude::Param;
+use nice_plug::prelude::{FloatParam, Param};
+use nice_plug::util;
 use rustortion_core::amp::chain::AmplifierChain;
 use rustortion_core::amp::stages::StageMeter;
-use rustortion_core::audio::engine::EngineHandle;
+use rustortion_core::audio::engine::{EngineHandle, trim_db_to_lin};
+use rustortion_core::audio::peak_meter::PeakMeterInfo;
 use rustortion_core::ir::loader::IrLoader;
 use rustortion_core::preset::stage_config::StageConfig;
 use rustortion_core::preset::{InputFilterConfig, Preset, PresetRef};
-use rustortion_ui::backend::{Capabilities, ExternalEvent, ParamBackend};
+use rustortion_ui::backend::{Capabilities, ExternalEvent, ParamBackend, Trim};
 
 use crate::SharedState;
 use crate::host_state::{CurrentPreset, resolve_chainless};
@@ -19,6 +21,10 @@ use crate::params::RustortionParams;
 /// How long a GUI write may wait for the host's echo before host values win again.
 /// Writes are lost when CLAP's output queue is full or a host stops processing.
 pub const PENDING_WRITE_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// A trim gesture with no set for this long is ended, in case the editor never saw the
+/// mouse release (C1): an open gesture keeps a Touch-mode lane recording.
+pub const TRIM_GESTURE_IDLE: Duration = Duration::from_secs(2);
 
 /// A value the GUI sent to a host parameter that the parameter does not hold yet.
 #[derive(Debug, Clone, Copy)]
@@ -61,6 +67,34 @@ struct EditorSync {
     ir_gain: Option<Pending<f32>>,
     ir_bypass: Option<Pending<bool>>,
     preset_idx: Option<Pending<i32>>,
+    input_level: Option<Pending<f32>>,
+    output_level: Option<Pending<f32>>,
+}
+
+impl EditorSync {
+    const fn trim(&mut self, trim: Trim) -> &mut Option<Pending<f32>> {
+        match trim {
+            Trim::Input => &mut self.input_level,
+            Trim::Output => &mut self.output_level,
+        }
+    }
+}
+
+/// The trim gestures open on the host, each with the time of its last begin or set.
+/// Kept out of [`EditorSync`]: a state load replaces that, and must not drop an open gesture.
+#[derive(Debug, Default)]
+struct TrimGestures {
+    input: Option<Instant>,
+    output: Option<Instant>,
+}
+
+impl TrimGestures {
+    const fn slot(&mut self, trim: Trim) -> &mut Option<Instant> {
+        match trim {
+            Trim::Input => &mut self.input,
+            Trim::Output => &mut self.output,
+        }
+    }
 }
 
 /// Which host params still wait for the echo of a GUI write.
@@ -70,6 +104,8 @@ pub struct PendingWrites {
     pub ir_gain: bool,
     pub ir_bypass: bool,
     pub preset_idx: bool,
+    pub input_level: bool,
+    pub output_level: bool,
 }
 
 /// GUI-side driver for the plugin's engine.
@@ -98,6 +134,7 @@ pub struct PluginBackend {
     /// The `chain_state` revision the editor's stages belong to.
     seen_revision: AtomicU64,
     sync: Mutex<EditorSync>,
+    gestures: Mutex<TrimGestures>,
 }
 
 impl PluginBackend {
@@ -118,6 +155,7 @@ impl PluginBackend {
             capabilities: Capabilities::plugin(),
             seen_revision,
             sync,
+            gestures: Mutex::new(TrimGestures::default()),
         }
     }
 
@@ -157,18 +195,95 @@ impl PluginBackend {
         let gain = self.params.ir_gain.value();
         let bypass = self.params.ir_bypass.value();
         let preset = self.params.preset_idx.value();
+        let input = self.params.input_level.value();
+        let output = self.params.output_level.value();
         let mut sync = self.lock_sync();
         PendingWrites {
             ir_gain: Pending::waiting(&mut sync.ir_gain, gain, now, gains_match),
             ir_bypass: Pending::waiting(&mut sync.ir_bypass, bypass, now, |a, b| a == b),
             preset_idx: Pending::waiting(&mut sync.preset_idx, preset, now, |a, b| a == b),
+            input_level: Pending::waiting(&mut sync.input_level, input, now, gains_match),
+            output_level: Pending::waiting(&mut sync.output_level, output, now, gains_match),
         }
     }
 
     /// Whether any GUI write still waits for its echo (the editor re-checks on a timer).
     pub(crate) fn has_pending_writes(&self) -> bool {
         let sync = self.lock_sync();
-        sync.ir_gain.is_some() || sync.ir_bypass.is_some() || sync.preset_idx.is_some()
+        sync.ir_gain.is_some()
+            || sync.ir_bypass.is_some()
+            || sync.preset_idx.is_some()
+            || sync.input_level.is_some()
+            || sync.output_level.is_some()
+    }
+
+    fn lock_gestures(&self) -> MutexGuard<'_, TrimGestures> {
+        self.gestures.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn trim_param(&self, trim: Trim) -> &FloatParam {
+        match trim {
+            Trim::Input => &self.params.input_level,
+            Trim::Output => &self.params.output_level,
+        }
+    }
+
+    /// The trim the editor shows at `now`: a GUI write not yet echoed, else the host value.
+    pub(crate) fn trim_db_at(&self, trim: Trim, now: Instant) -> f32 {
+        let held = self.trim_param(trim).value();
+        let mut sync = self.lock_sync();
+        let slot = sync.trim(trim);
+        let shown = if Pending::waiting(slot, held, now, gains_match) {
+            slot.map_or(held, |p| p.value)
+        } else {
+            held
+        };
+        drop(sync);
+        util::gain_to_db(shown)
+    }
+
+    /// Write `gain` to the trim's host param: set-only inside an open gesture, else a
+    /// self-contained begin/set/end. The plugin applies it in `process()`, never the engine.
+    fn set_trim_db(&self, trim: Trim, db: f32) {
+        let Some(gain) = trim_db_to_lin(db) else {
+            return;
+        };
+        *self.lock_sync().trim(trim) = Some(Pending::new(gain));
+        let param = self.trim_param(trim);
+        let (ptr, normalized) = (param.as_ptr(), param.preview_normalized(gain));
+        let mut gestures = self.lock_gestures();
+        if let Some(last) = gestures.slot(trim) {
+            *last = Instant::now();
+            // SAFETY: `ptr` comes from our own params struct, as in `notify_host_param_changed`.
+            unsafe { self.context.raw_set_parameter_normalized(ptr, normalized) };
+        } else {
+            self.notify_host_param_changed(ptr, normalized);
+        }
+    }
+
+    /// End the gesture on `trim` if one is open.
+    fn end_trim_gesture(&self, gestures: &mut TrimGestures, trim: Trim) {
+        if gestures.slot(trim).take().is_some() {
+            // SAFETY: the pointer comes from our own params struct.
+            unsafe {
+                self.context
+                    .raw_end_set_parameter(self.trim_param(trim).as_ptr());
+            }
+        }
+    }
+
+    /// End every trim gesture with no begin or set within [`TRIM_GESTURE_IDLE`] of `now`.
+    /// Called on each editor tick, so a lost mouse release cannot hold a gesture open.
+    pub(crate) fn end_idle_trim_gestures(&self, now: Instant) {
+        let mut gestures = self.lock_gestures();
+        for trim in [Trim::Input, Trim::Output] {
+            if gestures
+                .slot(trim)
+                .is_some_and(|last| now.saturating_duration_since(last) >= TRIM_GESTURE_IDLE)
+            {
+                self.end_trim_gesture(&mut gestures, trim);
+            }
+        }
     }
 
     fn chain_is_current(&self) -> bool {
@@ -545,10 +660,63 @@ impl ParamBackend for PluginBackend {
         names
     }
 
+    /// The OUT meter (after Output Level); silence while deactivated.
     fn get_peak_meter_info(&self) -> Option<ExternalEvent> {
-        // Plugin mode does not poll peak meters from the GUI; the DAW
-        // provides its own metering.
-        None
+        let info = self
+            .shared_state
+            .level_meters()
+            .map_or_else(PeakMeterInfo::silence, |m| m.output.get_info());
+        // No engine status in the plugin (`has_engine_status` is false), so no xruns or CPU.
+        Some(ExternalEvent::PeakMeterUpdate {
+            info,
+            xrun_count: 0,
+            cpu_load: 0.0,
+        })
+    }
+
+    /// The IN meter (after Input Level); silence while deactivated.
+    fn get_input_peak_info(&self) -> Option<PeakMeterInfo> {
+        Some(
+            self.shared_state
+                .level_meters()
+                .map_or_else(PeakMeterInfo::silence, |m| m.input.get_info()),
+        )
+    }
+
+    fn set_input_trim_db(&self, db: f32) {
+        self.set_trim_db(Trim::Input, db);
+    }
+
+    fn set_output_trim_db(&self, db: f32) {
+        self.set_trim_db(Trim::Output, db);
+    }
+
+    fn input_trim_db(&self) -> f32 {
+        self.trim_db_at(Trim::Input, Instant::now())
+    }
+
+    fn output_trim_db(&self) -> f32 {
+        self.trim_db_at(Trim::Output, Instant::now())
+    }
+
+    /// One host gesture per drag; a second begin while one is open is ignored.
+    fn begin_trim_edit(&self, trim: Trim) {
+        let mut gestures = self.lock_gestures();
+        let slot = gestures.slot(trim);
+        if slot.is_some() {
+            return;
+        }
+        *slot = Some(Instant::now());
+        drop(gestures);
+        // SAFETY: the pointer comes from our own params struct.
+        unsafe {
+            self.context
+                .raw_begin_set_parameter(self.trim_param(trim).as_ptr());
+        }
+    }
+
+    fn end_trim_edit(&self, trim: Trim) {
+        self.end_trim_gesture(&mut self.lock_gestures(), trim);
     }
 
     // The slots outlive every engine, so this never takes the engine mutex.
@@ -573,6 +741,16 @@ impl ParamBackend for PluginBackend {
             return;
         }
         self.mark_state_dirty();
+    }
+}
+
+/// Closing the editor mid-drag must not leave the host in a gesture.
+impl Drop for PluginBackend {
+    fn drop(&mut self) {
+        let mut gestures = self.lock_gestures();
+        for trim in [Trim::Input, Trim::Output] {
+            self.end_trim_gesture(&mut gestures, trim);
+        }
     }
 }
 

@@ -4,6 +4,7 @@ use nice_plug_iced::{IcedEditor, IcedEditorState};
 use rustortion_core::audio::engine::{
     Engine, EngineHandle, PreparedIr, newly_rejected, rejected_messages_warning,
 };
+use rustortion_core::audio::peak_meter::{PeakMeter, PeakMeterHandle};
 use rustortion_core::audio::stage_meters::StageMetersHandle;
 use rustortion_core::ir::cabinet::{DEFAULT_IR_GAIN, DEFAULT_MAX_IR_MS};
 use rustortion_core::ir::loader::IrLoader;
@@ -113,8 +114,44 @@ enum PluginTask {
 /// Replaced whole on activation, so a record can never describe another engine.
 struct EngineSlot {
     handle: EngineHandle,
+    meters: LevelMeterHandles,
     pitch: Option<i32>,
     filters: Option<InputFilterConfig>,
+}
+
+/// The IN (after Input Level) and OUT (after Output Level) meters, fed by `process()`:
+/// the plugin's engine is built without meters.
+struct LevelMeters {
+    input: PeakMeter,
+    output: PeakMeter,
+}
+
+/// The editor's view of [`LevelMeters`], published with the engine that `process()` drives.
+#[derive(Clone)]
+pub(crate) struct LevelMeterHandles {
+    pub input: PeakMeterHandle,
+    pub output: PeakMeterHandle,
+}
+
+impl LevelMeters {
+    /// Both meters with the usual 2 s hold at `sample_rate`. Not on the audio thread.
+    fn new(sample_rate: usize) -> (Self, LevelMeterHandles) {
+        let (input, input_handle) = PeakMeter::new(sample_rate);
+        let (output, output_handle) = PeakMeter::new(sample_rate);
+        (
+            Self { input, output },
+            LevelMeterHandles {
+                input: input_handle,
+                output: output_handle,
+            },
+        )
+    }
+
+    /// Both read silence; in place, so safe on the audio thread.
+    fn reset(&mut self) {
+        self.input.reset();
+        self.output.reset();
+    }
 }
 
 /// Orders every cabinet install: picks, preset loads, restores and activations each take
@@ -125,6 +162,9 @@ struct IrRequests {
     /// The name a `LoadIr` task for `latest` decodes; `None` for the other kinds.
     pending: Option<String>,
 }
+
+/// The Input Level param's id, which old states lack (see `Plugin::filter_state`).
+const INPUT_LEVEL_ID: &str = "input_level";
 
 /// `SharedState::gui_preset_echo` with no GUI write pending.
 const NO_PRESET_ECHO: i32 = i32::MIN;
@@ -282,14 +322,20 @@ impl SharedState {
         Some(self.engine.lock().ok()?.as_ref()?.handle.clone())
     }
 
-    fn set_engine(&self, handle: Option<EngineHandle>) {
+    fn set_engine(&self, engine: Option<(EngineHandle, LevelMeterHandles)>) {
         if let Ok(mut slot) = self.engine.lock() {
-            *slot = handle.map(|handle| EngineSlot {
+            *slot = engine.map(|(handle, meters)| EngineSlot {
                 handle,
+                meters,
                 pitch: None,
                 filters: None,
             });
         }
+    }
+
+    /// The running engine's level meters, or `None` while deactivated.
+    pub(crate) fn level_meters(&self) -> Option<LevelMeterHandles> {
+        Some(self.engine.lock().ok()?.as_ref()?.meters.clone())
     }
 
     /// Send `semitones` to the running engine and record it, under one lock so the record
@@ -451,6 +497,8 @@ struct RustortionPlugin {
     active_oversampling: u32,
     input_buf: Vec<f32>,
     output_buf: Vec<f32>,
+    /// Built with each engine, so `process()` never creates one.
+    meters: Option<LevelMeters>,
     /// Latency last reported to the host, so `set_latency_samples` is only
     /// called when it actually changes (it can restart host playback).
     reported_latency: u32,
@@ -531,6 +579,7 @@ impl Default for RustortionPlugin {
             active_oversampling: 1, // 1x (no oversampling)
             input_buf: Vec::new(),
             output_buf: Vec::new(),
+            meters: None,
             reported_latency: 0,
             engaged_fifo: None,
             reported: ReportOnce::default(),
@@ -1313,14 +1362,16 @@ impl RustortionPlugin {
         ) {
             Ok((mut engine, handle, rt_drop_rx)) => {
                 engine.attach_stage_meters(self.shared.stage_meters.clone());
+                let (meters, meter_handles) = LevelMeters::new(sample_rate);
                 self.engine = Some(engine);
                 self.engine_handle = Some(handle.clone());
+                self.meters = Some(meters);
                 self.rt_drop_thread = Some(std::thread::spawn(move || {
                     rt_drop_rx.run();
                 }));
 
                 // Store handle in shared state for background tasks
-                self.shared.set_engine(Some(handle));
+                self.shared.set_engine(Some((handle, meter_handles)));
 
                 // Pre-allocate audio buffers
                 self.input_buf.resize(max_buffer_size, 0.0);
@@ -1552,6 +1603,14 @@ impl Plugin for RustortionPlugin {
         self.params.clone()
     }
 
+    /// A state saved before Input Level existed loads at unity, even into a live instance.
+    fn filter_state(state: &mut PluginState) {
+        state
+            .params
+            .entry(INPUT_LEVEL_ID.to_owned())
+            .or_insert(nice_plug::plugin::ParamValue::F32(1.0));
+    }
+
     fn task_executor(&mut self) -> TaskExecutor<Self> {
         let shared = self.shared.clone();
         let params = self.params.clone();
@@ -1703,8 +1762,24 @@ impl Plugin for RustortionPlugin {
 
             sum_to_mono(buffer, input_buf, num_samples);
 
+            // Input Level, then the IN meter. A non-finite sample is zeroed here, so the
+            // meter never holds +inf (the engine would zero it anyway).
+            let mut input_nonfinite = false;
+            for s in input_buf.iter_mut() {
+                let gained = *s * self.params.input_level.smoothed.next();
+                if gained.is_finite() {
+                    *s = gained;
+                } else {
+                    *s = 0.0;
+                    input_nonfinite = true;
+                }
+            }
+            if let Some(meters) = self.meters.as_mut() {
+                meters.input.process(input_buf);
+            }
+
             let failed = engine.process(input_buf, output_buf).is_err();
-            let nonfinite = engine.take_nonfinite_seen();
+            let nonfinite = engine.take_nonfinite_seen() || input_nonfinite;
             // An integer compare here; the warning is formatted in the task executor.
             let rejected = engine.rejected_messages();
             if let Some(count) = newly_rejected(self.last_rejected, rejected) {
@@ -1740,13 +1815,16 @@ impl Plugin for RustortionPlugin {
 
             let latency_after = u32::try_from(engine.latency_frames()).unwrap_or(u32::MAX);
 
-            // Write mono output to all channels with output level applied
+            // Output Level in place, so the OUT meter reads exactly what every channel gets.
             let output_slices = buffer.as_slice();
-            for (i, &sample) in output_buf.iter().enumerate().take(num_samples) {
-                let gain = self.params.output_level.smoothed.next();
+            for (i, sample) in output_buf.iter_mut().enumerate() {
+                *sample *= self.params.output_level.smoothed.next();
                 for ch in output_slices.iter_mut() {
-                    ch[i] = sample * gain;
+                    ch[i] = *sample;
                 }
+            }
+            if let Some(meters) = self.meters.as_mut() {
+                meters.output.process(output_buf);
             }
 
             // Log the oversampling path *before* re-reporting latency, so the
@@ -1787,9 +1865,16 @@ impl Plugin for RustortionPlugin {
         if let Some(engine) = self.engine.as_mut() {
             engine.reset();
         }
+        if let Some(meters) = self.meters.as_mut() {
+            meters.reset();
+        }
     }
 
     fn deactivate(&mut self) {
+        // An editor still holding the handles reads silence, not the last block.
+        if let Some(mut meters) = self.meters.take() {
+            meters.reset();
+        }
         // 1. Unpublish the engine first, so background tasks become no-ops. The IR loader
         //    stays: activation replaces it. The preset list is process-global.
         self.shared.set_engine(None);
@@ -2186,6 +2271,7 @@ mod tests {
             process_mode: ProcessMode::Realtime,
         };
         let probe = ActivateProbe::default();
+        snap_smoothers(&plugin.params);
         assert!(plugin.activate_with(&config, &probe, |_, _| {}));
         plugin.reset();
         probe.latency.get().expect("activate must report a latency")
@@ -2291,6 +2377,14 @@ mod tests {
         f();
         COUNTING.with(|on| on.set(false));
         HEAP_OPS.with(Cell::get)
+    }
+
+    /// What the wrapper does before every `activate`: each smoother snaps to its param.
+    fn snap_smoothers(params: &RustortionParams) {
+        for (_, ptr, _) in params.param_map() {
+            // SAFETY: `ptr` comes from the live params struct; no wrapper runs alongside.
+            unsafe { ptr._internal_update_smoother(SR, true) };
+        }
     }
 
     /// Set a host param as the wrapper does on a host change (atomic stores only).
@@ -2828,6 +2922,8 @@ mod tests {
         defers: bool,
         queued: Mutex<Vec<(ParamPtr, f32)>>,
         writes: std::sync::atomic::AtomicUsize,
+        begins: std::sync::atomic::AtomicUsize,
+        ends: std::sync::atomic::AtomicUsize,
     }
 
     impl TestHost {
@@ -2853,7 +2949,9 @@ mod tests {
         fn plugin_api(&self) -> PluginApi {
             PluginApi::Clap
         }
-        unsafe fn raw_begin_set_parameter(&self, _param: ParamPtr) {}
+        unsafe fn raw_begin_set_parameter(&self, _param: ParamPtr) {
+            self.begins.fetch_add(1, Ordering::Relaxed);
+        }
         unsafe fn raw_set_parameter_normalized(&self, param: ParamPtr, normalized: f32) {
             self.writes.fetch_add(1, Ordering::Relaxed);
             if self.defers {
@@ -2865,7 +2963,9 @@ mod tests {
                 }
             }
         }
-        unsafe fn raw_end_set_parameter(&self, _param: ParamPtr) {}
+        unsafe fn raw_end_set_parameter(&self, _param: ParamPtr) {
+            self.ends.fetch_add(1, Ordering::Relaxed);
+        }
         fn get_state(&self) -> PluginState {
             unreachable!("no test reads the state")
         }
@@ -3705,7 +3805,7 @@ mod tests {
             );
             let (engine, handle, rt_drop) =
                 Engine::new_for_plugin(48_000, 256, Some(cabinet), 1.0).unwrap();
-            shared.set_engine(Some(handle.clone()));
+            shared.set_engine(Some((handle.clone(), LevelMeters::new(48_000).1)));
             let queued = record_tasks(&shared);
             Self {
                 shared,
@@ -3840,6 +3940,7 @@ mod tests {
         nam_scanned: &Mutex<bool>,
     ) {
         let probe = ActivateProbe::default();
+        snap_smoothers(&plugin.params);
         assert!(
             plugin.activate_with(&bench_config(rate), &probe, |p, config| {
                 p.load_resources_from(ir_dir, nam_dir, nam_scanned, config.sample_rate);
@@ -6441,6 +6542,493 @@ mod tests {
                 .is_some(),
             "the read missed the gate"
         );
+        plugin.deactivate();
+    }
+
+    // --- RL-3j2: Input Level, the IN/OUT meters and trim gestures ---
+
+    /// Linear gain of `db`: the SG-6 arithmetic the expectations below come from.
+    fn gain_of(db: f32) -> f32 {
+        10f32.powf(db / 20.0)
+    }
+
+    /// The host moves `param` to `gain` while playing: value now, smoother ramping (50 ms).
+    fn host_moves(param: &FloatParam, gain: f32) {
+        host_sets(param, gain);
+        param.smoothed.set_target(SR, gain);
+    }
+
+    /// A running plugin whose engine passes the input unchanged: `[Level 1.0]`, HP/LP off,
+    /// cabinet bypassed, no pitch, 1x; Input and Output Level at `input_db` / `output_db`.
+    fn level_plugin(input_db: f32, output_db: f32) -> (RustortionPlugin, Host) {
+        let mut plugin = plugin_with_params(0, base_param());
+        host_sets(&plugin.params.hp_enabled, false);
+        host_sets(&plugin.params.lp_enabled, false);
+        host_sets(&plugin.params.ir_bypass, true);
+        host_sets(&plugin.params.input_level, gain_of(input_db));
+        host_sets(&plugin.params.output_level, gain_of(output_db));
+        editor_store(&plugin.params, &[level(1.0)]);
+        activate_at(&mut plugin, 512);
+        let mut host = Host::new(512);
+        host.block(&mut plugin);
+        host.take_tasks();
+        (plugin, host)
+    }
+
+    /// `blocks` blocks of a 1 kHz sine of `amplitude` on both channels; returns the peak the
+    /// host got back on either channel in the last block.
+    fn play_sine(
+        plugin: &mut RustortionPlugin,
+        host: &mut Host,
+        amplitude: f32,
+        blocks: usize,
+    ) -> f32 {
+        let mut n = 0_u32;
+        let mut peak = 0.0_f32;
+        for _ in 0..blocks {
+            let len = host.channels[0].len();
+            for i in 0..len {
+                #[allow(clippy::cast_precision_loss)]
+                let t = (n + u32::try_from(i).unwrap()) as f32 / SR;
+                let s = amplitude * (std::f32::consts::TAU * 1000.0 * t).sin();
+                for channel in &mut host.channels {
+                    channel[i] = s;
+                }
+            }
+            n += u32::try_from(len).unwrap();
+            host.block(plugin);
+            peak = host
+                .channels
+                .iter()
+                .flatten()
+                .fold(0.0_f32, |m, s| m.max(s.abs()));
+        }
+        peak
+    }
+
+    fn out_info(
+        backend: &backend::PluginBackend,
+    ) -> rustortion_core::audio::peak_meter::PeakMeterInfo {
+        match backend.get_peak_meter_info() {
+            Some(rustortion_ui::backend::ExternalEvent::PeakMeterUpdate { info, .. }) => info,
+            other => panic!("no OUT reading: {other:?}"),
+        }
+    }
+
+    fn in_info(
+        backend: &backend::PluginBackend,
+    ) -> rustortion_core::audio::peak_meter::PeakMeterInfo {
+        backend.get_input_peak_info().expect("no IN reading")
+    }
+
+    fn state_of(params: &[(&str, nice_plug::plugin::ParamValue)]) -> PluginState {
+        PluginState {
+            version: String::new(),
+            params: params
+                .iter()
+                .map(|(id, v)| ((*id).to_owned(), v.clone()))
+                .collect(),
+            fields: BTreeMap::new(),
+        }
+    }
+
+    fn f32_param(state: &PluginState, id: &str) -> f32 {
+        match state.params.get(id) {
+            Some(nice_plug::plugin::ParamValue::F32(v)) => *v,
+            other => panic!("{id}: {other:?}"),
+        }
+    }
+
+    /// Test 5.
+    #[test]
+    fn a_state_without_input_level_loads_at_unity_and_others_keep_theirs() {
+        use nice_plug::plugin::ParamValue;
+        let mut old = state_of(&[("output_level", ParamValue::F32(0.5))]);
+        RustortionPlugin::filter_state(&mut old);
+        assert!((f32_param(&old, "input_level") - 1.0).abs() < f32::EPSILON);
+        assert!((f32_param(&old, "output_level") - 0.5).abs() < f32::EPSILON);
+        assert_eq!(old.params.len(), 2);
+
+        let mut new = state_of(&[("input_level", ParamValue::F32(0.25))]);
+        RustortionPlugin::filter_state(&mut new);
+        assert!((f32_param(&new, "input_level") - 0.25).abs() < f32::EPSILON);
+        assert!(!new.params.contains_key("output_level"));
+    }
+
+    /// What nice-plug's `deserialize_object` does (`wrapper/state.rs:141-202`): the filter,
+    /// then each param snapped, then the persisted fields.
+    fn host_restores(params: &RustortionParams, mut state: PluginState) {
+        use nice_plug::params::InternalParamMut as _;
+        use nice_plug::plugin::ParamValue;
+        RustortionPlugin::filter_state(&mut state);
+        let map = params.param_map();
+        for (id, value) in &state.params {
+            let (_, ptr, _) = map.iter().find(|(p, ..)| p == id).expect("known id");
+            // SAFETY: `ptr` comes from the live params struct; no wrapper runs alongside.
+            unsafe {
+                match (ptr, value) {
+                    (ParamPtr::FloatParam(p), ParamValue::F32(v)) => {
+                        (**p)._internal_set_plain_value(*v);
+                    }
+                    (ParamPtr::IntParam(p), ParamValue::I32(v)) => {
+                        (**p)._internal_set_plain_value(*v);
+                    }
+                    (ParamPtr::BoolParam(p), ParamValue::Bool(v)) => {
+                        (**p)._internal_set_plain_value(*v);
+                    }
+                    other => panic!("{id}: {other:?}"),
+                }
+                ptr._internal_update_smoother(SR, true);
+            }
+        }
+        params.deserialize_fields(&state.fields);
+    }
+
+    /// C2: `filter_state` and PS-5a's legacy path compose on one old state.
+    #[test]
+    fn an_old_state_into_a_live_instance_resets_input_level_and_restores_by_index() {
+        use nice_plug::plugin::ParamValue;
+        let (mut plugin, mut host) = running_plugin();
+        host_load_state(
+            &plugin.params,
+            "null",
+            Some(&edited("Crunch", 4, 0.3, None)),
+        );
+        host_sets(&plugin.params.preset_idx, 4);
+        host.block(&mut plugin);
+        execute(&mut plugin, host.take_tasks());
+        assert_eq!(current_id(&plugin.params), Some(crunch_at_4()));
+        host_moves(&plugin.params.input_level, gain_of(-12.0));
+
+        // Saved before Input Level and before `current_preset`.
+        let mut old = state_of(&[
+            ("preset_idx", ParamValue::I32(0)),
+            ("output_level", ParamValue::F32(1.0)),
+        ]);
+        old.fields = [("ir_name".to_owned(), "null".to_owned())].into();
+        host_restores(&plugin.params, old);
+        assert!((plugin.params.input_level.value() - 1.0).abs() < f32::EPSILON);
+        assert!((plugin.params.input_level.smoothed.next() - 1.0).abs() < f32::EPSILON);
+        assert!(plugin.params.chain_state.current().is_none());
+
+        host.block(&mut plugin);
+        let tasks = host.take_tasks();
+        assert!(
+            matches!(tasks[..], [PluginTask::RestoreHostState]),
+            "{tasks:?}"
+        );
+        execute(&mut plugin, tasks);
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::factory("Bitey"), 0))
+        );
+        plugin.deactivate();
+    }
+
+    /// Test 6: 0.5 at -12 dB is -18.02 dBFS on the IN meter.
+    #[test]
+    fn the_in_meter_reads_after_input_level() {
+        let (mut plugin, mut host) = level_plugin(-12.0, 0.0);
+        play_sine(&mut plugin, &mut host, 0.5, 8);
+        let info = in_info(&gui_backend(&plugin));
+        assert!((info.peak_db - (-18.02)).abs() < 0.05, "{}", info.peak_db);
+        plugin.deactivate();
+    }
+
+    /// Tests 7 and 15: the OUT meter reads what the host gets, after Output Level.
+    #[test]
+    fn the_out_meter_reads_after_output_level() {
+        let (mut plugin, mut host) = level_plugin(0.0, -6.0);
+        let peak = play_sine(&mut plugin, &mut host, 0.5, 8);
+        assert!((peak - 0.2506).abs() < 2e-3, "host peak {peak}");
+        let info = out_info(&gui_backend(&plugin));
+        assert!((info.peak_db - (-12.04)).abs() < 0.1, "{}", info.peak_db);
+        plugin.deactivate();
+    }
+
+    /// Test 8: each level is applied once, and never by the engine's trims.
+    #[test]
+    fn levels_are_applied_once_and_the_engine_trims_stay_at_unity() {
+        let (mut plugin, mut host) = level_plugin(-12.0, -6.0);
+        let backend = gui_backend(&plugin);
+        backend.set_input_trim_db(-12.0);
+        backend.set_output_trim_db(-6.0);
+        play_sine(&mut plugin, &mut host, 0.5, 8);
+        assert_eq!(
+            plugin.engine.as_ref().expect("activated").trim_gains(),
+            (1.0, 1.0)
+        );
+        let info = out_info(&backend);
+        assert!((info.peak_db - (-24.02)).abs() < 0.1, "{}", info.peak_db);
+        plugin.deactivate();
+    }
+
+    /// Test 9: a host move ramps over 50 ms, one small step at a time.
+    #[test]
+    fn an_input_level_move_ramps_without_a_step() {
+        let (mut plugin, mut host) = level_plugin(0.0, 0.0);
+        host_moves(&plugin.params.input_level, gain_of(-12.0));
+        // Logarithmic over N = 0.05 * SR steps: the first (largest) step is 0.5 * (1 - r^(1/N)).
+        let steps = 0.05 * SR;
+        let max_step = 1.05 * 0.5 * (1.0 - gain_of(-12.0).powf(steps.recip()));
+        let mut seen = Vec::with_capacity(48 * 512);
+        for _ in 0..48 {
+            // The host hands back the output in place, so DC goes in again each block.
+            for channel in &mut host.channels {
+                channel.fill(0.5);
+            }
+            host.block(&mut plugin);
+            seen.extend_from_slice(&plugin.input_buf[..512]);
+        }
+        let mut previous = 0.5_f32;
+        for (i, &s) in seen.iter().enumerate() {
+            assert!(s <= previous, "rose at {i}: {previous} -> {s}");
+            assert!(previous - s <= max_step, "step at {i}: {}", previous - s);
+            previous = s;
+        }
+        let after_half_a_second = seen[24_000];
+        assert!(
+            (after_half_a_second - 0.1256).abs() < 1e-3,
+            "{after_half_a_second}"
+        );
+        plugin.deactivate();
+    }
+
+    /// Test 10: a host preset change does not touch Input Level (SG-7).
+    #[test]
+    fn a_host_preset_change_keeps_the_input_level() {
+        let (mut plugin, mut host) = level_plugin(-12.0, 0.0);
+        host_sets(
+            &plugin.params.preset_idx,
+            i32::try_from(factory_idx("Crunch")).unwrap(),
+        );
+        host.block(&mut plugin);
+        let tasks = host.take_tasks();
+        assert!(
+            matches!(tasks[..], [PluginTask::LoadPreset(_)]),
+            "{tasks:?}"
+        );
+        execute(&mut plugin, tasks);
+        host.block(&mut plugin);
+        let level = &plugin.params.input_level;
+        assert!((level.value() - gain_of(-12.0)).abs() < 1e-6);
+        assert!((level.smoothed.next() - gain_of(-12.0)).abs() < 1e-6);
+        plugin.deactivate();
+    }
+
+    fn is_silence(info: &rustortion_core::audio::peak_meter::PeakMeterInfo) -> bool {
+        (info.peak_db - (-100.0)).abs() < f32::EPSILON && info.peak_linear == 0.0
+    }
+
+    /// Test 11: `reset()` and `deactivate()` leave both meters at silence.
+    #[test]
+    fn reset_and_deactivate_silence_both_meters() {
+        let (mut plugin, mut host) = level_plugin(0.0, 0.0);
+        let backend = gui_backend(&plugin);
+        play_sine(&mut plugin, &mut host, 0.5, 2);
+        assert!(in_info(&backend).peak_db > -10.0);
+        assert!(out_info(&backend).peak_db > -10.0);
+
+        plugin.reset();
+        assert!(is_silence(&in_info(&backend)));
+        assert!(is_silence(&out_info(&backend)));
+
+        play_sine(&mut plugin, &mut host, 0.5, 2);
+        let held = plugin.shared.level_meters().expect("published");
+        plugin.deactivate();
+        assert!(is_silence(&held.input.get_info()));
+        assert!(is_silence(&held.output.get_info()));
+        assert!(plugin.shared.level_meters().is_none());
+        assert!(is_silence(&in_info(&backend)));
+        assert!(is_silence(&out_info(&backend)));
+    }
+
+    /// m1: a non-finite input sample never reaches the IN meter, and is reported once.
+    #[test]
+    fn a_non_finite_input_is_zeroed_before_the_in_meter_and_reported() {
+        let (mut plugin, mut host) = level_plugin(0.0, 0.0);
+        for channel in &mut host.channels {
+            channel.fill(0.25);
+        }
+        host.channels[0][7] = f32::INFINITY;
+        host.block(&mut plugin);
+        let info = in_info(&gui_backend(&plugin));
+        assert!(info.peak_db.is_finite(), "{}", info.peak_db);
+        assert!(
+            (info.peak_linear - 0.25).abs() < 1e-6,
+            "{}",
+            info.peak_linear
+        );
+        let reports = host
+            .take_tasks()
+            .iter()
+            .filter(|t| matches!(t, PluginTask::LogRuntimeIssue(m) if m.contains("Non-finite")))
+            .count();
+        assert_eq!(reports, 1);
+        plugin.deactivate();
+    }
+
+    /// Test 12: a GUI write shows at once, reaches the param on the host's echo, and is clamped.
+    #[test]
+    fn a_trim_write_shows_before_its_echo_and_is_clamped() {
+        let plugin = plugin_with_params(0, 0);
+        let host = TestHost::deferring();
+        let backend = gui_backend_on(&plugin, &host);
+        backend.set_input_trim_db(-12.5);
+        assert!((backend.input_trim_db() - (-12.5)).abs() < 1e-4);
+        assert!((plugin.params.input_level.value() - 1.0).abs() < f32::EPSILON);
+        assert!(backend.has_pending_writes());
+
+        host.flush();
+        assert!((plugin.params.input_level.value() - 0.237_137).abs() < 1e-5);
+        assert!(!backend.pending_writes(Instant::now()).input_level);
+        assert!(!backend.has_pending_writes());
+
+        let writes = host.writes.load(Ordering::Relaxed);
+        backend.set_input_trim_db(f32::NAN);
+        assert_eq!(
+            host.writes.load(Ordering::Relaxed),
+            writes,
+            "NaN was written"
+        );
+        backend.set_input_trim_db(40.0);
+        host.flush();
+        assert!((plugin.params.input_level.value() - 3.981_07).abs() < 1e-4);
+
+        backend.set_output_trim_db(-6.0);
+        host.flush();
+        assert!((plugin.params.output_level.value() - gain_of(-6.0)).abs() < 1e-5);
+        assert!((backend.output_trim_db() - (-6.0)).abs() < 1e-3);
+    }
+
+    /// Test 13: host moves read through, except over a GUI write still waiting for its echo.
+    #[test]
+    fn a_trim_follows_the_host_unless_a_write_is_pending() {
+        use rustortion_ui::backend::Trim;
+        let plugin = plugin_with_params(0, 0);
+        let host = TestHost::deferring();
+        let backend = gui_backend_on(&plugin, &host);
+        host_sets(&plugin.params.input_level, gain_of(-6.0));
+        assert!((backend.input_trim_db() - (-6.0)).abs() < 1e-3);
+
+        backend.set_input_trim_db(-12.5);
+        let now = Instant::now();
+        assert!((backend.trim_db_at(Trim::Input, now) - (-12.5)).abs() < 1e-4);
+        let later = now + backend::PENDING_WRITE_TIMEOUT + Duration::from_millis(1);
+        assert!((backend.trim_db_at(Trim::Input, later) - (-6.0)).abs() < 1e-3);
+        assert!(
+            !backend.has_pending_writes(),
+            "the expired write still polls"
+        );
+    }
+
+    fn gesture_counts(host: &TestHost) -> (usize, usize, usize) {
+        (
+            host.begins.load(Ordering::Relaxed),
+            host.writes.load(Ordering::Relaxed),
+            host.ends.load(Ordering::Relaxed),
+        )
+    }
+
+    fn applying_backend(plugin: &RustortionPlugin) -> (Arc<TestHost>, backend::PluginBackend) {
+        let host = Arc::new(TestHost {
+            applies: true,
+            ..TestHost::default()
+        });
+        let backend = gui_backend_on(plugin, &host);
+        (host, backend)
+    }
+
+    /// Test 14: one host gesture per drag, and none left open.
+    #[test]
+    fn a_trim_drag_is_one_host_gesture() {
+        use rustortion_ui::backend::Trim;
+        let plugin = plugin_with_params(0, 0);
+
+        let (host, backend) = applying_backend(&plugin);
+        backend.begin_trim_edit(Trim::Input);
+        backend.begin_trim_edit(Trim::Input);
+        for db in [-1.0, -2.0, -3.0, -4.0, -5.0] {
+            backend.set_input_trim_db(db);
+        }
+        backend.end_trim_edit(Trim::Input);
+        assert_eq!(gesture_counts(&host), (1, 5, 1));
+        backend.end_trim_edit(Trim::Input);
+        assert_eq!(gesture_counts(&host), (1, 5, 1), "an end with no begin");
+
+        let (host, backend) = applying_backend(&plugin);
+        backend.set_input_trim_db(-3.0);
+        assert_eq!(gesture_counts(&host), (1, 1, 1), "a set outside a drag");
+
+        let (host, backend) = applying_backend(&plugin);
+        backend.begin_trim_edit(Trim::Output);
+        backend.set_output_trim_db(-6.0);
+        backend.end_trim_edit(Trim::Output);
+        assert_eq!(gesture_counts(&host), (1, 1, 1));
+        assert!((plugin.params.output_level.value() - gain_of(-6.0)).abs() < 1e-5);
+        assert!((plugin.params.input_level.value() - gain_of(-3.0)).abs() < 1e-5);
+
+        let (host, backend) = applying_backend(&plugin);
+        backend.begin_trim_edit(Trim::Input);
+        backend.set_input_trim_db(-8.0);
+        drop(backend);
+        assert_eq!(
+            gesture_counts(&host),
+            (1, 1, 1),
+            "closing mid-drag left it open"
+        );
+
+        // A state load mid-drag replaces the editor's sync state, not the open gesture.
+        let (host, backend) = applying_backend(&plugin);
+        backend.begin_trim_edit(Trim::Input);
+        backend.set_input_trim_db(-9.0);
+        backend.adopt_view(plugin.params.chain_state.generation() + 1, 0);
+        backend.end_trim_edit(Trim::Input);
+        assert_eq!(gesture_counts(&host), (1, 1, 1));
+    }
+
+    /// C1: a drag whose mouse release never arrived is ended after the idle limit.
+    #[test]
+    fn an_idle_trim_gesture_is_ended_on_the_editor_tick() {
+        use rustortion_ui::backend::Trim;
+        let plugin = plugin_with_params(0, 0);
+        let (host, backend) = applying_backend(&plugin);
+        backend.begin_trim_edit(Trim::Input);
+        backend.set_input_trim_db(-4.0);
+        let set_at = Instant::now();
+
+        backend.end_idle_trim_gestures(set_at + Duration::from_millis(1500));
+        assert_eq!(gesture_counts(&host), (1, 1, 0), "ended while in use");
+        backend.end_idle_trim_gestures(set_at + Duration::from_millis(2001));
+        assert_eq!(gesture_counts(&host), (1, 1, 1));
+        backend.end_trim_edit(Trim::Input);
+        drop(backend);
+        assert_eq!(gesture_counts(&host), (1, 1, 1), "ended twice");
+    }
+
+    /// Test 16: both levels ramping, both meters, clipping input and a reset never allocate.
+    #[test]
+    fn level_params_and_meters_do_not_allocate() {
+        let (mut plugin, mut host) = level_plugin(0.0, 0.0);
+        for block in 0..40_u16 {
+            for channel in &mut host.channels {
+                for (i, s) in channel.iter_mut().enumerate() {
+                    *s = 2.0 * (f32::from(u16::try_from(i).unwrap()) * 0.0576).sin();
+                }
+            }
+            if block == 10 {
+                host_moves(&plugin.params.input_level, gain_of(-20.0));
+                host_moves(&plugin.params.output_level, gain_of(6.0));
+            }
+            if block == 15 {
+                host.channels[1][3] = f32::NAN;
+            }
+            assert_eq!(host.block(&mut plugin), 0, "block {block} allocated");
+            if block == 20 {
+                assert_eq!(heap_ops(|| plugin.reset()), 0, "reset allocated");
+            }
+        }
+        assert!(in_info(&gui_backend(&plugin)).peak_db > -100.0);
         plugin.deactivate();
     }
 }

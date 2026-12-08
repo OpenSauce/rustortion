@@ -762,6 +762,7 @@ pub fn host_sync(app: &mut SharedApp<PluginBackend>, now: Instant) {
         }
     }
 
+    // Also expires the trims' writes; the trims have no field here, their getters read live.
     let pending = app.backend.pending_writes(now);
     let gain = params.ir_gain.value();
     if !pending.ir_gain && !gains_match(gain, app.ir_cabinet_control.get_gain()) {
@@ -794,6 +795,9 @@ pub fn host_sync(app: &mut SharedApp<PluginBackend>, now: Instant) {
 }
 
 fn update(app: &mut PluginApp, message: EditorMessage) -> Task<EditorMessage> {
+    // Every message is a tick (the meter poll runs every 20 ms): end a trim gesture whose
+    // mouse release never arrived.
+    app.shared.backend.end_idle_trim_gestures(Instant::now());
     let message = match message {
         EditorMessage::Ui(message) => message,
         EditorMessage::HostSync => {
