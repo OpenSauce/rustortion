@@ -56,8 +56,6 @@ pub struct NamViewContext<'a> {
     /// HP or LP is on: the first stage comes after Input Filters.
     pub input_filters_on: bool,
     pub pitch_semitones: i32,
-    /// An IR is chosen (not `NoneSelected`).
-    pub ir_selected: bool,
     /// What ⚙ sends in this host: the rate notice's `Open Settings`.
     pub open_settings: Message,
     /// The plugin: the host owns the sample rate, so the fix names the host, not Settings.

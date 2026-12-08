@@ -268,7 +268,6 @@ impl<B: ParamBackend> SharedApp<B> {
             input_filters_on: self.input_filter_config.hp_enabled
                 || self.input_filter_config.lp_enabled,
             pitch_semitones: self.pitch_shift_control.get_semitones(),
-            ir_selected: self.ir_cabinet_control.get_selected_ir().is_some(),
             open_settings: self.open_settings_message(),
             host_owns_rate: !self.backend.capabilities().has_settings_dialog,
             irs: self.ir_cabinet_control.available_irs(),

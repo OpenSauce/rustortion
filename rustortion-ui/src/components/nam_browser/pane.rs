@@ -125,7 +125,7 @@ fn stage_unit<'a>(ctx: &NamViewContext<'a>, pane: &PaneState) -> Option<Element<
     let edges = ChainEdges {
         input_filters_on: ctx.input_filters_on,
         pitch_semitones: ctx.pitch_semitones,
-        cab_ir_on: cab_plays(ctx.ir_bypassed, ctx.ir_selected),
+        cab_ir_on: cab_plays(ctx.ir_bypassed, ctx.selected_ir.is_some()),
     };
     groups.push(inset(
         text(neighbours_line(ctx.stages, idx, edges))
