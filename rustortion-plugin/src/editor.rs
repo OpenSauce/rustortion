@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +20,7 @@ use crate::SharedState;
 use crate::backend::{PluginBackend, gains_match};
 use crate::host_state::shown_ref;
 use crate::params::RustortionParams;
-use crate::window_editor::{AtLeast, HostRoute, WindowScale, ZoomEditor};
+use crate::window_editor::{AtLeast, HostRoute, WindowScale, ZoomEditor, system_scale};
 
 use rustortion_core::preset::{
     FACTORY_MANIFEST, InputFilterConfig, MigrationReport, Preset, PresetLibrary, PresetList,
@@ -41,6 +42,7 @@ use rustortion_ui::i18n::Language;
 use rustortion_ui::messages::{Message, PresetMessage, StoreOp};
 use rustortion_ui::tabs::Tab;
 use rustortion_ui::theme::ColorTheme;
+use rustortion_ui::zoom::{UiZoom, ZoomState};
 
 /// Initial and minimum editor size in logical pixels; the host may resize larger.
 pub const EDITOR_SIZE: LogicalSize<f32> = LogicalSize::new(900.0, 700.0);
@@ -71,6 +73,12 @@ fn clamp_editor_size((width, height): (f32, f32)) -> (f32, f32) {
     )
 }
 
+/// The editor size the instance saved (layout px), clamped; the default when none is saved.
+pub fn saved_editor_size(params: &RustortionParams) -> (f32, f32) {
+    let saved = params.editor_size.lock().ok().and_then(|s| *s);
+    clamp_editor_size(saved.unwrap_or((EDITOR_SIZE.width, EDITOR_SIZE.height)))
+}
+
 fn sizes_differ(a: (f32, f32), b: (f32, f32)) -> bool {
     (a.0 - b.0).abs() > SIZE_TOLERANCE || (a.1 - b.1).abs() > SIZE_TOLERANCE
 }
@@ -88,11 +96,16 @@ fn resize_request(saved: Option<(f32, f32)>, current: (f32, f32)) -> Option<(f32
     sizes_differ(saved, current).then_some(saved)
 }
 
-/// Sizes the open handshake can produce: the window's size at boot and the size boot requested.
+/// Sizes a handshake can produce, which are not the user's: the open's (the window's size at boot,
+/// the size boot requested) or a zoom pick's (see [`zoom_pick`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct RestorePhase {
     boot: (f32, f32),
     requested: Option<(f32, f32)>,
+    /// A pick's keep-layout size, when our own request went out after it.
+    kept: Option<(f32, f32)>,
+    /// A pick's one re-ask, still owed (review R1): the synthetic `Resized`'s layout, unclamped.
+    reassert: Option<(f32, f32)>,
 }
 
 impl RestorePhase {
@@ -100,6 +113,8 @@ impl RestorePhase {
         Self {
             boot: clamp_editor_size(boot),
             requested: requested.map(clamp_editor_size),
+            kept: None,
+            reassert: None,
         }
     }
 }
@@ -113,14 +128,73 @@ fn store_after_resize(
 ) -> Option<(f32, f32)> {
     if let Some(p) = *phase {
         let clamped = clamp_editor_size(current);
-        let from_handshake = !sizes_differ(clamped, p.boot)
-            || p.requested.is_some_and(|r| !sizes_differ(clamped, r));
-        if from_handshake {
+        let at = |size: Option<(f32, f32)>| size.is_some_and(|s| !sizes_differ(clamped, s));
+        if at(Some(p.boot)) || at(p.requested) || at(p.kept) {
             return None;
         }
         *phase = None;
     }
     size_to_store(current, stored)
+}
+
+/// What a zoom pick asks of the window, beside the fork's own request for `layout` × `after`
+/// (`iced_baseview` PATCHES.md #2, drained before ours).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ZoomPick {
+    /// Ours: the editor size, only when the layout has drifted from it (a clipped or refused frame).
+    request: Option<(f32, f32)>,
+    phase: RestorePhase,
+}
+
+/// A pick from zoom `before` to `after`. `layout` is the window's layout at `before`: `update`
+/// reads it before `synchronize` applies `after` (review R9).
+fn zoom_pick(saved: Option<(f32, f32)>, layout: (f32, f32), before: f32, after: f32) -> ZoomPick {
+    let target = clamp_editor_size(saved.unwrap_or((EDITOR_SIZE.width, EDITOR_SIZE.height)));
+    let request = sizes_differ(layout, target).then_some(target);
+    // The fork redraws the same frame at `after` (and a refusal reverts to it): layout × before ÷ after.
+    let ratio = before / after;
+    let synthetic = (layout.0 * ratio, layout.1 * ratio);
+    ZoomPick {
+        request,
+        phase: RestorePhase {
+            boot: clamp_editor_size(synthetic),
+            requested: Some(target),
+            kept: request.map(|_| clamp_editor_size(layout)),
+            reassert: request.map(|_| synthetic),
+        },
+    }
+}
+
+/// Review R1: X11 drops our request when it equals the frame the window still has, so the fork's
+/// keep-layout size wins. The first resize after the synthetic one, if it lands there and not on
+/// `requested`, asks `requested` once more; any other first resize just ends the debt.
+fn reassert_after_resize(
+    current: (f32, f32),
+    phase: &mut Option<RestorePhase>,
+) -> Option<(f32, f32)> {
+    let p = phase.as_mut()?;
+    let synthetic = p.reassert?;
+    if !sizes_differ(current, synthetic) {
+        return None;
+    }
+    p.reassert = None;
+    let (kept, requested) = (p.kept?, p.requested?);
+    let at_kept = !sizes_differ(clamp_editor_size(current), kept);
+    (at_kept && sizes_differ(current, requested)).then_some(requested)
+}
+
+/// A size in layout px.
+type Layout = (f32, f32);
+
+/// A `Resized` at `current`: the size to store, and a pick's one re-ask if it is owed. Nothing
+/// else in the plugin answers a resize with a resize (review R8).
+fn resize_outcome(
+    current: Layout,
+    stored: Option<Layout>,
+    phase: &mut Option<RestorePhase>,
+) -> (Option<Layout>, Option<Layout>) {
+    let reassert = reassert_after_resize(current, phase);
+    (store_after_resize(current, stored, phase), reassert)
 }
 
 /// Inter as the default font plus the icon font, matching the standalone.
@@ -155,6 +229,7 @@ pub fn create(
     let window_scale = Arc::clone(&scale);
     let route = Arc::new(HostRoute::for_this_process());
     let window_route = Arc::clone(&route);
+    let wrapper_params = Arc::clone(&params);
 
     let inner = create_iced_editor(
         Arc::clone(&editor_state),
@@ -167,20 +242,25 @@ pub fn create(
         move |flags, ctx| {
             // The window thread reports its scale where nice-plug-iced syncs its own: at
             // open and after each resize.
-            report_scale(&window_scale, &ctx);
+            report_scale(&window_scale, &ctx, ctx.user_scale_factor());
             let scale = Arc::clone(&window_scale);
+            let route = Arc::clone(&window_route);
+            let pick_route = Arc::clone(&route);
             let update_and_report = move |app: &mut PluginApp, message: EditorMessage| {
                 let resized = matches!(message, EditorMessage::WindowResized);
+                let before = app.shared.zoom.chosen;
                 let task = update(app, message);
+                if app.shared.zoom.chosen != before {
+                    ask_host(&pick_route, app);
+                }
                 if resized {
-                    report_scale(&scale, &app.ctx);
+                    report_scale(&scale, &app.ctx, app.drawn_zoom.get());
                 }
                 task
             };
-            let route = Arc::clone(&window_route);
             let boot_and_ask = move |flags: PersistentState<EditorFlags>, ctx: IcedNiceContext| {
                 let (app, task) = boot(flags, ctx);
-                ask_restore(&route, &app);
+                ask_host(&route, &app);
                 (app, task)
             };
             Ok(
@@ -188,28 +268,48 @@ pub fn create(
                     .settings(iced_settings())
                     .theme(theme)
                     .subscription(subscription)
+                    .scale_factor(zoom_factor)
                     .run(),
             )
         },
     )?;
-    Some(ZoomEditor::new(inner, editor_state, scale, route))
+    Some(ZoomEditor::new(
+        inner,
+        editor_state,
+        wrapper_params,
+        scale,
+        route,
+    ))
 }
 
-/// Ardour's socket swallows the window's own restore resize, so the host is asked too (RL-3k-b
-/// review R3); a no-op in every other host.
-fn ask_restore(route: &HostRoute, app: &PluginApp) {
+/// Ardour's socket swallows the window's own resizes (the open restore, a zoom pick's), so the host
+/// is asked for `requested` × the zoom too (RL-3k-b review R3); a no-op in every other host.
+fn ask_host(route: &HostRoute, app: &PluginApp) {
     if let Some((width, height)) = app.restore.and_then(|phase| phase.requested) {
+        // The system scale, not the window's: a pick changes the zoom before the window does.
+        let system = f64::from(system_scale(
+            app.ctx.window_size().scale_factor,
+            app.drawn_zoom.get(),
+        ));
         route.ask_layout(
             LogicalSize::new(width, height),
-            app.ctx.window_size().scale_factor,
             app.ctx.user_scale_factor(),
+            system,
         );
     }
 }
 
-/// The system scale baseview draws at, for the host thread's `size` and `adjust_size`.
-fn report_scale(scale: &WindowScale, ctx: &IcedNiceContext) {
-    scale.report(ctx.window_size().scale_factor, ctx.user_scale_factor());
+/// The system scale baseview draws at, for the host thread's `size` and `adjust_size`. `zoom` is
+/// the one the window's scale was made with: the program's last returned (b1 review N2).
+fn report_scale(scale: &WindowScale, ctx: &IcedNiceContext, zoom: f32) {
+    scale.report(ctx.window_size().scale_factor, zoom);
+}
+
+/// The program's zoom (`iced_baseview` reads it at open and in each `synchronize`), noted as drawn.
+fn zoom_factor(app: &PluginApp) -> f32 {
+    let zoom = app.shared.zoom.chosen.factor();
+    app.drawn_zoom.set(zoom);
+    zoom
 }
 
 #[derive(Debug, Clone)]
@@ -227,6 +327,8 @@ struct PluginApp {
     params: Arc<RustortionParams>,
     ctx: IcedNiceContext,
     restore: Option<RestorePhase>,
+    /// The zoom the program last returned, which the window's scale is made with.
+    drawn_zoom: Cell<f32>,
     presets: WorkerGuard,
     /// Held for its drop.
     _tuner: TunerGuard,
@@ -674,12 +776,14 @@ fn boot(
         rustortion_core::preset::seed(dir, FACTORY_MANIFEST)
     });
 
+    let drawn_zoom = Cell::new(ctx.user_scale_factor());
     (
         PluginApp {
             shared,
             params,
             ctx,
             restore,
+            drawn_zoom,
             presets: WorkerGuard::default(),
             _tuner: tuner,
         },
@@ -832,7 +936,13 @@ pub fn startup(
         status: rustortion_ui::components::status_slot::StatusSlot::default(),
         gate_meters: rustortion_ui::app::gate_meters::GateMeters::default(),
         history: shared_state.open_undo_history(),
-        zoom: rustortion_ui::zoom::ZoomState::default(),
+        // The wrapper's `spawn` opened the window at this zoom (C10).
+        zoom: ZoomState::new(
+            params
+                .ui_zoom
+                .lock()
+                .map_or_else(|_| UiZoom::default(), |z| *z),
+        ),
     }
 }
 
@@ -922,13 +1032,18 @@ fn update(app: &mut PluginApp, message: EditorMessage) -> Task<EditorMessage> {
         }
         EditorMessage::WindowResized => {
             app.ctx.sync_window_size();
-            if let Ok(mut stored) = app.params.editor_size.lock()
-                && let Some(size) =
-                    store_after_resize(logical_window_size(&app.ctx), *stored, &mut app.restore)
-            {
-                *stored = Some(size);
-            }
-            return Task::none();
+            let current = logical_window_size(&app.ctx);
+            let reassert = if let Ok(mut stored) = app.params.editor_size.lock() {
+                let (store, again) = resize_outcome(current, *stored, &mut app.restore);
+                if let Some(size) = store {
+                    *stored = Some(size);
+                }
+                again
+            } else {
+                None
+            };
+            // A resize never asks for a resize, but for a pick's one re-ask (review R1, R8).
+            return reassert.map_or_else(Task::none, resize_window);
         }
         EditorMessage::PresetsReady(ready) => {
             if let Some(ready) = ready.take() {
@@ -942,6 +1057,9 @@ fn update(app: &mut PluginApp, message: EditorMessage) -> Task<EditorMessage> {
             return Task::none();
         }
     };
+    let before = app.shared.zoom.chosen;
+    // The layout at the old zoom, before `synchronize` applies a new one (review R9).
+    let layout = logical_window_size(&app.ctx);
     let task = match apply_ui(&mut app.shared, message) {
         UpdateResult::Handled(task) => task.map(EditorMessage::Ui),
         UpdateResult::Unhandled(_msg) => {
@@ -951,16 +1069,37 @@ fn update(app: &mut PluginApp, message: EditorMessage) -> Task<EditorMessage> {
         }
     };
     store_view_state(&app.params, &app.shared);
-    task
+    let after = app.shared.zoom.chosen;
+    if after == before {
+        return task;
+    }
+    // A user pick, the only place the zoom changes (C8b: never stepped down for the window).
+    app.ctx.set_user_scale_factor(after.factor());
+    let saved = app.params.editor_size.lock().ok().and_then(|s| *s);
+    let pick = zoom_pick(saved, layout, before.factor(), after.factor());
+    app.restore = Some(pick.phase);
+    match pick.request {
+        Some(size) => Task::batch([task, resize_window(size)]),
+        None => task,
+    }
 }
 
-/// The tab and theme the editor shows, into the persisted fields the project saves.
+/// Asks for a window of `size` layout px; `iced_baseview` multiplies it by the zoom it drains at.
+fn resize_window((width, height): (f32, f32)) -> Task<EditorMessage> {
+    iced::window::resize(iced::window::Id::unique(), iced::Size::new(width, height))
+}
+
+/// The tab, theme and zoom the editor shows, into the persisted fields the project saves. One
+/// lock at a time (review R10).
 fn store_view_state(params: &RustortionParams, shared: &SharedApp<PluginBackend>) {
     if let Ok(mut tab) = params.active_tab.lock() {
         *tab = shared.active_tab;
     }
     if let Ok(mut theme) = params.color_theme.lock() {
         *theme = shared.theme;
+    }
+    if let Ok(mut zoom) = params.ui_zoom.lock() {
+        *zoom = shared.zoom.chosen;
     }
 }
 
@@ -1219,6 +1358,444 @@ mod tests {
         assert_eq!(*a.color_theme.lock().unwrap(), ColorTheme::Rail);
         assert_eq!(*b.color_theme.lock().unwrap(), ColorTheme::TokyoNight);
         assert_eq!(editor_for(&b).theme, ColorTheme::TokyoNight);
+    }
+
+    #[test]
+    fn the_editor_opens_at_the_saved_zoom_and_writes_a_pick_back() {
+        let params = Arc::new(RustortionParams::default());
+        *params.ui_zoom.lock().unwrap() = UiZoom::P125;
+        let mut app = editor_for(&params);
+        assert_eq!(app.zoom, ZoomState::new(UiZoom::P125));
+
+        let _ = app.update(Message::ZoomChanged(UiZoom::P150));
+        store_view_state(&params, &app);
+        assert_eq!(*params.ui_zoom.lock().unwrap(), UiZoom::P150);
+        assert_eq!(params.serialize_fields()["ui_zoom"], "150");
+    }
+
+    #[test]
+    fn two_instances_keep_their_own_zooms() {
+        let (a, b) = (
+            Arc::new(RustortionParams::default()),
+            Arc::new(RustortionParams::default()),
+        );
+        let mut first = editor_for(&a);
+        let second = editor_for(&b);
+        let _ = first.update(Message::ZoomChanged(UiZoom::P200));
+        store_view_state(&a, &first);
+        store_view_state(&b, &second);
+        assert_eq!(*a.ui_zoom.lock().unwrap(), UiZoom::P200);
+        assert_eq!(*b.ui_zoom.lock().unwrap(), UiZoom::P100);
+        assert_eq!(editor_for(&a).zoom.chosen, UiZoom::P200);
+        assert_eq!(editor_for(&b).zoom.chosen, UiZoom::P100);
+    }
+
+    // --- Zoom picks (RL-3k-b3) ------------------------------------------------------------
+
+    fn near(a: (f32, f32), b: (f32, f32)) -> bool {
+        !sizes_differ(a, b)
+    }
+
+    /// RL-3k-b approach note §7's table, E = 900 × 700 unless given. `layout` is
+    /// `ctx.window_size().logical` as `update` reads it before returning, so before
+    /// `synchronize` applies the new zoom (review R9).
+    #[test]
+    fn a_zoom_pick_adds_a_request_only_when_the_layout_drifted() {
+        // 100 → 125 %: the fork's own request is 900 × 700 × 1.25 = 1125 × 875 (ZM-1), alone.
+        let pick = zoom_pick(None, MIN, 1.0, 1.25);
+        assert_eq!(pick.request, None);
+        assert_eq!(pick.phase.boot, MIN, "the synthetic 720 × 560, clamped");
+        assert_eq!(pick.phase.requested, Some(MIN));
+        assert_eq!((pick.phase.kept, pick.phase.reassert), (None, None));
+
+        // Review C7: E = 1000 × 800. The synthetic 800 × 640 is ignored; so is X11's E × 1.25
+        // and the revert of a refusal, so the editor size stays 1000 × 800.
+        let e = (1000.0, 800.0);
+        let pick = zoom_pick(Some(e), e, 1.0, 1.25);
+        assert_eq!(pick.request, None);
+        let mut phase = Some(pick.phase);
+        for size in [(800.0, 640.0), e, (800.0, 640.0)] {
+            assert_eq!(resize_outcome(size, Some(e), &mut phase), (None, None));
+        }
+        assert!(phase.is_some());
+
+        // 900 × 700 OS at 125 % after a refusal is a 720 × 560 layout; 125 → 150 % asks E too,
+        // 1350 × 1050 OS (ZM-3). Its keep-layout size 720 × 560 is ignored, clamped.
+        let pick = zoom_pick(None, (720.0, 560.0), 1.25, 1.5);
+        assert_eq!(pick.request, Some(MIN));
+        assert_eq!(pick.phase.kept, Some(MIN));
+        // 900 × 700 OS ÷ 1.5.
+        assert!(near(pick.phase.reassert.unwrap(), (600.0, 466.667)));
+
+        // 200 → 100 %: nothing more; the fork asks 900 × 700 OS. Its synthetic is 1800 × 1400.
+        let pick = zoom_pick(None, MIN, 2.0, 1.0);
+        assert_eq!(pick.request, None);
+        assert_eq!(pick.phase.boot, (1800.0, 1400.0));
+    }
+
+    /// Review R7: a size that is none of the pick's (synthetic, requested, kept) is a user drag:
+    /// it ends the phase, is stored, and ends the re-ask debt without asking.
+    #[test]
+    fn a_user_drag_after_a_pick_ends_the_phase_and_is_stored() {
+        // E = 1200 × 1000 drawn in a 1000 × 800 frame (a capped host), then 100 → 125 %.
+        let e = (1200.0, 1000.0);
+        let drag = (1100.0, 850.0);
+        let pick = zoom_pick(Some(e), (1000.0, 800.0), 1.0, 1.25);
+        assert_eq!(pick.request, Some(e));
+
+        let mut phase = Some(pick.phase);
+        assert_eq!(
+            resize_outcome(drag, Some(e), &mut phase),
+            (Some(drag), None)
+        );
+        assert_eq!(phase, None);
+
+        // The three handshake sizes first (synthetic 800 × 640, E, kept 1000 × 800), then a drag.
+        let mut phase = Some(pick.phase);
+        for size in [(800.0, 640.0), e, (1000.0, 800.0)] {
+            assert_eq!(
+                resize_outcome(size, Some(e), &mut phase),
+                (None, None),
+                "{size:?}"
+            );
+        }
+        assert_eq!(
+            resize_outcome(drag, Some(e), &mut phase),
+            (Some(drag), None)
+        );
+        assert_eq!(phase, None);
+    }
+
+    /// Review R1: the first resize after the synthetic one asks E again only when it is the
+    /// fork's keep-layout size, and only once.
+    #[test]
+    fn the_keep_layout_size_first_asks_the_editor_size_once() {
+        // E = 900 × 700, 1125 × 875 OS held at 150 % (refused): layout 750 × 583.3; back to 125 %.
+        let pick = zoom_pick(None, (750.0, 583.333), 1.5, 1.25);
+        assert_eq!(pick.request, Some(MIN));
+        let mut phase = Some(pick.phase);
+        // The synthetic `Resized`: 1125 × 875 ÷ 1.25.
+        assert_eq!(resize_outcome(MIN, None, &mut phase), (None, None));
+        // X11 dropped ours (= the frame held), so the window went to 937.5 × 729 OS.
+        assert_eq!(
+            resize_outcome((750.0, 583.2), None, &mut phase),
+            (None, Some(MIN))
+        );
+        assert_eq!(
+            resize_outcome((750.0, 583.2), None, &mut phase),
+            (None, None)
+        );
+        assert_eq!(resize_outcome(MIN, None, &mut phase), (None, None));
+
+        // From a 720 × 560 layout at 125 % to 150 %: the host granted ours first (or only), so
+        // there is no re-ask, though E and the keep-layout size both clamp to 900 × 700.
+        let pick = zoom_pick(None, (720.0, 560.0), 1.25, 1.5);
+        let mut phase = Some(pick.phase);
+        assert_eq!(
+            resize_outcome((600.0, 466.667), None, &mut phase),
+            (None, None)
+        );
+        assert_eq!(resize_outcome(MIN, None, &mut phase), (None, None));
+        assert_eq!(
+            resize_outcome((720.0, 560.0), None, &mut phase),
+            (None, None)
+        );
+    }
+
+    // A test-only shell: iced_baseview, baseview and the host around the real resize rules.
+
+    /// How baseview applies the window's own requests (review R1).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Platform {
+        /// A request equal to the size baseview holds is dropped, and that size moves only when
+        /// the X server's `ConfigureNotify` is handled, after the whole drain (BV
+        /// `x11/sizing.rs` `resize_from_handler`).
+        X11,
+        /// Windows and macOS: each request is applied, and compared, in turn.
+        Sequential,
+    }
+
+    /// What the host does with each size the window reports.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Host {
+        Accept,
+        /// The request fails, so baseview reverts to the size before it.
+        Refuse,
+        /// The host sets the frame back to at most this, in OS px.
+        Cap(f32, f32),
+    }
+
+    /// One plugin window at system scale 1, settled, with the real pick and resize rules.
+    struct Shell {
+        platform: Platform,
+        host: Host,
+        /// Physical (= OS) px.
+        window: (u32, u32),
+        /// The zoom the window draws at.
+        zoom: f32,
+        /// `params.editor_size`.
+        stored: Option<(f32, f32)>,
+        phase: Option<RestorePhase>,
+        /// Window commands not yet drained, in layout px.
+        requests: Vec<(f32, f32)>,
+        /// Re-asks since the last pick.
+        reasserts: usize,
+    }
+
+    impl Shell {
+        fn open(platform: Platform, stored: Option<(f32, f32)>) -> Self {
+            let e = stored.unwrap_or(MIN);
+            Self {
+                platform,
+                host: Host::Accept,
+                window: os(e, 1.0),
+                zoom: 1.0,
+                stored,
+                phase: None,
+                requests: Vec::new(),
+                reasserts: 0,
+            }
+        }
+
+        #[allow(clippy::cast_precision_loss)] // window sides are far below 2^24
+        fn layout(&self) -> (f32, f32) {
+            (
+                self.window.0 as f32 / self.zoom,
+                self.window.1 as f32 / self.zoom,
+            )
+        }
+
+        fn editor_size(&self) -> (f32, f32) {
+            self.stored.unwrap_or(MIN)
+        }
+
+        /// A pick: `update`'s branch, the fork's keep-layout request then ours, the synthetic
+        /// `Resized`, then everything baseview and the host do until nothing is left.
+        fn pick(&mut self, after: f32) {
+            let layout = self.layout();
+            let pick = zoom_pick(self.stored, layout, self.zoom, after);
+            self.phase = Some(pick.phase);
+            self.requests.push(layout);
+            self.requests.extend(pick.request);
+            self.zoom = after;
+            self.reasserts = 0;
+            self.resized(self.window);
+            self.settle();
+        }
+
+        /// `update`'s `WindowResized` arm.
+        fn resized(&mut self, window: (u32, u32)) {
+            self.window = window;
+            let (store, again) = resize_outcome(self.layout(), self.stored, &mut self.phase);
+            if let Some(size) = store {
+                self.stored = Some(size);
+            }
+            if let Some(size) = again {
+                self.reasserts += 1;
+                self.requests.push(size);
+            }
+        }
+
+        /// baseview tells the host of a size it applied (`HostCallback::Resized`).
+        fn tell_host(&mut self, size: (u32, u32), previous: (u32, u32)) {
+            match self.host {
+                Host::Accept => {}
+                // `resize_from_host` calls the handler with the old size.
+                Host::Refuse => self.resized(previous),
+                Host::Cap(width, height) => {
+                    let capped = (size.0.min(px(width)), size.1.min(px(height)));
+                    if capped != size {
+                        self.resized(capped);
+                    }
+                }
+            }
+        }
+
+        /// baseview applies `size` from a `ConfigureNotify`, or at once (Windows, macOS).
+        fn apply(&mut self, size: (u32, u32)) {
+            if size != self.window {
+                let previous = self.window;
+                self.resized(size);
+                self.tell_host(size, previous);
+            }
+        }
+
+        fn settle(&mut self) {
+            // Bounded: a pass that leaves a request behind again is a resize loop.
+            for _ in 0..8 {
+                if self.requests.is_empty() {
+                    return;
+                }
+                let zoom = self.zoom;
+                let drain: Vec<_> = std::mem::take(&mut self.requests)
+                    .into_iter()
+                    .map(|layout| os(layout, zoom))
+                    .collect();
+                match self.platform {
+                    Platform::X11 => {
+                        let held = self.window;
+                        for size in drain.into_iter().filter(|&size| size != held) {
+                            self.apply(size);
+                        }
+                    }
+                    Platform::Sequential => {
+                        for size in drain {
+                            self.apply(size);
+                        }
+                    }
+                }
+            }
+            panic!("the window never settles: {self:?}");
+        }
+
+        /// R8: no request is left, and the window's size once more asks and stores nothing.
+        fn assert_fixed_point(&self, case: &str) {
+            assert!(self.requests.is_empty(), "{case}: {self:?}");
+            assert!(self.reasserts <= 1, "{case}: {self:?}");
+            let mut phase = self.phase;
+            let again = resize_outcome(self.layout(), self.stored, &mut phase);
+            assert_eq!(again, (None, None), "{case}: {self:?}");
+        }
+    }
+
+    impl std::fmt::Debug for Shell {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "{:?} {:?}: window {:?} at {}, stored {:?}, {} re-ask(s), queued {:?}",
+                self.platform,
+                self.host,
+                self.window,
+                self.zoom,
+                self.stored,
+                self.reasserts,
+                self.requests
+            )
+        }
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // window sides, rounded
+    fn px(side: f32) -> u32 {
+        side.round() as u32
+    }
+
+    /// A window command in OS px: layout × zoom, held at baseview's 900 × 700 minimum (review R2).
+    fn os(layout: (f32, f32), zoom: f32) -> (u32, u32) {
+        (
+            px((layout.0 * zoom).max(MIN.0)),
+            px((layout.1 * zoom).max(MIN.1)),
+        )
+    }
+
+    const PLATFORMS: [Platform; 2] = [Platform::X11, Platform::Sequential];
+    const ZOOMS: [f32; 3] = [1.25, 1.5, 2.0];
+
+    /// Review R1's example: E = 900 × 700, 125 %, refused 150 %, back to 125 %: the frame is
+    /// 1125 × 875 again, on X11 by one re-ask.
+    #[test]
+    fn picking_back_after_a_refusal_gets_the_editor_size_times_the_zoom() {
+        for platform in PLATFORMS {
+            let mut shell = Shell::open(platform, None);
+            shell.pick(1.25);
+            assert_eq!(shell.window, (1125, 875), "{shell:?}");
+            shell.host = Host::Refuse;
+            shell.pick(1.5);
+            assert_eq!(shell.window, (1125, 875), "{shell:?}");
+            assert_eq!(shell.editor_size(), MIN, "{shell:?}");
+            shell.host = Host::Accept;
+            shell.pick(1.25);
+            assert_eq!(shell.window, (1125, 875), "{shell:?}");
+            assert_eq!(shell.editor_size(), MIN, "{shell:?}");
+            assert_eq!(shell.reasserts, 1, "{shell:?}");
+            shell.assert_fixed_point("R1 900 × 700");
+        }
+    }
+
+    /// Review R1's second row: E = 1000 × 800, refused 125 %, back to 100 %: 1000 × 800 again.
+    #[test]
+    fn picking_100_back_after_a_refused_125_gets_the_editor_size() {
+        let e = (1000.0, 800.0);
+        for platform in PLATFORMS {
+            let mut shell = Shell::open(platform, Some(e));
+            shell.host = Host::Refuse;
+            shell.pick(1.25);
+            assert_eq!(shell.window, (1000, 800), "{shell:?}");
+            shell.host = Host::Accept;
+            shell.pick(1.0);
+            assert_eq!(shell.window, (1000, 800), "{shell:?}");
+            assert_eq!(shell.stored, Some(e), "{shell:?}");
+            shell.assert_fixed_point("R1 1000 × 800");
+        }
+    }
+
+    /// Review R8 / C4: from 100 % at E, a pick of each step with the host accepting, refusing, or
+    /// capping the frame at 900z × 700z + {−0.6, −0.5, −0.4, 0, +0.5}, on both platforms: one
+    /// bounded round reaches a fixed point, the zoom stays the pick (C8b), and the editor size
+    /// is E, or a capped frame that is none of the pick's sizes.
+    #[test]
+    fn every_pick_reaches_a_fixed_point_with_the_chosen_zoom() {
+        let deltas = [-0.6, -0.5, -0.4, 0.0, 0.5];
+        for platform in PLATFORMS {
+            for e in [MIN, (1000.0, 800.0)] {
+                for zoom in ZOOMS {
+                    let mut hosts = vec![Host::Accept, Host::Refuse];
+                    hosts.extend(
+                        deltas
+                            .iter()
+                            .map(|d| Host::Cap(MIN.0 * zoom + d, MIN.1 * zoom + d)),
+                    );
+                    for host in hosts {
+                        let mut shell = Shell::open(platform, Some(e));
+                        shell.host = host;
+                        shell.pick(zoom);
+                        let case = format!("{platform:?} {host:?} E {e:?} → {zoom}");
+                        assert!((shell.zoom - zoom).abs() < f32::EPSILON, "{case}");
+                        shell.assert_fixed_point(&case);
+                        let expected_window = match host {
+                            // ZM-1: the window is E × zoom.
+                            Host::Accept => os(e, zoom),
+                            Host::Refuse => os(e, 1.0),
+                            Host::Cap(w, h) => {
+                                let full = os(e, zoom);
+                                (full.0.min(px(w)), full.1.min(px(h)))
+                            }
+                        };
+                        assert_eq!(shell.window, expected_window, "{case}");
+                        // R7: a capped frame is stored unless it reads as one of the pick's
+                        // sizes, the synthetic (E ÷ zoom) or E, clamped and within 0.5 px.
+                        let expected_size = match host {
+                            Host::Cap(..) => {
+                                let capped = clamp_editor_size(shell.layout());
+                                let synthetic = clamp_editor_size((e.0 / zoom, e.1 / zoom));
+                                if near(capped, synthetic) || near(capped, e) {
+                                    e
+                                } else {
+                                    capped
+                                }
+                            }
+                            Host::Accept | Host::Refuse => e,
+                        };
+                        assert_eq!(shell.editor_size(), expected_size, "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A cap that is none of the pick's sizes is the first user size and is stored (R7, C4).
+    #[test]
+    fn a_frame_capped_off_every_handshake_size_is_stored() {
+        let e = (1000.0, 800.0);
+        for platform in PLATFORMS {
+            let mut shell = Shell::open(platform, Some(e));
+            // 1100 × 900 OS at 125 % is 880 × 720 layout, held at 900 × 720.
+            shell.host = Host::Cap(1100.0, 900.0);
+            shell.pick(1.25);
+            assert_eq!(shell.window, (1100, 900), "{shell:?}");
+            assert_eq!(shell.stored, Some((900.0, 720.0)), "{shell:?}");
+            assert_eq!(shell.phase, None, "{shell:?}");
+            shell.assert_fixed_point("cap 1100 × 900");
+        }
     }
 
     #[test]
