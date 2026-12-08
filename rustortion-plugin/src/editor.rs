@@ -146,8 +146,8 @@ struct ZoomPick {
     phase: RestorePhase,
 }
 
-/// A pick from zoom `before` to `after`. `layout` is the window's layout at `before`: `update`
-/// reads it before `synchronize` applies `after` (review R9).
+/// A pick from zoom `before` (the one drawn) to `after`. `layout` is the window's layout at
+/// `before`: `update` reads it before `synchronize` applies `after` (review R9).
 fn zoom_pick(saved: Option<(f32, f32)>, layout: (f32, f32), before: f32, after: f32) -> ZoomPick {
     let target = clamp_editor_size(saved.unwrap_or((EDITOR_SIZE.width, EDITOR_SIZE.height)));
     let request = sizes_differ(layout, target).then_some(target);
@@ -1058,8 +1058,6 @@ fn update(app: &mut PluginApp, message: EditorMessage) -> Task<EditorMessage> {
         }
     };
     let before = app.shared.zoom.chosen;
-    // The layout at the old zoom, before `synchronize` applies a new one (review R9).
-    let layout = logical_window_size(&app.ctx);
     let task = match apply_ui(&mut app.shared, message) {
         UpdateResult::Handled(task) => task.map(EditorMessage::Ui),
         UpdateResult::Unhandled(_msg) => {
@@ -1074,9 +1072,13 @@ fn update(app: &mut PluginApp, message: EditorMessage) -> Task<EditorMessage> {
         return task;
     }
     // A user pick, the only place the zoom changes (C8b: never stepped down for the window).
+    // The layout is still the drawn zoom's: `synchronize` applies the new one after `update`
+    // returns (review R9).
+    let layout = logical_window_size(&app.ctx);
+    let drawn = app.drawn_zoom.get();
     app.ctx.set_user_scale_factor(after.factor());
     let saved = app.params.editor_size.lock().ok().and_then(|s| *s);
-    let pick = zoom_pick(saved, layout, before.factor(), after.factor());
+    let pick = zoom_pick(saved, layout, drawn, after.factor());
     app.restore = Some(pick.phase);
     match pick.request {
         Some(size) => Task::batch([task, resize_window(size)]),
