@@ -1,6 +1,7 @@
 use iced::widget::{button, column, container, row, rule, space, stack, text};
 use iced::{Alignment, Element, Length, Padding};
 
+use super::chain::stage_id;
 use super::layout::{list, on_list_edge, view_tab_panel};
 use super::{SharedApp, tab_button_active, tab_button_inactive};
 use crate::backend::ParamBackend;
@@ -144,7 +145,7 @@ impl<B: ParamBackend> SharedApp<B> {
             let can_move_up = pos > 0;
             let can_move_down = pos < total_in_category.saturating_sub(1);
             let bypassed = self.stages[abs_idx].bypassed();
-            stage_col = stage_col.push(view_stage_config(
+            let card = view_stage_config(
                 &self.stages[abs_idx],
                 abs_idx,
                 StageViewState {
@@ -156,7 +157,9 @@ impl<B: ParamBackend> SharedApp<B> {
                     engine_rate: self.nam_engine_rate(),
                     gate_dot: self.gate_dot(abs_idx),
                 },
-            ));
+            );
+            // The chain word scrolls to this id; its top is the header's (F-13).
+            stage_col = stage_col.push(container(card).id(stage_id(abs_idx)));
         }
 
         // AM-4: an empty tab says so under Collapse All, on the text edge.

@@ -8,9 +8,9 @@ edition = "2024"
 dist = false
 
 # Headless scene renderer: `cargo run -p rustortion-ui --features render --bin render-scenes -- --all`.
-# Off by default so no shipped build links `iced_test`; `iced/advanced` is for `Headless` and the font system.
+# Off by default so no shipped build links `iced_test`.
 [features]
-render = ["dep:iced_test", "dep:png", "dep:sha2", "iced/advanced"]
+render = ["dep:iced_test", "dep:png", "dep:sha2"]
 
 [[bin]]
 name = "render-scenes"
@@ -18,7 +18,8 @@ path = "src/bin/render_scenes.rs"
 required-features = ["render"]
 
 [dependencies]
-iced = { version = "0.14", features = ["tokio"] }
+# `advanced` runs the chain's scroll-to-stage operation (`operate`, F-13).
+iced = { version = "0.14", features = ["tokio", "advanced"] }
 rustortion-core = { path = "../rustortion-core" }
 serde = { version = "1.0", features = ["derive"] }
 anyhow = "1.0"

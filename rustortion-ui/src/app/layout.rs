@@ -9,6 +9,9 @@ use crate::theme::{self, COLUMN_MAX, GUTTER, SCROLLBAR_INSET, SCROLLBAR_WIDTH};
 /// (780 at 800) with a list's scrollbar in the gutter beyond it.
 const RIGHT_OF_LIST: f32 = GUTTER - SCROLLBAR_INSET;
 
+/// The id of the open tab's list; one tab shows at a time, so they share it (F-13).
+pub(super) const LIST_ID: &str = "tab-list";
+
 /// `content` ending on the list's right edge (see [`RIGHT_OF_LIST`]).
 pub(super) fn on_list_edge<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     container(content)
@@ -58,6 +61,7 @@ pub(super) fn list<'a>(
     content: impl Into<Element<'a, Message>>,
 ) -> scrollable::Scrollable<'a, Message> {
     scrollable(on_list_edge(content))
+        .id(LIST_ID)
         .direction(scrollable::Direction::Vertical(
             scrollable::Scrollbar::new()
                 .width(SCROLLBAR_WIDTH)
