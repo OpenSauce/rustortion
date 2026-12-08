@@ -1,6 +1,6 @@
 use nice_plug::prelude::*;
+use nice_plug_iced::IcedEditorState;
 use nice_plug_iced::iced::PollSubNotifier;
-use nice_plug_iced::{IcedEditor, IcedEditorState};
 use rustortion_core::audio::engine::{
     Engine, EngineHandle, PreparedIr, newly_rejected, rejected_messages_warning,
 };
@@ -21,6 +21,7 @@ pub mod host_state;
 mod ir_helper;
 mod logging;
 pub mod params;
+mod window_editor;
 
 use factory::PluginPresets;
 use host_state::{BlockAction, Resolved, block_action, host_load_pending, resolve_chainless};
@@ -1681,7 +1682,7 @@ impl Plugin for RustortionPlugin {
     const MIDI_INPUT: MidiConfig = MidiConfig::None;
     const SAMPLE_ACCURATE_AUTOMATION: bool = false;
 
-    type Editor = IcedEditor;
+    type Editor = window_editor::ZoomEditor;
     type SysExMessage = ();
     type BackgroundTask = PluginTask;
 
