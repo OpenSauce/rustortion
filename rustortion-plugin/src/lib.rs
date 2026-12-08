@@ -5566,11 +5566,19 @@ mod tests {
     fn wait_for<T: Send + 'static>(
         future: impl std::future::Future<Output = T> + Send + 'static,
     ) -> T {
+        wait_within(future, Duration::from_secs(20))
+    }
+
+    /// [`wait_for`], bounded by `limit`.
+    fn wait_within<T: Send + 'static>(
+        future: impl std::future::Future<Output = T> + Send + 'static,
+        limit: Duration,
+    ) -> T {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(nice_plug_iced::iced::futures::executor::block_on(future));
         });
-        rx.recv_timeout(Duration::from_secs(20))
+        rx.recv_timeout(limit)
             .expect("the future did not resolve in time")
     }
 
@@ -6594,16 +6602,27 @@ mod tests {
     /// C6(d): a pass that was not clean is run again at the next editor open.
     #[test]
     fn an_unclean_first_pass_is_retried_at_the_next_open() {
+        // The real `seed`, whose per-process memo is what retries, on one file: 2 fsyncs, not 13.
+        let crunch = *FACTORY_MANIFEST
+            .iter()
+            .find(|f| f.stem == "Crunch")
+            .unwrap();
+        let seed_crunch = move |dir: &Path| seed(dir, &[crunch]);
+        // Every `seed` in this binary queues on one process-wide lock behind ~47 fsyncing passes;
+        // under build load that wait alone passed 60 s, so 20 s timed the queue, not a hang.
+        let ready = |answer: oneshot::Receiver<ReadyResult>| {
+            wait_within(answer, Duration::from_mins(2)).expect("the bootstrap dropped its answer")
+        };
         let dir = ScratchDir::new("retry-seed");
         let plugin = folder_instance(&dir, base_param());
         {
             let Some(_read_only) = ReadOnly::new(&dir) else {
                 return;
             };
-            let first = ready(spawn_bootstrap(&plugin.shared, real_seed));
+            let first = ready(spawn_bootstrap(&plugin.shared, seed_crunch));
             assert!(first.is_ok_and(|r| r.seed_failure.is_some()));
         }
-        let second = ready(spawn_bootstrap(&plugin.shared, real_seed));
+        let second = ready(spawn_bootstrap(&plugin.shared, seed_crunch));
         assert!(second.is_ok_and(|r| r.seed_failure.is_none()));
         assert!(dir.path().join(SEED_RECORD).exists());
         assert!(dir.path().join("Crunch.json").exists());
