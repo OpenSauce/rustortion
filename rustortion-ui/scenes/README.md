@@ -24,6 +24,12 @@ state with the slot's line for the pointer on `NAM 3`, SW-5), `nine` (nine stage
 line, one bypassed and two that cannot run, S11; `plugin-nam-nine-rail-900x700` fits seven a line) and
 `full` (64 stages: `+ NAM` off, its hint in the slot, SW-8). `zh_cn()` adds
 `standalone-nam-empty-zh-rail-800x600`, the `empty` state with `+ NAM`'s hint in ZH.
+The NAM stage unit (RL-4 NU, RM): the shared header with `↑ ↓ ×`, the neighbours line, the missing
+model's line (`standalone-nam-missing-long-800x600`: a long missing key, so the title wraps to two
+lines), and the rate notice's fix sentence with `Open Settings` (`standalone-nam-rate-800x600`) or in
+the plugin's wording without it (`plugin-nam-rate-900x700`). `SceneBackend` is fixed at 48 kHz and 1×,
+so the oversampling and both-settings sentences are covered by unit tests only. `zh_cn()` adds
+`standalone-nam-rate-zh-800x600`.
 `plugin-settings-900x700` is the plugin's NAM tab with the ⚙ settings sheet open (RL-3 §PL: 480 px,
 General with Language, Theme and Zoom, Engine with Oversampling and the NAM note); `plugin-settings-mismatch-900x700`
 has the 44.1 kHz model in the NAM stage, so the note warns. `zh_cn()` adds `plugin-settings-zh-900x700`.

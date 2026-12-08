@@ -69,6 +69,9 @@ const SCENE_RATE_MODEL: &str = "Scene Amps/Lead 5150 Full Rig";
 const SCENE_NO_LOUDNESS_MODEL: &str = "Bass/SVT Classic";
 /// A name no fixture has.
 const SCENE_MISSING_MODEL: &str = "Scene Amps/Deleted Capture";
+/// A missing model whose leaf is long enough to wrap the NAM unit's title at 800 (NU-1, N5).
+const SCENE_LONG_MISSING_MODEL: &str =
+    "EVH 5150III Stealth/5150 Stealth 100w Red Mesa OS - jp_is_out_of_tune";
 
 /// Which shell's capabilities, default font and root wrapper a scene uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -455,6 +458,23 @@ pub fn all() -> Vec<Scene> {
                 ]
             },
         ),
+        // RL-4 NU-7: a missing model's two-line title and where its file is expected.
+        Scene::new(
+            "standalone-nam-missing-long-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || {
+                vec![
+                    Message::TabSelected(Tab::Nam),
+                    Message::Stage(
+                        SCENE_NAM_INDEX,
+                        StageMessage::Nam(NamMessage::ModelSelected(
+                            SCENE_LONG_MISSING_MODEL.into(),
+                        )),
+                    ),
+                ]
+            },
+        ),
         // A 44.1 kHz model with a cab, at 48 kHz with the IR on: the notice and the two-cab line.
         Scene::new(
             "standalone-nam-rate-800x600",
@@ -467,6 +487,13 @@ pub fn all() -> Vec<Scene> {
                 ]
             },
         ),
+        // RL-4 RM-2, RM-3: the plugin's wording, the host owns the rate, so no `Open Settings`.
+        Scene::new("plugin-nam-rate-900x700", Plugin, (900.0, 700.0), || {
+            vec![
+                Message::TabSelected(Tab::Nam),
+                Message::Nam(NamTabMessage::ModelClicked(SCENE_RATE_MODEL.into())),
+            ]
+        }),
         // A second NAM stage, selected, holding a model with no loudness (Normalize disabled).
         Scene::new(
             "standalone-nam-two-stages-800x600",
@@ -1257,6 +1284,19 @@ pub fn zh_cn() -> Vec<Scene> {
             },
         )
         .with_theme(ColorTheme::Rail)
+        .in_zh_cn(),
+        // RL-4 RM-1, Z-1: the rate notice in ZH, the fix sentence on one line at 800.
+        Scene::new(
+            "standalone-nam-rate-zh-800x600",
+            Shell::Standalone,
+            (800.0, 600.0),
+            || {
+                vec![
+                    Message::TabSelected(Tab::Nam),
+                    Message::Nam(NamTabMessage::ModelClicked(SCENE_RATE_MODEL.into())),
+                ]
+            },
+        )
         .in_zh_cn(),
         zh("standalone-bar-zh-rail-800x600", |_| {}),
         zh("standalone-bar-zh-overwrite-rail-800x600", |app| {
