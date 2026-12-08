@@ -63,62 +63,22 @@ impl<B: ParamBackend> SharedApp<B> {
         }
     }
 
-    /// The signal row, the window's last (FR-1, SG-1): `IN ›`, the chain, `OUT`. Extra chain
-    /// lines go below its first, between the ends, so the row grows upward (SG-15).
+    /// The chain line, the window's last: `IN › … › CAB › OUT`, wrapping upward (SG-15).
     pub(super) fn view_signal_row(&self) -> Element<'_, Message> {
         self.signal_row_in(tr!())
     }
 
-    /// The signal row with its ends in `t` (the chain's words are not translated).
+    /// The chain line with `IN` / `OUT` in `t` (the chain's words are not translated).
     pub(super) fn signal_row_in(&self, t: &'static Translations) -> Element<'_, Message> {
-        let chain = container(minimap::view(self.chain_blocks()))
-            .width(Length::Fill)
-            .padding(Padding {
-                top: CHAIN_TOP,
-                ..Padding::ZERO
-            });
-        row![
-            signal_in(t),
-            row_end(minimap::separator()),
-            chain,
-            self.signal_out(t)
-        ]
-        .align_y(Alignment::Start)
-        .into()
+        minimap::view_between(
+            self.chain_blocks(),
+            Some(end_word(t.meter_in).into()),
+            Some(end_word(t.meter_out).into()),
+        )
     }
-
-    /// The right end: `OUT`, then the built meter where the engine meters (FR-5). RL-3i puts
-    /// the OUT level block here.
-    fn signal_out(&self, t: &'static Translations) -> Element<'_, Message> {
-        let mut out = row![end_word(t.meter_out)]
-            .spacing(SPACE_S)
-            .align_y(Alignment::Center);
-        if self.backend.capabilities().has_peak_meter {
-            out = out.push(self.peak_meter_display.view());
-        }
-        row_end(out)
-    }
-}
-
-/// The left end: `IN`. RL-3i puts the IN level block here.
-fn signal_in(t: &'static Translations) -> Element<'static, Message> {
-    row_end(end_word(t.meter_in))
 }
 
 /// An end's word: 12 px, meta, on the chain's line (SG-2, SG-9).
 fn end_word(label: &'static str) -> iced::widget::Text<'static> {
     minimap::word(label).style(theme::text_meta)
-}
-
-/// One end of the signal row: 25 px tall, its content centred on the chain's first line.
-fn row_end<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    container(content)
-        .height(TOP_ROW_HEIGHT)
-        .padding(Padding {
-            top: CHAIN_TOP,
-            bottom: TOP_ROW_HEIGHT - CHAIN_TOP - CHAIN_LINE,
-            ..Padding::ZERO
-        })
-        .align_y(Alignment::Center)
-        .into()
 }

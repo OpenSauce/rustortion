@@ -48,4 +48,19 @@ impl<B: ParamBackend> SharedApp<B> {
         .align_y(Alignment::Center)
         .into()
     }
+
+    /// Row 2, the levels row (C, user 2026-12-08): the built OUT meter, right-aligned.
+    pub(super) fn view_meter_row(&self) -> Option<Element<'_, Message>> {
+        self.backend.capabilities().has_peak_meter.then(|| {
+            row![
+                space::horizontal(),
+                text(tr!(meter_out)).size(crate::theme::TYPE_TITLE).style(crate::theme::text_meta),
+                self.peak_meter_display.view()
+            ]
+                .spacing(SPACE_XS)
+                .height(TOP_ROW_HEIGHT)
+                .align_y(Alignment::Center)
+                .into()
+        })
+    }
 }

@@ -261,6 +261,15 @@ pub fn separator() -> Element<'static, Message> {
 
 /// The chain as plain words that wrap (SG-15); it fills the width it is given.
 pub fn view(blocks: Vec<Block>) -> Element<'static, Message> {
+    view_between(blocks, None, None)
+}
+
+/// The chain between a lead (`IN ›`) and a tail (`OUT`), all one wrapping line of words.
+pub fn view_between(
+    blocks: Vec<Block>,
+    lead: Option<Element<'static, Message>>,
+    tail: Option<Element<'static, Message>>,
+) -> Element<'static, Message> {
     let units = blocks.into_iter().enumerate().map(|(i, block)| {
         let state = block.state;
         let press = button(block_word(&block.label, state))
@@ -275,8 +284,9 @@ pub fn view(blocks: Vec<Block>) -> Element<'static, Message> {
         // "word ›" is one unit, so a line ends with its "›" and the next starts with a word.
         row![label, separator()].align_y(Alignment::Center).into()
     });
+    let lead = lead.map(|w| row![w, separator()].align_y(Alignment::Center).into());
 
-    Row::with_children(units)
+    Row::with_children(lead.into_iter().chain(units).chain(tail))
         .width(Length::Fill)
         .align_y(Alignment::Center)
         .wrap()

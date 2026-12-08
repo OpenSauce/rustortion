@@ -715,13 +715,14 @@ impl<B: ParamBackend> SharedApp<B> {
 
         // The ⚙ ends on the edge, its cell's padding past it (TB-6). The content is the one
         // Fill, so a wrapping signal row takes its height from the content alone (FR-4).
-        let main = column![
-            on_word_edge(self.view_header()),
-            on_list_edge(self.view_tab_bar()),
-            tab_content,
-            on_list_edge(self.view_signal_row()),
-        ]
-        .spacing(SPACING_NORMAL);
+        let mut main = column![on_word_edge(self.view_header())].spacing(SPACING_NORMAL);
+        if let Some(meter_row) = self.view_meter_row() {
+            main = main.push(on_list_edge(meter_row));
+        }
+        let main = main
+            .push(on_list_edge(self.view_tab_bar()))
+            .push(tab_content)
+            .push(on_list_edge(self.view_signal_row()));
 
         let root = content_column(main);
         if self.show_settings {
