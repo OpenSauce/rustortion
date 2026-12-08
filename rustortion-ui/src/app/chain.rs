@@ -1,20 +1,15 @@
-use iced::widget::{container, row};
-use iced::{Alignment, Element, Length, Padding};
+use iced::Element;
 
 use super::SharedApp;
 use crate::backend::ParamBackend;
-use crate::components::minimap::{self, CHAIN_LINE};
+use crate::components::minimap;
 use crate::components::nam_browser::status::{self, NamStatus};
 use crate::components::status_slot::HintKey;
 use crate::i18n::Translations;
 use crate::messages::{Message, StatusMessage};
-use crate::theme::{self, SPACE_S, TOP_ROW_HEIGHT};
+use crate::theme;
 use crate::tr;
 use rustortion_core::amp::stages::nam::NamConfig;
-
-/// The chain's first line sits this far below the signal row's top, on the ends' centre line
-/// (SG-9).
-const CHAIN_TOP: f32 = 3.0;
 
 impl<B: ParamBackend> SharedApp<B> {
     /// Device rate × oversampling, the rate a NAM model must match; 0 while the host has not
@@ -63,22 +58,22 @@ impl<B: ParamBackend> SharedApp<B> {
         }
     }
 
-    /// The chain line, the window's last: `IN › … › CAB › OUT`, wrapping upward (SG-15).
-    pub(super) fn view_signal_row(&self) -> Element<'_, Message> {
-        self.signal_row_in(tr!())
+    /// The chain line, the window's last row: `IN › … › CAB › OUT`, wrapping upward (SG-15).
+    pub(super) fn view_chain_line(&self) -> Element<'_, Message> {
+        self.chain_line_in(tr!())
     }
 
     /// The chain line with `IN` / `OUT` in `t` (the chain's words are not translated).
-    pub(super) fn signal_row_in(&self, t: &'static Translations) -> Element<'_, Message> {
-        minimap::view_between(
+    pub(super) fn chain_line_in(&self, t: &'static Translations) -> Element<'_, Message> {
+        minimap::view(
             self.chain_blocks(),
-            Some(end_word(t.meter_in).into()),
-            Some(end_word(t.meter_out).into()),
+            end_word(t.meter_in).into(),
+            end_word(t.meter_out).into(),
         )
     }
 }
 
-/// An end's word: 12 px, meta, on the chain's line (SG-2, SG-9).
+/// `IN` / `OUT`: plain 12 px words in the meta colour, inline in the chain; never pressable.
 fn end_word(label: &'static str) -> iced::widget::Text<'static> {
     minimap::word(label).style(theme::text_meta)
 }

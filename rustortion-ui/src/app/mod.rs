@@ -702,7 +702,7 @@ impl<B: ParamBackend> SharedApp<B> {
 
     // -- View methods --------------------------------------------------------
 
-    /// Main content view: preset bar, tab row, tab content, signal row (FR-1).
+    /// Main content view: preset bar, levels row, tab row, tab content, chain line (layout C).
     /// Does NOT include dialog overlays — those are added by the outer shell.
     pub fn view(&self) -> Element<'_, Message> {
         let tab_content = match self.active_tab {
@@ -714,7 +714,7 @@ impl<B: ParamBackend> SharedApp<B> {
         };
 
         // The ⚙ ends on the edge, its cell's padding past it (TB-6). The content is the one
-        // Fill, so a wrapping signal row takes its height from the content alone (FR-4).
+        // Fill, so a wrapping chain line takes its height from the content alone (FR-4).
         let mut main = column![on_word_edge(self.view_header())].spacing(SPACING_NORMAL);
         if let Some(meter_row) = self.view_meter_row() {
             main = main.push(on_list_edge(meter_row));
@@ -722,7 +722,7 @@ impl<B: ParamBackend> SharedApp<B> {
         let main = main
             .push(on_list_edge(self.view_tab_bar()))
             .push(tab_content)
-            .push(on_list_edge(self.view_signal_row()));
+            .push(on_list_edge(self.view_chain_line()));
 
         let root = content_column(main);
         if self.show_settings {

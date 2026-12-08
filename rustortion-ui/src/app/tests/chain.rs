@@ -1,4 +1,4 @@
-//! RL-3g: the chain through `SharedApp` (the path the signal row draws), and the row's ends.
+//! RL-3g: the chain through `SharedApp` (the path the chain line draws), and its `IN` / `OUT`.
 
 use super::*;
 use crate::components::minimap::BlockState;
@@ -172,7 +172,7 @@ fn a_chain_word_hint_goes_with_its_word() {
     assert_eq!(status_text(&app), None);
 }
 
-/// The signal row laid out at 800 px (`render` only: layout needs the headless renderer).
+/// The chain line laid out at 800 px (`render` only: layout needs the headless renderer).
 #[cfg(feature = "render")]
 mod row {
     use iced::advanced::renderer::Headless;
@@ -181,17 +181,21 @@ mod row {
     use iced::{Rectangle, Renderer, Size};
     use iced_test::runtime::UserInterface;
     use iced_test::runtime::user_interface::Cache;
-    use iced_test::selector::Selector;
+    use iced_test::selector::{Candidate, Selector};
+    use rustortion_core::audio::peak_meter::PeakMeterInfo;
 
     use super::*;
     use crate::i18n::{Language, Translations};
-    use crate::scenes::render::{FontSet, install_fonts, press_at};
+    use crate::scenes::render::{FontSet, install_fonts, press_at, render_element};
 
-    /// The row's width at 800 px: the window less its gutters.
+    /// The chain line's width at 800 px: the window less its gutters.
     const SIZE: Size = Size::new(760.0, 100.0);
+    /// The whole window.
+    const WINDOW: Size = Size::new(800.0, 600.0);
+    const SEPARATOR: &str = "\u{203a}";
 
-    /// Where the first text widget saying `content` is, if one does.
-    fn bounds_of(root: Element<'_, Message>, content: &str) -> Option<Rectangle> {
+    /// `root` laid out at `size`, with `op` run over it.
+    fn operate<T>(root: Element<'_, Message>, size: Size, op: &mut impl Operation<T>) {
         install_fonts(FontSet::Embedded).unwrap();
         let mut renderer = iced::futures::executor::block_on(<Renderer as Headless>::new(
             crate::font::EMBEDDED_FONT,
@@ -199,73 +203,100 @@ mod row {
             Some("tiny-skia"),
         ))
         .expect("headless tiny-skia renderer");
-        let mut ui = UserInterface::build(root, SIZE, Cache::default(), &mut renderer);
+        let mut ui = UserInterface::build(root, size, Cache::default(), &mut renderer);
+        ui.operate(&renderer, &mut black_box(op));
+    }
+
+    /// Where the first text widget saying `content` is, if one does.
+    fn bounds_of(root: Element<'_, Message>, content: &str) -> Option<Rectangle> {
         let mut find = Selector::find(content);
-        ui.operate(&renderer, &mut black_box(&mut find));
+        operate(root, SIZE, &mut find);
         match find.finish() {
             Outcome::Some(Some(text)) => Some(iced_test::selector::Bounded::bounds(&text)),
             _ => None,
         }
     }
 
-    #[test]
-    fn the_row_s_ends_say_in_and_out_in_both_languages() {
-        // SG-2, SG-9: `meter_in` / `meter_out` at the ends; the chain's words between them.
-        for lang in [Language::English, Language::ZhCn] {
-            let t = Translations::for_language(lang);
-            let app = standalone_app();
-            let x_of = |content: &str| {
-                bounds_of(app.signal_row_in(t), content)
-                    .unwrap_or_else(|| panic!("{lang:?}: no {content}"))
-                    .x
-            };
-            let (at_in, at_word, at_out) = (x_of(t.meter_in), x_of("HP/LP"), x_of(t.meter_out));
-            assert!(
-                at_in < at_word && at_word < at_out,
-                "{lang:?}: {at_in} {at_word} {at_out}"
-            );
+    /// Every text `root` draws at `size`, in reading order, `›` included.
+    fn texts(root: Element<'_, Message>, size: Size) -> Vec<String> {
+        let mut all = Selector::find_all(|c: Candidate<'_>| match c {
+            Candidate::Text { content, .. } => Some(content.to_owned()),
+            _ => None,
+        });
+        operate(root, size, &mut all);
+        match all.finish() {
+            Outcome::Some(found) => found,
+            _ => Vec::new(),
+        }
+    }
+
+    fn reading(peak_db: f32, is_clipping: bool) -> PeakMeterInfo {
+        PeakMeterInfo {
+            peak_db,
+            peak_linear: 10f32.powf(peak_db / 20.0),
+            is_clipping,
         }
     }
 
     #[test]
-    fn the_row_s_right_end_keeps_its_width_while_the_output_clips() {
-        // B1: a 2 s clip hold must not narrow the chain, or a chain near a break rewraps.
-        let t = Translations::for_language(Language::English);
+    fn the_chain_line_reads_in_the_chain_cab_then_out_in_both_languages() {
+        // Layout C: `IN` and `OUT` are plain words in the flow, `OUT` straight after `CAB ›`.
+        // No IR loaded, so CAB warns (`CAB!`); the chain's words are not translated.
+        for (lang, ends) in [
+            (Language::English, ["IN", "OUT"]),
+            (Language::ZhCn, ["输入", "输出"]),
+        ] {
+            let t = Translations::for_language(lang);
+            let mut app = app(vec![stage(StageType::NoiseGate), stage(StageType::Preamp)]);
+            app.backend.capabilities = Capabilities::standalone();
+            app.peak_meter_display.update(reading(-12.5, false), 0, 0.0);
+            let all = texts(app.chain_line_in(t), SIZE);
+            let words: Vec<&str> = all
+                .iter()
+                .map(String::as_str)
+                .filter(|w| *w != SEPARATOR)
+                .collect();
+            assert_eq!(
+                words,
+                [ends[0], "HP/LP", "NG", "Pre", "CAB!", ends[1]],
+                "{lang:?}"
+            );
+            // A `›` after each word but `OUT`, and nothing (no meter value) after `OUT`.
+            assert_eq!(all.len(), 2 * words.len() - 1, "{lang:?}: {all:?}");
+            assert_eq!(all.last().map(String::as_str), Some(ends[1]), "{lang:?}");
+        }
+    }
+
+    #[test]
+    fn the_chain_line_draws_no_meter() {
+        // The OUT meter is row 2's: with a green reading the chain line holds no green pixel.
+        let theme = crate::theme::ColorTheme::DEFAULT.theme();
+        let [r, g, b, _] = crate::theme::Palette::of(&theme).success.into_rgba8();
+        let is_green = |px: &[u8]| px[..3] == [r, g, b];
         let mut app = standalone_app();
-        let out_x = |app: &SharedApp<MockBackend>| {
-            bounds_of(app.signal_row_in(t), t.meter_out).expect("OUT").x
-        };
-        let reading = |is_clipping| rustortion_core::audio::peak_meter::PeakMeterInfo {
-            peak_db: -1.0,
-            peak_linear: 0.9,
-            is_clipping,
-        };
-        app.peak_meter_display.update(reading(false), 0, 0.0);
-        let at_rest = out_x(&app);
-        app.peak_meter_display.update(reading(true), 0, 0.0);
-        assert!(bounds_of(app.signal_row_in(t), "CLIP!").is_some());
+        app.peak_meter_display.update(reading(-12.5, false), 0, 0.0);
+        let line = render_element(app.chain_line_in(tr!()), SIZE, &theme).expect("render");
         assert!(
-            (out_x(&app) - at_rest).abs() < 0.5,
-            "{at_rest} → {}",
-            out_x(&app)
+            !line.rgba.chunks_exact(4).any(is_green),
+            "a meter's green in the chain line"
+        );
+        // The same reading draws green in the window: row 2 carries the bar.
+        let window = render_element(app.view(), WINDOW, &theme).expect("render");
+        assert!(
+            window.rgba.chunks_exact(4).any(is_green),
+            "no bar in the window"
         );
     }
 
     #[test]
-    fn the_clip_cell_is_as_wide_as_clip() {
-        // B1: the widest the cell shows, measured at its size; never clipped, never padded.
-        use crate::components::peak_meter::CLIP_WIDTH;
-        use crate::components::widgets::common::TEXT_SIZE_INFO;
-        let natural = bounds_of(
-            iced::widget::text("CLIP!").size(TEXT_SIZE_INFO).into(),
-            "CLIP!",
-        )
-        .expect("CLIP!")
-        .width;
-        assert!(
-            natural <= CLIP_WIDTH && CLIP_WIDTH - natural < 1.0,
-            "{natural} in {CLIP_WIDTH}"
-        );
+    fn no_clip_text_anywhere_while_the_output_clips() {
+        // SG-4, pulled forward: clipping shows only as the bar and value in the danger colour.
+        crate::i18n::set_language(Language::English);
+        let mut app = standalone_app();
+        app.peak_meter_display.update(reading(0.4, true), 0, 0.0);
+        let all = texts(app.view(), WINDOW);
+        assert!(all.iter().any(|t| t == "+0.4 dB"), "the value: {all:?}");
+        assert!(!all.iter().any(|t| t.contains("CLIP")), "{all:?}");
     }
 
     #[test]
@@ -275,10 +306,10 @@ mod row {
         let t = Translations::for_language(Language::English);
         let app = app(vec![stage(StageType::NoiseGate), stage(StageType::Preamp)]);
         let hints_at = |content: &str| -> Vec<(HintKey, String)> {
-            let at = bounds_of(app.signal_row_in(t), content)
+            let at = bounds_of(app.chain_line_in(t), content)
                 .unwrap_or_else(|| panic!("no {content}"))
                 .center();
-            press_at(app.signal_row_in(t), SIZE, at)
+            press_at(app.chain_line_in(t), SIZE, at)
                 .expect("press")
                 .into_iter()
                 .filter_map(|m| match m {

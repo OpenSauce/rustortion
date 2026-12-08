@@ -5,9 +5,9 @@ use super::SharedApp;
 use crate::backend::ParamBackend;
 use crate::components::preset_bar;
 use crate::components::settings_sheet;
-use crate::components::widgets::common::text_button;
+use crate::components::widgets::common::{SPACING_NORMAL, text_button};
 use crate::messages::{Message, SettingsMessage, TunerMessage};
-use crate::theme::{SPACE_XS, TOP_ROW_HEIGHT};
+use crate::theme::{self, SPACE_XS, TOP_ROW_HEIGHT, TYPE_TITLE};
 use crate::tr;
 
 impl<B: ParamBackend> SharedApp<B> {
@@ -49,18 +49,37 @@ impl<B: ParamBackend> SharedApp<B> {
         .into()
     }
 
-    /// Row 2, the levels row (C, user 2026-12-08): the built OUT meter, right-aligned.
+    /// Row 2, the levels row (layout C, user 2026-12-08): a left end and a right end, each
+    /// level's word → bar → value.
     pub(super) fn view_meter_row(&self) -> Option<Element<'_, Message>> {
         self.backend.capabilities().has_peak_meter.then(|| {
             row![
+                levels_left_end(),
                 space::horizontal(),
-                text(tr!(meter_out)).size(crate::theme::TYPE_TITLE).style(crate::theme::text_meta),
-                self.peak_meter_display.view()
+                self.levels_right_end()
             ]
-                .spacing(SPACE_XS)
-                .height(TOP_ROW_HEIGHT)
-                .align_y(Alignment::Center)
-                .into()
+            .height(TOP_ROW_HEIGHT)
+            .align_y(Alignment::Center)
+            .into()
         })
     }
+
+    /// `OUT`, the built bar and its value, the value's last ink on the column's right edge.
+    /// RL-3i replaces it with the OUT level block.
+    fn levels_right_end(&self) -> Element<'_, Message> {
+        row![
+            text(tr!(meter_out))
+                .size(TYPE_TITLE)
+                .style(theme::text_meta),
+            self.peak_meter_display.view()
+        ]
+        .spacing(SPACING_NORMAL)
+        .align_y(Alignment::Center)
+        .into()
+    }
+}
+
+/// Empty today, so nothing is drawn. RL-3i replaces it with the IN level block.
+fn levels_left_end() -> Element<'static, Message> {
+    space().into()
 }

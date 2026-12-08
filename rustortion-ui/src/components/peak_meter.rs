@@ -1,15 +1,15 @@
 use iced::widget::{container, row, rule, space, stack, text};
 use iced::{Color, Element, Length, Theme};
 
-use crate::components::widgets::common::{SPACING_NORMAL, TEXT_SIZE_INFO};
+use crate::components::widgets::common::SPACING_NORMAL;
 use crate::messages::Message;
 use crate::theme::{self, HAIRLINE, METER_HEIGHT, Palette, TYPE_META};
 use crate::tr;
 use rustortion_core::audio::peak_meter::PeakMeterInfo;
 
 const METER_WIDTH: f32 = 200.0;
-/// `CLIP!`'s cell is always as wide as `CLIP!`, so a clip hold never narrows the chain (B1).
-pub(crate) const CLIP_WIDTH: f32 = 33.0;
+/// The value's cell; the value is right-aligned in it, so the row ends on its last ink.
+const VALUE_WIDTH: f32 = 60.0;
 /// The bar spans −60 … 0 dB; above −6 dB it turns hot.
 const METER_FLOOR_DB: f32 = -60.0;
 const HOT_DB: f32 = -6.0;
@@ -69,7 +69,8 @@ impl PeakMeterDisplay {
         self.cpu_load = cpu_load;
     }
 
-    /// The bar and its value, no label: the signal row's `OUT` names it (SG-1).
+    /// The bar and its value, no label: row 2's `OUT` names it. Clipping is the danger colour
+    /// on both; there is no `CLIP!` text (SG-4).
     pub fn view(&self) -> Element<'_, Message> {
         let level_width = meter_x(self.info.peak_db);
 
@@ -86,13 +87,6 @@ impl PeakMeterDisplay {
         } else {
             format!("-∞ {}", tr!(db))
         };
-
-        let status_text = if self.info.is_clipping {
-            text("CLIP!").size(TEXT_SIZE_INFO).style(theme::text_danger)
-        } else {
-            text("").size(TEXT_SIZE_INFO)
-        }
-        .width(Length::Fixed(CLIP_WIDTH));
 
         let meter = container(
             container(space().width(level_width).height(METER_HEIGHT))
@@ -117,7 +111,9 @@ impl PeakMeterDisplay {
             meter,
             text(db_text)
                 .size(TYPE_META)
-                .width(Length::Fixed(60.0))
+                .width(Length::Fixed(VALUE_WIDTH))
+                .align_x(iced::Alignment::End)
+                .wrapping(iced::widget::text::Wrapping::None)
                 .style(move |t: &Theme| iced::widget::text::Style {
                     color: Some(if level == Level::Normal {
                         Palette::of(t).meta
@@ -125,7 +121,6 @@ impl PeakMeterDisplay {
                         level.color(t)
                     }),
                 }),
-            status_text,
         ]
         .spacing(SPACING_NORMAL)
         .align_y(iced::Alignment::Center)

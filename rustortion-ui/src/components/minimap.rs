@@ -1,4 +1,4 @@
-//! The signal row's chain: one word per block, each followed by "›", wrapping (RL-2 T-6 … T-9,
+//! The chain line: one word per block, each followed by "›", wrapping (RL-2 T-6 … T-9,
 //! RL-3 SG-9 … SG-17).
 
 use std::borrow::Cow;
@@ -18,7 +18,7 @@ use crate::tr;
 use rustortion_core::amp::stages::nam::NamConfig;
 use rustortion_core::preset::InputFilterConfig;
 
-/// One chain line; the signal row grows by this plus the line gap per wrapped line (SG-15).
+/// One chain line; the footer grows by this plus the line gap per wrapped line (SG-15).
 ///
 /// Words stay 18 px tall and rely on WCAG 2.5.8's spacing exception: "›" and its pads keep
 /// word centres on a line ≥ 24 px apart (wrapped lines are only 20 px apart).
@@ -259,16 +259,12 @@ pub fn separator() -> Element<'static, Message> {
     .into()
 }
 
-/// The chain as plain words that wrap (SG-15); it fills the width it is given.
-pub fn view(blocks: Vec<Block>) -> Element<'static, Message> {
-    view_between(blocks, None, None)
-}
-
-/// The chain between a lead (`IN ›`) and a tail (`OUT`), all one wrapping line of words.
-pub fn view_between(
+/// The chain line: `lead ›`, the chain's words, then `tail`, all one row of words that wraps
+/// (SG-15); it fills the width it is given.
+pub fn view(
     blocks: Vec<Block>,
-    lead: Option<Element<'static, Message>>,
-    tail: Option<Element<'static, Message>>,
+    lead: Element<'static, Message>,
+    tail: Element<'static, Message>,
 ) -> Element<'static, Message> {
     let units = blocks.into_iter().enumerate().map(|(i, block)| {
         let state = block.state;
@@ -284,14 +280,18 @@ pub fn view_between(
         // "word ›" is one unit, so a line ends with its "›" and the next starts with a word.
         row![label, separator()].align_y(Alignment::Center).into()
     });
-    let lead = lead.map(|w| row![w, separator()].align_y(Alignment::Center).into());
+    let lead = row![lead, separator()].align_y(Alignment::Center).into();
 
-    Row::with_children(lead.into_iter().chain(units).chain(tail))
-        .width(Length::Fill)
-        .align_y(Alignment::Center)
-        .wrap()
-        .vertical_spacing(SPACE_XXS)
-        .into()
+    Row::with_children(
+        std::iter::once(lead)
+            .chain(units)
+            .chain(std::iter::once(tail)),
+    )
+    .width(Length::Fill)
+    .align_y(Alignment::Center)
+    .wrap()
+    .vertical_spacing(SPACE_XXS)
+    .into()
 }
 
 #[cfg(test)]
