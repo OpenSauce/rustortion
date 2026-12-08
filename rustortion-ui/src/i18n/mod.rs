@@ -434,6 +434,7 @@ pub struct Translations {
     pub status_record_failed: &'static str,
     pub status_models_found: &'static str,
     pub status_settings_discarded: &'static str,
+    pub status_language_not_saved: &'static str,
 
     // Undo / Redo (RL-3 UN-1, UN-6); step names fill the hint and the result
     pub status_edits_kept: &'static str,
@@ -810,6 +811,7 @@ pub static EN: Translations = Translations {
     status_record_failed: "Could not start recording: {}",
     status_models_found: "Found {} models",
     status_settings_discarded: "Changes were not applied",
+    status_language_not_saved: "Could not save the language: {}",
 
     // Undo / Redo (RL-3 UN-1, UN-6)
     status_edits_kept: "Edits to '{}' are kept in Undo",
@@ -1177,6 +1179,7 @@ pub static ZH_CN: Translations = Translations {
     status_record_failed: "无法开始录音：{}",
     status_models_found: "找到 {} 个模型",
     status_settings_discarded: "更改未应用",
+    status_language_not_saved: "无法保存语言：{}",
 
     // Undo / Redo (RL-3 UN-1, UN-6)
     status_edits_kept: "对 '{}' 的修改已保留在撤销记录中",
@@ -1449,6 +1452,18 @@ mod tests {
         for (get, en, zh) in keys {
             assert_eq!((get(&EN), get(&ZH_CN)), (en, zh));
         }
+    }
+
+    /// RL-3l-b: the plugin sheet's one new line.
+    #[test]
+    fn language_not_saved_matches_the_rl3l_spec() {
+        assert_eq!(
+            (
+                EN.status_language_not_saved,
+                ZH_CN.status_language_not_saved
+            ),
+            ("Could not save the language: {}", "无法保存语言：{}")
+        );
     }
 
     /// RL-3i: the level blocks' hints and clip warnings, as RL-3 §L has them.

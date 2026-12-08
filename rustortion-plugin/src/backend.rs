@@ -14,6 +14,8 @@ use rustortion_core::preset::stage_config::StageConfig;
 use rustortion_core::preset::{InputFilterConfig, Preset, PresetRef};
 use rustortion_core::tuner::TunerInfo;
 use rustortion_ui::backend::{Capabilities, ExternalEvent, ParamBackend, Trim};
+use rustortion_ui::i18n::Language;
+use rustortion_ui::user_settings;
 
 use crate::SharedState;
 use crate::host_state::{CurrentPreset, resolve_chainless};
@@ -464,6 +466,12 @@ impl PluginBackend {
     }
 }
 
+/// Writes `language` to the per-user `path` (`None`: no config folder), keeping its other keys.
+pub fn save_language_at(path: Option<&std::path::Path>, language: Language) -> Result<(), String> {
+    let path = path.ok_or_else(|| user_settings::Error::NoConfigDir.to_string())?;
+    user_settings::save_language_to(path, language).map_err(|e| e.to_string())
+}
+
 impl ParamBackend for PluginBackend {
     fn set_parameter(&self, stage_idx: usize, name: &'static str, value: f32) {
         let Some(engine) = self.chain_engine("set_parameter") else {
@@ -628,6 +636,11 @@ impl ParamBackend for PluginBackend {
             .oversampling_factor
             .store(factor, Ordering::Relaxed);
         self.mark_state_dirty();
+    }
+
+    /// Per user, not per instance: the standalone and every editor read the same file (PL-4).
+    fn save_language(&self, language: Language) -> Result<(), String> {
+        save_language_at(user_settings::user_file().as_deref(), language)
     }
 
     /// Zero until the host activates the plugin. Read live so the NAM stage's
@@ -819,6 +832,28 @@ mod tests {
         }
         fn set_state(&self, _state: PluginState) {}
         fn request_restart(&self) {}
+    }
+
+    /// RL-3l-b: the sheet's pick goes through RL-3l-a's module, keeping the file's other keys.
+    #[test]
+    fn a_language_save_writes_user_json_and_keeps_its_other_keys() {
+        let dir = ScratchDir::new("save-language");
+        let path = dir.path().join("rustortion").join("user.json");
+        let read = || -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
+        };
+        save_language_at(Some(&path), Language::ZhCn).unwrap();
+        assert_eq!(read(), serde_json::json!({ "language": "zh-CN" }));
+
+        std::fs::write(&path, br#"{"language":"zh-CN","zoom":1.25}"#).unwrap();
+        save_language_at(Some(&path), Language::English).unwrap();
+        assert_eq!(
+            read(),
+            serde_json::json!({ "language": "English", "zoom": 1.25 })
+        );
+
+        let err = save_language_at(None, Language::ZhCn).unwrap_err();
+        assert_eq!(err, "no per-user config folder");
     }
 
     #[test]

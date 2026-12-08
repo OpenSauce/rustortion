@@ -4,6 +4,8 @@ use rustortion_core::preset::InputFilterConfig;
 use rustortion_core::preset::stage_config::StageConfig;
 use rustortion_core::tuner::TunerInfo;
 
+use crate::i18n::Language;
+
 /// Capabilities of the current backend — controls which UI sections render.
 #[allow(clippy::struct_excessive_bools)]
 pub struct Capabilities {
@@ -89,6 +91,11 @@ pub trait ParamBackend: Send + Sync + 'static {
     fn set_input_filter(&self, filter: &InputFilterConfig);
     fn set_pitch_shift(&self, semitones: i32);
     fn set_oversampling(&self, factor: u32);
+    /// Saves the per-user language (the plugin's sheet). The standalone saves through its
+    /// Settings dialog instead, so the default writes nothing.
+    fn save_language(&self, _language: Language) -> Result<(), String> {
+        Ok(())
+    }
     fn set_preset_index(&self, _index: usize) {}
 
     fn sample_rate(&self) -> u32;
