@@ -601,6 +601,45 @@ pub fn stage_header<'a>(
     .into()
 }
 
+/// K-3 on a band that grows with a wrapped title (NU-1): the `NamPane` slots, `title` (the
+/// caller's, so it can dim and wrap its own way) in the title slot, every cell on the first line.
+pub fn nam_pane_header<'a>(
+    title: impl Into<Element<'a, Message>>,
+    idx: usize,
+    bypassed: bool,
+    (can_move_up, can_move_down): (bool, bool),
+) -> Element<'a, Message> {
+    // Only the title slot reads the theme, rate and dot; the caller draws the title.
+    let state = StageViewState {
+        is_collapsed: false,
+        can_move_up,
+        can_move_down,
+        bypassed,
+        theme: ColorTheme::DEFAULT,
+        engine_rate: 0,
+        gate_dot: None,
+    };
+    let mut title = Some(title.into());
+    let cells = header_slots(HeaderKind::NamPane)
+        .iter()
+        .map(|&slot| match slot {
+            HeaderSlot::Title => row![Space::new().width(SPACE_S), title.take()]
+                .width(Length::Fill)
+                .into(),
+            // ⏻ centred on the first line's 24 px, as ↑ ↓ × are.
+            HeaderSlot::Bypass => container(bypass_button(idx, bypassed))
+                .height(TARGET_CELL)
+                .align_y(Alignment::Center)
+                .into(),
+            _ => header_slot(slot, "", idx, &state),
+        });
+    container(row(cells).align_y(Alignment::Start))
+        .padding(header_padding())
+        .width(Length::Fill)
+        .style(theme::band_on_rail)
+        .into()
+}
+
 /// Rail, then the header's lead-in, so the collapse cell starts where every header's does.
 const fn header_padding() -> Padding {
     Padding {

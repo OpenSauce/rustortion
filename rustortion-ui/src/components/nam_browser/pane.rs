@@ -1,6 +1,6 @@
 //! The NAM tab's right pane: the selected NAM stage, drawn as a stage (rail + band, N-6 to N-9).
 
-use iced::widget::text::{LineHeight, Span, Wrapping};
+use iced::widget::text::{LineHeight, Span, Style as TextStyle, Wrapping};
 use iced::widget::{
     Row, Space, button, checkbox, column, container, rich_text, row, rule, scrollable, slider,
     span, stack, text, tooltip,
@@ -12,22 +12,23 @@ use rustortion_core::nam::{ModelInfo, registry};
 
 use super::look::{Look, text_body};
 use super::selection::{PaneState, nam_stage_indices};
-use super::status::{self, NamStatus};
+use super::status::{self, NamStatus, RateFix};
 use super::tree::leaf_label;
 use super::view::{LINE_HEIGHT, NamViewContext, format_khz};
 use crate::components::minimap::{BlockState, block_color, block_state, shown_label};
 use crate::components::status_slot::HintKey;
 use crate::components::widgets::common::{
-    HEADER_LEAD, SliderSpec, TEXT_BUTTON_PADDING, hint, icon_button, tip,
+    SliderSpec, TEXT_BUTTON_PADDING, hint, nam_pane_header, tip,
 };
-use crate::font::{HEAD_FONT, Icon, icon};
+use crate::font::HEAD_FONT;
+use crate::i18n::fill;
 use crate::messages::{Message, NamTabMessage};
 use crate::stages::nam::{INPUT_GAIN, MIX, OUTPUT_GAIN};
-use crate::stages::{NamMessage, StageConfig, StageMessage};
+use crate::stages::{NamMessage, StageConfig, StageMessage, stage_type_label};
 use crate::theme::{
-    self, BODY_INSET, HAIRLINE, HEADER_HEIGHT, ICON_CELL, ICON_FONT_SIZE, PANE_LABEL_COLUMN,
-    Palette, RAIL_GAP, RAIL_WIDTH, ROW_GAP, ROW_HEIGHT, SLIDER_HEIGHT, SPACE_L, SPACE_M, SPACE_S,
-    SPACE_XS, SPACE_XXS, TAB_UNDERLINE, TYPE_BODY, TYPE_META, TYPE_TITLE, VALUE_COLUMN,
+    self, BODY_INSET, HAIRLINE, HEADER_HEIGHT, PANE_LABEL_COLUMN, Palette, RAIL_GAP, RAIL_WIDTH,
+    ROW_GAP, ROW_HEIGHT, SLIDER_HEIGHT, SPACE_L, SPACE_M, SPACE_S, SPACE_XS, SPACE_XXS,
+    TAB_UNDERLINE, TARGET_CELL, TYPE_BODY, TYPE_HEAD, TYPE_META, TYPE_TITLE, VALUE_COLUMN,
 };
 use crate::tr;
 
@@ -35,8 +36,12 @@ use crate::tr;
 const BODY_TOP: f32 = SPACE_XS;
 /// Detail rows: 11 px on a 16 px pitch (N-7).
 const DETAIL_LINE: f32 = 16.0;
-/// Vertical padding that puts a one-line title or cab line on the 22 px icon cell.
-const LINE_PAD_Y: f32 = (ICON_CELL - TYPE_BODY * LINE_HEIGHT) / 2.0;
+/// Puts a title line on the header's 24 px cell: one line is 24 px, two are 42 (NU-1).
+const TITLE_PAD_Y: f32 = (TARGET_CELL - TYPE_HEAD * LINE_HEIGHT) / 2.0;
+/// Puts the `BYPASSED` tag on the title's first-line cell.
+const TAG_PAD_Y: f32 = (TARGET_CELL - TYPE_META * LINE_HEIGHT) / 2.0;
+/// The tag to ↑ (NU-1).
+const TAG_GAP: f32 = 8.0;
 /// The stage pane's scrollable, under the switcher (PN-2).
 pub const STAGE_SCROLL_ID: &str = "nam-stage-pane";
 /// Space above a switcher word's text (SW-2).
@@ -113,19 +118,23 @@ fn stage_unit<'a>(ctx: &NamViewContext<'a>, pane: &PaneState) -> Option<Element<
     }
     if let Some((words, rate)) = notice(status::of_config(cfg, ctx.engine_sample_rate())) {
         groups.push(match rate {
-            Some(native) => rate_notice(
-                words,
-                native,
-                ctx.device_sample_rate,
-                ctx.oversampling,
-                look,
-            ),
-            None => inset(
-                text(words).style(look.text(theme::text_warning)),
-                BODY_INSET,
-            ),
+            Some(native) => rate_notice(words, native, ctx, look),
+            None => missing_notice(words, key.unwrap_or_default(), look),
         });
     }
+    let edges = ChainEdges {
+        input_filters_on: ctx.input_filters_on,
+        pitch_semitones: ctx.pitch_semitones,
+        cab_ir_on: !ctx.ir_bypassed && ctx.ir_selected,
+    };
+    groups.push(inset(
+        text(neighbours_line(ctx.stages, idx, edges))
+            .size(TYPE_META)
+            .style(look.text(theme::text_meta))
+            .wrapping(Wrapping::WordOrGlyph),
+        BODY_INSET,
+    ));
+    // RL-4c moves this into the Cabinet IR unit (NU-3).
     groups.push(cab_line(info.as_deref(), ctx.ir_bypassed, look));
     groups.push(gain_sliders(idx, cfg, look));
     groups.push(normalize_row(
@@ -145,9 +154,15 @@ fn stage_unit<'a>(ctx: &NamViewContext<'a>, pane: &PaneState) -> Option<Element<
         bottom: 0.0,
         left: RAIL_GAP,
     });
+    let header = nam_pane_header(
+        header_title(title, bypassed, look),
+        idx,
+        bypassed,
+        move_bounds(ctx.stages, idx),
+    );
     Some(with_rail(
         bypassed,
-        column![stage_header(idx, title, bypassed, look), body].width(Length::Fill),
+        column![header, body].width(Length::Fill),
     ))
 }
 
@@ -165,87 +180,126 @@ fn with_rail<'a>(bypassed: bool, content: impl Into<Element<'a, Message>>) -> El
     row![rail, content.into()].height(Length::Shrink).into()
 }
 
-/// [⏻] model name (13 px SemiBold, wraps) [BYPASSED] … [×] on the band; no collapse and no
-/// ↑ ↓ (N-6). Only the name dims when bypassed; the glyphs keep full contrast.
-fn stage_header<'a>(idx: usize, title: String, bypassed: bool, look: Look) -> Element<'a, Message> {
-    let power_style = if bypassed {
-        theme::bypass_off_button
-    } else {
-        theme::bypass_on_button
-    };
-    let power = tip(
-        button(
-            icon(Icon::Power)
-                .size(ICON_FONT_SIZE)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center),
-        )
-        .width(ICON_CELL)
-        .height(ICON_CELL)
-        .padding(0)
-        .style(power_style)
-        .on_press(Message::ToggleStageBypass(idx)),
-        tr!(stage_bypass_tooltip),
-        tooltip::Position::Bottom,
-    );
-
-    let mut title_row = row![
+/// The header's title slot (NU-1): the model name, wrapping, then `BYPASSED` 8 px before ↑.
+/// Only the name dims when bypassed; the shared slots keep the glyphs at full contrast.
+fn header_title<'a>(title: String, bypassed: bool, look: Look) -> Element<'a, Message> {
+    let name = container(
         text(title)
-            .size(theme::TYPE_HEAD)
+            .size(TYPE_HEAD)
             .font(HEAD_FONT)
             .style(look.text(theme::text_title))
-            .wrapping(Wrapping::WordOrGlyph)
-    ]
-    .spacing(SPACE_M);
-    if let Some(tag) = bypassed_tag(bypassed) {
-        title_row = title_row.push(
-            container(
-                text(tag)
-                    .size(TYPE_META)
-                    .style(theme::text_meta)
-                    .wrapping(Wrapping::None),
-            )
-            // Centred on the title's first line.
-            .padding(Padding {
-                top: (TYPE_BODY - TYPE_META) * LINE_HEIGHT / 2.0,
-                ..Padding::ZERO
-            }),
-        );
-    }
-
-    let cells_y = (HEADER_HEIGHT - ICON_CELL) / 2.0;
-    container(
-        row![
-            power,
-            Space::new().width(SPACE_S),
-            container(title_row)
-                .width(Length::Fill)
-                .padding([LINE_PAD_Y, 0.0]),
-            tip(
-                icon_button("×", Some(Message::RemoveStage(idx)), theme::remove_button),
-                tr!(nam_remove_stage_tip),
-                tooltip::Position::Bottom,
-            ),
-        ]
-        .align_y(Alignment::Start),
+            .wrapping(Wrapping::WordOrGlyph),
     )
-    // ⏻ on the stage header grid; × flush with the band's right edge.
-    .padding(Padding {
-        top: cells_y,
-        right: 0.0,
-        bottom: cells_y,
-        left: HEADER_LEAD - RAIL_WIDTH,
-    })
     .width(Length::Fill)
-    .style(theme::band_on_rail)
-    .into()
+    .padding([TITLE_PAD_Y, 0.0]);
+    let tag = bypassed_tag(bypassed).map(|tag| {
+        container(
+            text(tag)
+                .size(TYPE_META)
+                .style(theme::text_meta)
+                .wrapping(Wrapping::None),
+        )
+        // Centred on the first line's cell.
+        .padding(Padding {
+            top: TAG_PAD_Y,
+            right: TAG_GAP,
+            ..Padding::ZERO
+        })
+    });
+    row![name, tag].spacing(SPACE_M).into()
 }
 
 /// The "BYPASSED" tag after a bypassed stage's name, so bypass is not colour alone.
 fn bypassed_tag(bypassed: bool) -> Option<String> {
     bypassed.then(|| tr!(bypassed).to_uppercase())
+}
+
+/// ↑ / ↓ enabled: a stage of the same section before / after this one, the cards' rule and
+/// the move handler's (NU-2).
+pub(super) fn move_bounds(stages: &[StageConfig], idx: usize) -> (bool, bool) {
+    let Some(category) = stages.get(idx).map(StageConfig::category) else {
+        return (false, false);
+    };
+    let same = |s: &StageConfig| s.category() == category;
+    (
+        stages[..idx].iter().any(same),
+        stages[idx + 1..].iter().any(same),
+    )
+}
+
+/// What sits around the chain beyond its stages, for the neighbours line's ends (NU-4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ChainEdges {
+    pub input_filters_on: bool,
+    pub pitch_semitones: i32,
+    /// The IR is on and one is chosen: the last stage feeds the cab.
+    pub cab_ir_on: bool,
+}
+
+/// The stages before and after `idx` as `<stage name> <n>`, or the chain's edge (NU-4).
+pub(super) fn neighbours(
+    stages: &[StageConfig],
+    idx: usize,
+    edges: ChainEdges,
+) -> (String, String) {
+    let stage = |i: usize| {
+        stages.get(i).map(|s| {
+            let name = format!("{} {}", stage_type_label(&s.stage_type()), i + 1);
+            if s.bypassed() {
+                format!("{name} ({})", tr!(bypassed))
+            } else {
+                name
+            }
+        })
+    };
+    // Signal order: Input → Pitch Shift → Input Filters → the chain → Cab IR → Output.
+    let prev = idx.checked_sub(1).and_then(stage).unwrap_or_else(|| {
+        if edges.input_filters_on {
+            tr!(input_filters)
+        } else if edges.pitch_semitones != 0 {
+            tr!(pitch_shift)
+        } else {
+            tr!(nam_edge_input)
+        }
+        .to_owned()
+    });
+    let next = stage(idx + 1).unwrap_or_else(|| {
+        if edges.cab_ir_on {
+            tr!(nam_edge_cab)
+        } else {
+            tr!(nam_edge_output)
+        }
+        .to_owned()
+    });
+    (prev, next)
+}
+
+/// `After: <prev> · Before: <next>` (NU-4).
+fn neighbours_line(stages: &[StageConfig], idx: usize, edges: ChainEdges) -> String {
+    let (prev, next) = neighbours(stages, idx, edges);
+    format!("{}: {prev} · {}: {next}", tr!(nam_after), tr!(nam_before))
+}
+
+/// Where a missing model's file is expected: its stored key under the models folder (NU-7).
+fn missing_line(key: &str) -> String {
+    fill(tr!(nam_model_not_in_folder), &[&format!("{key}.nam")])
+}
+
+/// `Model not found`, then where the file should be (NU-7).
+fn missing_notice<'a>(words: &'static str, key: &str, look: Look) -> Element<'a, Message> {
+    inset(
+        column![
+            text(words)
+                .style(look.text(theme::text_warning))
+                .wrapping(Wrapping::WordOrGlyph),
+            text(missing_line(key))
+                .size(TYPE_META)
+                .style(look.text(text_body))
+                .wrapping(Wrapping::WordOrGlyph),
+        ]
+        .spacing(SPACE_XXS),
+        BODY_INSET,
+    )
 }
 
 /// Body content ending `right` px inside the band's right edge.
@@ -540,15 +594,51 @@ pub(super) fn notice(status: NamStatus) -> Option<(&'static str, Option<u32>)> {
     }
 }
 
-/// The engine passes a mismatched model through dry (no resampling): say so, with both
-/// rates and the setting that would make it run. Text only, no tinted box (N-8).
+/// The engine passes a mismatched model through dry (no resampling): four lines, the title
+/// with `Open Settings` when Settings holds the fix (RM-1, RM-3). Text only, no tinted box.
 fn rate_notice<'a>(
     title: &'static str,
     native: u32,
-    device_rate: u32,
-    oversampling: u32,
+    ctx: &NamViewContext<'a>,
     look: Look,
 ) -> Element<'a, Message> {
+    let fix = status::rate_fix(native, ctx.device_sample_rate, ctx.oversampling);
+    let small = |s: String| text(s).size(TYPE_META).wrapping(Wrapping::WordOrGlyph);
+    let line = |s: String, style: fn(&iced::Theme) -> TextStyle| {
+        inset(small(s).style(look.text(style)), BODY_INSET)
+    };
+    let title = text(title)
+        .style(look.text(theme::text_warning))
+        .wrapping(Wrapping::WordOrGlyph)
+        .width(Length::Fill);
+    let first = if names_settings(fix, ctx.host_owns_rate) {
+        // No vertical padding, so the lines stay 2 px apart; the word's box overhangs sideways.
+        let open = button(text(tr!(open_settings)).wrapping(Wrapping::None))
+            .padding([0.0, TEXT_BUTTON_PADDING[1]])
+            .style(look.widget(theme::text_button))
+            .on_press(ctx.open_settings.clone());
+        inset(
+            row![title, open].spacing(SPACE_M).align_y(Alignment::Start),
+            BODY_INSET - TEXT_BUTTON_PADDING[1],
+        )
+    } else {
+        inset(title, BODY_INSET)
+    };
+    column![
+        first,
+        line(
+            rates_line(native, ctx.device_sample_rate, ctx.oversampling),
+            text_body
+        ),
+        line(tr!(nam_rate_mismatch_explain).to_owned(), theme::text_meta),
+        line(fix_sentence(fix, native, ctx.host_owns_rate), text_body),
+    ]
+    .spacing(SPACE_XXS)
+    .into()
+}
+
+/// `Model: 44.1 kHz · Engine: 48 kHz`; with oversampling on, `96 kHz (48 kHz × 2)` (RM-1).
+fn rates_line(native: u32, device_rate: u32, oversampling: u32) -> String {
     let engine = if oversampling > 1 {
         format!(
             "{} ({} × {oversampling})",
@@ -558,36 +648,30 @@ fn rate_notice<'a>(
     } else {
         format_khz(device_rate)
     };
-    let small = |s: String| text(s).size(TYPE_META).wrapping(Wrapping::WordOrGlyph);
-    inset(
-        column![
-            text(title)
-                .style(look.text(theme::text_warning))
-                .wrapping(Wrapping::WordOrGlyph),
-            small(format!("{}: {}", tr!(nam_rate_model), format_khz(native)))
-                .style(look.text(text_body)),
-            small(format!("{}: {engine}", tr!(nam_rate_engine))).style(look.text(text_body)),
-            small(tr!(nam_rate_mismatch_explain).to_owned()).style(look.text(theme::text_meta)),
-            small(rate_fix(native, device_rate, oversampling)).style(look.text(text_body)),
-        ]
-        .spacing(SPACE_XXS),
-        BODY_INSET,
+    format!(
+        "{}: {} · {}: {engine}",
+        tr!(nam_rate_model),
+        format_khz(native),
+        tr!(nam_rate_engine)
     )
 }
 
-/// The settings change that makes `native` the engine rate.
-fn rate_fix(native: u32, device_rate: u32, oversampling: u32) -> String {
-    let device = format!("{} {}", tr!(nam_rate_fix_device), format_khz(native));
-    let fix = match (oversampling > 1, native.abs_diff(device_rate) <= 1) {
-        (true, true) => tr!(nam_rate_fix_oversampling).to_owned(),
-        (true, false) => format!(
-            "{device}{}{}",
-            tr!(nam_rate_fix_and),
-            tr!(nam_rate_fix_oversampling)
-        ),
-        (false, _) => device,
-    };
-    format!("{}{fix}", tr!(nam_rate_fix_prefix))
+/// The fix in one whole sentence per case and host, never assembled (ZH word order, RM-2).
+fn fix_sentence(fix: RateFix, native: u32, host_owns_rate: bool) -> String {
+    let rate = format_khz(native);
+    match (fix, host_owns_rate) {
+        (RateFix::Oversampling(k), _) => fill(tr!(nam_rate_fix_os), &[&k.to_string()]),
+        (RateFix::Rate, false) => fill(tr!(nam_rate_fix_rate), &[&rate]),
+        (RateFix::Rate, true) => fill(tr!(nam_rate_fix_host_rate), &[&rate]),
+        (RateFix::Both, false) => fill(tr!(nam_rate_fix_both), &[&rate]),
+        (RateFix::Both, true) => fill(tr!(nam_rate_fix_host_both), &[&rate]),
+    }
+}
+
+/// `Open Settings` is drawn whenever the sentence names Settings: all but the plugin's
+/// rate-only case, which nothing in this window can fix (RM-3).
+const fn names_settings(fix: RateFix, host_owns_rate: bool) -> bool {
+    !(host_owns_rate && matches!(fix, RateFix::Rate))
 }
 
 /// The hint under "No model loaded": where to click, or why a click would do nothing.
@@ -784,6 +868,9 @@ fn switcher<'a>(ctx: &NamViewContext<'a>, selected: Option<usize>) -> Element<'a
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::components::widgets::common::HEADER_LEAD;
+    use crate::stages::StageType;
+    use crate::theme::{ICON_CELL, REMOVE_GAP};
 
     fn english() {
         crate::i18n::set_language(crate::i18n::Language::English);
@@ -813,19 +900,149 @@ mod tests {
         let power_start = 373.0 + HEADER_LEAD;
         assert!((power_start - 377.0).abs() < f32::EPSILON);
         assert!((power_start + ICON_CELL + SPACE_S - 405.0).abs() < f32::EPSILON);
+        // NU-1: ↑ ↓ 8 px × in 24 px cells, flush with the band edge: ↑ from 700, × from 756.
+        let remove_start = 780.0 - TARGET_CELL;
+        let up_start = remove_start - REMOVE_GAP - TARGET_CELL - TARGET_CELL;
+        assert!((up_start - 700.0).abs() < f32::EPSILON);
+        assert!((remove_start - 756.0).abs() < f32::EPSILON);
     }
 
     #[test]
-    fn the_cab_word_ends_on_the_value_edge() {
-        // N-7: `Bypass IR` ends on 773 at 800; its padding overhangs into the inset.
+    fn the_cab_word_and_open_settings_end_on_the_value_edge() {
+        // N-7, RM-1: `Bypass IR` and `Open Settings` end on 773 at 800; their padding
+        // overhangs into the inset.
         let word_end = 780.0 - (BODY_INSET - TEXT_BUTTON_PADDING[1]) - TEXT_BUTTON_PADDING[1];
         assert!((word_end - 773.0).abs() < f32::EPSILON);
     }
 
     #[test]
-    fn one_line_titles_and_cab_lines_fill_the_icon_cell() {
-        assert!((2.0f32.mul_add(LINE_PAD_Y, TYPE_BODY * LINE_HEIGHT) - ICON_CELL).abs() < 1e-4);
-        const { assert!(HEADER_HEIGHT >= ICON_CELL) };
+    fn the_header_band_is_24_px_on_one_title_line_and_42_on_two() {
+        // NU-1: the band grows from 24 to 42 px with a wrapped title.
+        let band = |lines: f32| (TYPE_HEAD * LINE_HEIGHT).mul_add(lines, 2.0 * TITLE_PAD_Y);
+        assert!((band(1.0) - 24.0).abs() < 1e-4);
+        assert!((band(2.0).round() - 42.0).abs() < f32::EPSILON);
+        assert!((2.0f32.mul_add(TAG_PAD_Y, TYPE_META * LINE_HEIGHT) - 24.0).abs() < 1e-4);
+        assert!((TAG_GAP - 8.0).abs() < f32::EPSILON);
+    }
+
+    fn nam_at(model: &str, bypassed: bool) -> StageConfig {
+        StageConfig::Nam(NamConfig {
+            model_name: Some(model.to_owned()),
+            bypassed,
+            ..NamConfig::default()
+        })
+    }
+
+    fn of(kind: StageType, bypassed: bool) -> StageConfig {
+        let mut stage = StageConfig::from(kind);
+        if bypassed {
+            stage.set_bypassed(true);
+        }
+        stage
+    }
+
+    const EDGES_OFF: ChainEdges = ChainEdges {
+        input_filters_on: false,
+        pitch_semitones: 0,
+        cab_ir_on: false,
+    };
+
+    #[test]
+    fn the_first_stage_comes_after_filters_then_pitch_then_input() {
+        // NU-4: Input → Pitch Shift → Input Filters → the chain.
+        english();
+        let chain = [nam_at("A/B", false), of(StageType::Eq, false)];
+        let prev = |edges| neighbours(&chain, 0, edges).0;
+        let pitch = ChainEdges {
+            pitch_semitones: -2,
+            ..EDGES_OFF
+        };
+        let filters = ChainEdges {
+            input_filters_on: true,
+            ..pitch
+        };
+        assert_eq!(prev(filters), "Input Filters");
+        assert_eq!(prev(pitch), "Pitch Shift");
+        assert_eq!(prev(EDGES_OFF), "Input");
+    }
+
+    #[test]
+    fn the_last_stage_comes_before_the_cab_only_when_it_plays() {
+        // NU-4: `Cab IR` when the IR is on and one is chosen, else `Output`.
+        english();
+        let chain = [of(StageType::NoiseGate, false), nam_at("A/B", false)];
+        let on = ChainEdges {
+            cab_ir_on: true,
+            ..EDGES_OFF
+        };
+        assert_eq!(neighbours(&chain, 1, on).1, "Cab IR");
+        assert_eq!(neighbours(&chain, 1, EDGES_OFF).1, "Output");
+        // The IR state reaches the line as one fact: on and chosen.
+        let edges = |ir_bypassed: bool, ir_selected: bool| ChainEdges {
+            cab_ir_on: !ir_bypassed && ir_selected,
+            ..EDGES_OFF
+        };
+        assert_eq!(neighbours(&chain, 1, edges(true, true)).1, "Output");
+        assert_eq!(neighbours(&chain, 1, edges(false, false)).1, "Output");
+        assert_eq!(neighbours(&chain, 1, edges(false, true)).1, "Cab IR");
+    }
+
+    #[test]
+    fn the_neighbours_line_names_stages_by_chain_place() {
+        // NU-4 (nam-800x600.png): `After: Noise Gate 1 · Before: Graphic EQ 3`; a bypassed
+        // neighbour is followed by ` (Bypassed)`; a NAM neighbour reads `NAM n`.
+        english();
+        let chain = [
+            of(StageType::NoiseGate, false),
+            nam_at("A/B", false),
+            of(StageType::Eq, false),
+        ];
+        assert_eq!(
+            neighbours_line(&chain, 1, EDGES_OFF),
+            "After: Noise Gate 1 · Before: Graphic EQ 3"
+        );
+        let chain = [
+            nam_at("A/B", false),
+            nam_at("A/C", false),
+            of(StageType::Delay, true),
+        ];
+        assert_eq!(
+            neighbours(&chain, 1, EDGES_OFF),
+            ("NAM 1".to_owned(), "Delay 3 (Bypassed)".to_owned())
+        );
+        let chain = [nam_at("A/B", true), nam_at("A/C", false)];
+        assert_eq!(neighbours(&chain, 1, EDGES_OFF).0, "NAM 1 (Bypassed)");
+    }
+
+    #[test]
+    fn up_and_down_follow_the_cards_rule_in_the_amp_section() {
+        // NU-2: off at the Amp section's first / last place; effects do not count.
+        let amp = || of(StageType::Preamp, false);
+        let fx = || of(StageType::Delay, false);
+        let nam = || nam_at("A/B", false);
+        assert_eq!(
+            move_bounds(&[nam(), amp(), fx()], 0),
+            (false, true),
+            "first"
+        );
+        assert_eq!(move_bounds(&[amp(), nam(), fx()], 1), (true, false), "last");
+        assert_eq!(move_bounds(&[fx(), nam(), fx()], 1), (false, false), "only");
+        assert_eq!(
+            move_bounds(&[amp(), nam(), amp()], 1),
+            (true, true),
+            "middle"
+        );
+        assert_eq!(move_bounds(&[nam()], 3), (false, false), "out of range");
+    }
+
+    #[test]
+    fn a_missing_model_says_where_its_file_is_expected() {
+        // NU-7: the stored key under the models folder, with `.nam`.
+        english();
+        assert_eq!(
+            missing_line("EVH 5150III Stealth/Red Mesa OS"),
+            "EVH 5150III Stealth/Red Mesa OS.nam is not in the models folder."
+        );
     }
 
     #[test]
@@ -1005,18 +1222,69 @@ mod tests {
     }
 
     #[test]
-    fn rate_fix_names_the_setting_that_is_off() {
-        let fix = |n, d, o| rate_fix(n, d, o);
-        // Oversampling alone pushed a matching device past the model's rate.
-        assert!(fix(48_000, 48_000, 2).contains(tr!(nam_rate_fix_oversampling)));
-        assert!(!fix(48_000, 48_000, 2).contains(tr!(nam_rate_fix_device)));
-        // No oversampling: only the device rate is wrong.
-        let device_only = fix(44_100, 48_000, 1);
-        assert!(device_only.contains("44.1 kHz"));
-        assert!(!device_only.contains(tr!(nam_rate_fix_oversampling)));
-        // Both are wrong.
-        let both = fix(44_100, 48_000, 2);
-        assert!(both.contains("44.1 kHz") && both.contains(tr!(nam_rate_fix_oversampling)));
+    fn the_fix_sentence_fits_the_host_and_open_settings_only_when_it_names_settings() {
+        // RM-2's table, word for word; RM-3: no `Open Settings` only for plugin + rate.
+        english();
+        for (fix, host_owns_rate, sentence, open) in [
+            (
+                RateFix::Oversampling(2),
+                false,
+                "To use it: set Oversampling to 2× in Settings.",
+                true,
+            ),
+            (
+                RateFix::Oversampling(1),
+                true,
+                "To use it: set Oversampling to 1× in Settings.",
+                true,
+            ),
+            (
+                RateFix::Rate,
+                false,
+                "To use it: set Sample Rate to 44.1 kHz in Settings (needs a restart).",
+                true,
+            ),
+            (
+                RateFix::Rate,
+                true,
+                "To use it: set your host's sample rate to 44.1 kHz.",
+                false,
+            ),
+            (
+                RateFix::Both,
+                false,
+                "To use it: set Sample Rate to 44.1 kHz (needs a restart) and Oversampling to 1× in Settings.",
+                true,
+            ),
+            (
+                RateFix::Both,
+                true,
+                "To use it: set your host's sample rate to 44.1 kHz, and Oversampling to 1× in Settings.",
+                true,
+            ),
+        ] {
+            let case = format!("{fix:?}, plugin {host_owns_rate}");
+            assert_eq!(
+                fix_sentence(fix, 44_100, host_owns_rate),
+                sentence,
+                "{case}"
+            );
+            assert_eq!(names_settings(fix, host_owns_rate), open, "{case}");
+        }
+    }
+
+    #[test]
+    fn the_rates_line_is_one_line_with_the_oversampled_engine_spelt_out() {
+        // RM-1 line 2.
+        english();
+        assert_eq!(
+            rates_line(44_100, 48_000, 1),
+            "Model: 44.1 kHz · Engine: 48 kHz"
+        );
+        assert_eq!(
+            rates_line(44_100, 48_000, 2),
+            "Model: 44.1 kHz · Engine: 96 kHz (48 kHz × 2)"
+        );
     }
 
     #[test]

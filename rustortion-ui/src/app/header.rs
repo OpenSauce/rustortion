@@ -14,12 +14,16 @@ use crate::tr;
 impl<B: ParamBackend> SharedApp<B> {
     /// The ⚙ at the end of the bar: Settings in the standalone, the sheet in the plugin (TB-6).
     pub(super) fn settings_glyph(&self) -> Element<'static, Message> {
-        let message = if self.backend.capabilities().has_settings_dialog {
+        settings_sheet::glyph(self.open_settings_message())
+    }
+
+    /// What opens this host's settings: the standalone's dialog or the plugin's sheet.
+    pub(super) fn open_settings_message(&self) -> Message {
+        if self.backend.capabilities().has_settings_dialog {
             Message::Settings(SettingsMessage::Open)
         } else {
             Message::OpenSettingsSheet
-        };
-        settings_sheet::glyph(message)
+        }
     }
 
     /// Row 1, the preset bar: the bar's left group, the row's one Fill, then the tail:

@@ -4,6 +4,7 @@
 use rustortion_core::amp::stages::nam::NamConfig;
 use rustortion_core::nam::registry;
 
+use crate::components::dialogs::settings::OVERSAMPLING_FACTORS;
 use crate::tr;
 
 /// A NAM stage's health, whether or not it is bypassed (callers apply bypass themselves).
@@ -74,6 +75,30 @@ pub fn registry_rate(key: &str) -> Option<u32> {
 /// [`nam_status`] against the registry: what every caller in the app asks.
 pub fn of_config(cfg: &NamConfig, engine_hz: u32) -> NamStatus {
     nam_status(cfg.model_name.as_deref(), engine_hz, &registry_rate)
+}
+
+/// The one change that makes the engine run at a mismatched model's rate (RM-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateFix {
+    /// The device rate × this factor is the model's rate: oversampling alone fixes it.
+    Oversampling(u32),
+    /// No oversampling and no factor fits: the device rate must change.
+    Rate,
+    /// Oversampling is on and no factor fits: the rate must change and oversampling go to 1×.
+    Both,
+}
+
+/// What would make `device_hz × oversampling` the model's rate; 1 Hz is rounding, as in
+/// [`model_status`].
+pub fn rate_fix(model_hz: u32, device_hz: u32, oversampling: u32) -> RateFix {
+    let factor = OVERSAMPLING_FACTORS
+        .into_iter()
+        .find(|&k| k != oversampling && model_hz.abs_diff(device_hz.saturating_mul(k)) <= 1);
+    match factor {
+        Some(k) => RateFix::Oversampling(k),
+        None if oversampling == 1 => RateFix::Rate,
+        None => RateFix::Both,
+    }
 }
 
 /// The SG-13 table, shared by every caller's agreement test.
@@ -179,6 +204,34 @@ mod tests {
             model_status(Some(48_000), 96_000),
             NamStatus::RateMismatch { model_hz: 48_000 }
         );
+    }
+
+    #[test]
+    fn the_fix_is_oversampling_when_a_factor_fits_else_the_rate() {
+        // RM-2: (model, device, oversampling) → the change that makes them meet.
+        for (model, device, os, want) in [
+            (48_000, 48_000, 2, RateFix::Oversampling(1)),
+            (96_000, 48_000, 1, RateFix::Oversampling(2)),
+            (96_000, 48_000, 4, RateFix::Oversampling(2)),
+            (44_100, 48_000, 1, RateFix::Rate),
+            (44_100, 48_000, 2, RateFix::Both),
+            (88_200, 44_100, 4, RateFix::Oversampling(2)),
+            (48_001, 48_000, 2, RateFix::Oversampling(1)),
+        ] {
+            assert_eq!(
+                rate_fix(model, device, os),
+                want,
+                "{model} / {device} × {os}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_engine_rate_has_no_notice() {
+        // RM-4: before the host activates the rate is 0 and nothing mismatches.
+        let status = model_status(Some(44_100), 0);
+        assert_eq!(status, NamStatus::Ready);
+        assert_eq!(super::super::pane::notice(status), None);
     }
 
     #[test]

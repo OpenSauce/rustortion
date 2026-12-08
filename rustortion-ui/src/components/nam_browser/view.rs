@@ -42,6 +42,7 @@ const FIELD_PAD_Y: f32 = (FIELD_HEIGHT - TYPE_BODY * LINE_HEIGHT) / 2.0;
 /// Gap between a model's name and its rate (the mockup's 8 px).
 const RATE_GAP: f32 = 8.0;
 
+#[allow(clippy::struct_excessive_bools)]
 pub struct NamViewContext<'a> {
     pub stages: &'a [StageConfig],
     pub device_sample_rate: u32,
@@ -50,6 +51,16 @@ pub struct NamViewContext<'a> {
     pub ir_bypassed: bool,
     /// The chain is at `DEFAULT_CHAIN_CAPACITY`.
     pub chain_full: bool,
+    // RL-4b: what the stage unit's neighbours line and rate notice say (NU-4, RM-2, RM-3).
+    /// HP or LP is on: the first stage comes after Input Filters.
+    pub input_filters_on: bool,
+    pub pitch_semitones: i32,
+    /// An IR is chosen (not `NoneSelected`).
+    pub ir_selected: bool,
+    /// What ⚙ sends in this host: the rate notice's `Open Settings`.
+    pub open_settings: Message,
+    /// The plugin: the host owns the sample rate, so the fix names the host, not Settings.
+    pub host_owns_rate: bool,
 }
 
 impl NamViewContext<'_> {
