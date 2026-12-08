@@ -709,6 +709,13 @@ pub fn slider(theme: &Theme, status: widget::slider::Status) -> widget::slider::
     }
 }
 
+/// A bipolar slider (the level trims): no fill, since a fill from the left would lie (SG-6).
+pub fn slider_bipolar(theme: &Theme, status: widget::slider::Status) -> widget::slider::Style {
+    let mut style = slider(theme, status);
+    style.rail.backgrounds.0 = style.rail.backgrounds.1;
+    style
+}
+
 pub fn checkbox(theme: &Theme, status: widget::checkbox::Status) -> widget::checkbox::Style {
     let p = Palette::of(theme);
     let (checked, hovered, disabled) = match status {
@@ -807,6 +814,25 @@ pub fn meter_tick(theme: &Theme) -> rule::Style {
     solid_rule(Palette::of(theme).meta)
 }
 
+/// A latched level meter: a 1 px raised outline while the pointer is on it (SG-5).
+pub fn meter_outline(theme: &Theme, status: button::Status) -> button::Style {
+    let p = Palette::of(theme);
+    let width = match status {
+        button::Status::Hovered | button::Status::Pressed => HAIRLINE,
+        button::Status::Active | button::Status::Disabled => 0.0,
+    };
+    button::Style {
+        background: None,
+        text_color: p.text,
+        border: Border {
+            color: p.raised,
+            width,
+            radius: 0.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
 // ── Containers ──────────────────────────────────────────────────────────────
 
 /// A stage's rail: the accent while the stage is on.
@@ -839,6 +865,14 @@ pub fn band_on_rail(theme: &Theme) -> container::Style {
 /// A meter's or bar's empty track.
 pub fn track(theme: &Theme) -> container::Style {
     container::Style::default().background(Palette::of(theme).field)
+}
+
+/// A level's clip mark: the field colour at rest, red once latched (SG-3, SG-5).
+pub fn clip_mark(latched: bool) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        let p = Palette::of(theme);
+        container::Style::default().background(if latched { p.danger } else { p.field })
+    }
 }
 
 /// Tooltips, dialogs and other boxes that sit on the window.

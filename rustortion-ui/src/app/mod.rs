@@ -14,9 +14,10 @@ use std::collections::HashMap;
 use iced::widget::column;
 use iced::{Element, Subscription, Task, keyboard, time, time::Duration};
 
-use crate::backend::{ExternalEvent, ParamBackend};
+use crate::backend::{ExternalEvent, ParamBackend, Trim};
 use crate::components::dialogs::tuner::TunerSheet;
 use crate::components::ir_cabinet_control::IrCabinetControl;
+use crate::components::level_block;
 use crate::components::nam_browser::NamBrowser;
 use crate::components::nam_browser::selection::ChainEdit;
 use crate::components::peak_meter::PeakMeterDisplay;
@@ -31,7 +32,8 @@ use crate::handlers::preset::PresetHandler;
 use crate::history::{self, Group, HistoryHandle, Snapshot};
 use crate::i18n::fill;
 use crate::messages::{
-    Message, NamTabMessage, PresetMessage, StatusMessage, StoreOp, StoreOutcome, TunerMessage,
+    LevelsMessage, Message, NamTabMessage, PresetMessage, StatusMessage, StoreOp, StoreOutcome,
+    TunerMessage,
 };
 use crate::stages::{ParamUpdate, StageCategory, StageConfig, StageType, apply_stage_config};
 use crate::tabs::{Tab, tab_for_stage};
@@ -45,7 +47,6 @@ use layout::{content_column, on_list_edge, on_word_edge};
 use rustortion_core::preset::{InputFilterConfig, Preset};
 
 const REBUILD_INTERVAL: Duration = Duration::from_millis(100);
-const PEAK_METER_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// How often the shared preset folder is checked for changes made elsewhere (PS-4).
 const PRESET_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// A write still out after this says `Saving...` (TB-5a); `every` first fires one interval in.
@@ -343,16 +344,8 @@ impl<B: ParamBackend> SharedApp<B> {
             Message::KeyPressed(key, modifiers) => {
                 return self.handle_key_pressed(&key, modifiers);
             }
-            Message::PeakMeterUpdate => {
-                if let Some(ExternalEvent::PeakMeterUpdate {
-                    info,
-                    xrun_count,
-                    cpu_load,
-                }) = self.backend.get_peak_meter_info()
-                {
-                    self.peak_meter_display.update(info, xrun_count, cpu_load);
-                }
-            }
+            Message::PeakMeterUpdate => self.poll_levels(),
+            Message::Levels(msg) => self.update_levels(msg),
             Message::StageMeterPoll(now) => self.poll_stage_meters(now),
             Message::ThemeChanged(theme) => self.theme = theme,
             // Only a shell without a Settings dialog has the ⚙ that opens the sheet.
@@ -672,6 +665,77 @@ impl<B: ParamBackend> SharedApp<B> {
 
     // -- Gate dots (NG-4) ------------------------------------------------------
 
+    /// One meter poll: both peaks, xruns and CPU. A peak reaching 0 dB latches its block's
+    /// clip mark and posts the sticky warning once (SG-5).
+    fn poll_levels(&mut self) {
+        let out = match self.backend.get_peak_meter_info() {
+            Some(ExternalEvent::PeakMeterUpdate {
+                info,
+                xrun_count,
+                cpu_load,
+            }) => Some((info, xrun_count, cpu_load)),
+            _ => None,
+        };
+        let input = self.backend.get_input_peak_info();
+        let polled = self.peak_meter_display.poll(out, input);
+        for (trim, clipped) in [
+            (Trim::Input, polled.clipped_in),
+            (Trim::Output, polled.clipped_out),
+        ] {
+            if clipped {
+                self.status.report_as(
+                    level_block::clip_status_key(trim),
+                    StatusKind::Warning,
+                    level_block::clip_status_text(trim, tr!()),
+                    None,
+                );
+            }
+        }
+    }
+
+    /// A trim or clip-mark message (SG-5, SG-6). A drag opens the host gesture before every
+    /// set (the backend ignores a second begin, and reopens one after its idle end).
+    fn update_levels(&mut self, message: LevelsMessage) {
+        match message {
+            LevelsMessage::TrimDragged(trim, db) => {
+                self.backend.begin_trim_edit(trim);
+                self.set_trim(trim, db);
+                self.peak_meter_display.drag_moved(trim);
+            }
+            LevelsMessage::TrimReset(trim) => {
+                self.set_trim(trim, level_block::TRIM_DEFAULT_DB);
+            }
+            LevelsMessage::TrimReleased(trim) => {
+                self.peak_meter_display.drag_ended(trim);
+                self.backend.end_trim_edit(trim);
+            }
+            LevelsMessage::TrimLeft(trim) => {
+                let bar = self.bar_state();
+                self.status
+                    .update(StatusMessage::HintEnd(level_block::trim_hint(trim)), bar);
+                if self.peak_meter_display.drag_ended(trim) {
+                    self.backend.end_trim_edit(trim);
+                }
+            }
+            LevelsMessage::ClearClip(trim) => {
+                if self.peak_meter_display.clear_clip(trim) {
+                    self.status.withdraw(level_block::clip_status_key(trim));
+                }
+                // The meter's hint goes with the latch; its exit may never come.
+                let bar = self.bar_state();
+                self.status
+                    .update(StatusMessage::HintEnd(level_block::meter_hint(trim)), bar);
+            }
+        }
+    }
+
+    fn set_trim(&self, trim: Trim, db: f32) {
+        match trim {
+            Trim::Input => self.backend.set_input_trim_db(db),
+            Trim::Output => self.backend.set_output_trim_db(db),
+        }
+    }
+
     /// Poll only with stage meters and a gate that is not bypassed on the open tab (R-3).
     pub fn gate_poll_wanted(&self) -> bool {
         self.backend.capabilities().has_stage_meters
@@ -748,7 +812,9 @@ impl<B: ParamBackend> SharedApp<B> {
         };
 
         let peak_meter_sub = if self.backend.capabilities().has_peak_meter {
-            time::every(PEAK_METER_POLL_INTERVAL).map(|_| Message::PeakMeterUpdate)
+            // m2: slower once the readings stop moving, so an idle window stops redrawing at
+            // 50 fps (iced redraws after every message).
+            time::every(self.peak_meter_display.poll_interval()).map(|_| Message::PeakMeterUpdate)
         } else {
             Subscription::none()
         };

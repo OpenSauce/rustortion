@@ -19,7 +19,6 @@ use std::borrow::Cow;
 
 // ── Older token names, kept as aliases of the theme tokens ──────────────────
 pub const TEXT_SIZE_TAB: f32 = TYPE_TITLE;
-pub const TEXT_SIZE_INFO: f32 = TYPE_BODY;
 
 pub const SPACING_TIGHT: f32 = ROW_GAP;
 pub const SPACING_NORMAL: f32 = SPACE_M;

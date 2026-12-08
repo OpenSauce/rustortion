@@ -28,7 +28,7 @@ use rustortion_core::preset::{
 
 use crate::app::SharedApp;
 use crate::app::gate_meters::GateMeters;
-use crate::backend::ParamBackend;
+use crate::backend::{ParamBackend, Trim};
 use crate::components::dialogs::common::over;
 use crate::components::dialogs::settings;
 use crate::components::ir_cabinet_control::IrCabinetControl;
@@ -44,7 +44,8 @@ use crate::handlers::preset_io::PresetIo;
 use crate::hotkey::HotkeySettings;
 use crate::i18n::{self, Language};
 use crate::messages::{
-    Message, NamTabMessage, PresetGuiMessage, PresetMessage, StatusMessage, StoreOp, StoreOutcome,
+    LevelsMessage, Message, NamTabMessage, PresetGuiMessage, PresetMessage, StatusMessage, StoreOp,
+    StoreOutcome,
 };
 use crate::stages::{NamMessage, StageConfig, StageMessage, StageType};
 use crate::tabs::Tab;
@@ -276,6 +277,34 @@ pub fn all() -> Vec<Scene> {
             signal_row,
         )
         .with_theme(ColorTheme::Rail),
+        // RL-3i SG-5: both clip marks latched (OUT first, then IN, so the slot warns for IN),
+        // the levels since dropped; IN trimmed +6, as `amp-clip-800x600.png`.
+        Scene::new(
+            "standalone-levels-clip-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || {
+                vec![
+                    Message::TabSelected(Tab::Amp),
+                    drag_trim(Trim::Input, 6.0),
+                    Message::Levels(LevelsMessage::TrimReleased(Trim::Input)),
+                ]
+            },
+        )
+        .with_prepare(clip_both),
+        // RL-3i SG-6: both trims moved by a drag, IN -12.5 dB and OUT +6.0 dB.
+        Scene::new(
+            "standalone-levels-trim-800x600",
+            Standalone,
+            (800.0, 600.0),
+            trims_moved,
+        ),
+        Scene::new(
+            "plugin-levels-trim-900x700",
+            Plugin,
+            (900.0, 700.0),
+            trims_moved,
+        ),
         // SG-16: no stages, so the chain line is `IN › HP/LP › CAB › OUT`.
         Scene::new(
             "standalone-chain-empty-800x600",
@@ -1039,6 +1068,44 @@ pub fn zh_cn() -> Vec<Scene> {
             || tab(Tab::Amp),
         )
         .in_zh_cn(),
+        // RL-3i Z-2: the widest values in the 58 px column (`-48.8 分贝`, `-60.0 分贝`,
+        // `-30.0 分贝`), then `-∞ 分贝` at silence; the clip warning in ZH.
+        Scene::new(
+            "standalone-levels-widest-zh-800x600",
+            Shell::Standalone,
+            (800.0, 600.0),
+            || {
+                vec![
+                    Message::TabSelected(Tab::Amp),
+                    drag_trim(Trim::Input, -12.5),
+                    drag_trim(Trim::Output, -30.0),
+                ]
+            },
+        )
+        .in_zh_cn()
+        .with_prepare(|app| {
+            app.backend.set_peaks_db(-48.8, -60.0);
+            let _ = app.update(Message::PeakMeterUpdate);
+        }),
+        Scene::new(
+            "standalone-levels-silence-zh-800x600",
+            Shell::Standalone,
+            (800.0, 600.0),
+            || tab(Tab::Amp),
+        )
+        .in_zh_cn()
+        .with_prepare(|app| {
+            app.backend.set_peaks_db(-120.0, -120.0);
+            let _ = app.update(Message::PeakMeterUpdate);
+        }),
+        Scene::new(
+            "standalone-levels-clip-zh-800x600",
+            Shell::Standalone,
+            (800.0, 600.0),
+            || tab(Tab::Amp),
+        )
+        .in_zh_cn()
+        .with_prepare(clip_both),
         // SG-2: `IN` / `OUT` translated (输入 / 输出) in row 2 and the chain line; the chain's
         // words are not.
         Scene::new(
@@ -1145,6 +1212,30 @@ fn signal_row() -> Vec<Message> {
         Message::ToggleStageBypass(1),
         Message::ToggleStageBypass(7),
     ]
+}
+
+/// A drag on `trim`'s slider setting `db`.
+const fn drag_trim(trim: Trim, db: f32) -> Message {
+    Message::Levels(LevelsMessage::TrimDragged(trim, db))
+}
+
+/// The AMP tab with IN dragged to -12.5 dB and OUT to +6.0 dB.
+fn trims_moved() -> Vec<Message> {
+    vec![
+        Message::TabSelected(Tab::Amp),
+        drag_trim(Trim::Input, -12.5),
+        Message::Levels(LevelsMessage::TrimReleased(Trim::Input)),
+        drag_trim(Trim::Output, 6.0),
+        Message::Levels(LevelsMessage::TrimReleased(Trim::Output)),
+    ]
+}
+
+/// OUT reaches 0 dB, then IN does; then both drop (-4.1 and -1.0 dB) and the marks stay.
+fn clip_both(app: &mut SharedApp<SceneBackend>) {
+    for (input, output) in [(-4.1, 0.0), (0.2, -1.0), (-4.1, -1.0)] {
+        app.backend.set_peaks_db(input, output);
+        let _ = app.update(Message::PeakMeterUpdate);
+    }
 }
 
 /// Five NAM stages, one per link-row tag state (AM-5); the last is bypassed.

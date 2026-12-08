@@ -1,6 +1,7 @@
 //! A [`ParamBackend`] serving fixed data, so scene renders never touch an engine, a disk or a clock.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use rustortion_core::amp::stages::StageMeter;
 use rustortion_core::audio::peak_meter::PeakMeterInfo;
@@ -22,8 +23,10 @@ pub const SCENE_IRS: &[&str] = &[
     "Science Amplification/V30 Blend",
 ];
 
-/// Peak meter reading the standalone scenes show: −12.5 dBFS, not clipping.
+/// OUT peak reading the scenes show: −12.5 dBFS, not clipping.
 pub const SCENE_PEAK_DB: f32 = -12.5;
+/// IN peak reading the scenes show (SG-2's example).
+pub const SCENE_IN_PEAK_DB: f32 = -18.4;
 
 /// D-8: what every tuner poll reads, A 3 cents sharp, in tune.
 pub fn scene_tuner_info() -> TunerInfo {
@@ -35,33 +38,55 @@ pub fn scene_tuner_info() -> TunerInfo {
     }
 }
 
-/// Answers every query from constants and ignores every command.
+/// Answers every query from constants and ignores every command but the trims, which it
+/// holds so a scene can move them.
 pub struct SceneBackend {
     capabilities: Capabilities,
     models_dir: &'static str,
     /// Readings every take returns, by chain position (NG-4).
     stage_meters: &'static [Option<StageMeter>],
+    /// The IN and OUT peaks every poll reads, in dBFS.
+    peaks_db: (f32, f32),
+    /// The trims in dB, as `f32` bits.
+    input_trim: AtomicU32,
+    output_trim: AtomicU32,
+}
+
+/// A meter reading at `db`.
+fn reading(db: f32) -> PeakMeterInfo {
+    PeakMeterInfo {
+        peak_db: db,
+        peak_linear: 10f32.powf(db / 20.0),
+        is_clipping: db >= -0.45,
+    }
 }
 
 impl SceneBackend {
     /// The plugin's capabilities and the plugin's NAM folder as a user would see it.
     pub const fn plugin() -> Self {
-        Self {
-            capabilities: Capabilities::plugin(),
-            models_dir: "~/.config/rustortion/nam",
-            stage_meters: &[],
-        }
-        .without_stage_meters()
+        Self::new(Capabilities::plugin(), "~/.config/rustortion/nam")
     }
 
     /// The standalone's capabilities and its default (CWD-relative) NAM folder.
     pub const fn standalone() -> Self {
+        Self::new(Capabilities::standalone(), "./nam")
+    }
+
+    const fn new(capabilities: Capabilities, models_dir: &'static str) -> Self {
         Self {
-            capabilities: Capabilities::standalone(),
-            models_dir: "./nam",
+            capabilities,
+            models_dir,
             stage_meters: &[],
+            peaks_db: (SCENE_IN_PEAK_DB, SCENE_PEAK_DB),
+            input_trim: AtomicU32::new(0),
+            output_trim: AtomicU32::new(0),
         }
         .without_stage_meters()
+    }
+
+    /// Every poll from now on reads these IN and OUT peaks, in dBFS.
+    pub const fn set_peaks_db(&mut self, input: f32, output: f32) {
+        self.peaks_db = (input, output);
     }
 
     /// No gate dot unless a scene sets readings (DESIGN D-4), so other scenes draw no dot.
@@ -112,15 +137,33 @@ impl ParamBackend for SceneBackend {
         self.capabilities
             .has_peak_meter
             .then(|| ExternalEvent::PeakMeterUpdate {
-                info: PeakMeterInfo {
-                    peak_db: SCENE_PEAK_DB,
-                    peak_linear: 10f32.powf(SCENE_PEAK_DB / 20.0),
-                    is_clipping: false,
-                },
+                info: reading(self.peaks_db.1),
                 xrun_count: 0,
                 // Percent, as JACK reports it.
                 cpu_load: 18.0,
             })
+    }
+
+    fn get_input_peak_info(&self) -> Option<PeakMeterInfo> {
+        self.capabilities
+            .has_peak_meter
+            .then(|| reading(self.peaks_db.0))
+    }
+
+    fn set_input_trim_db(&self, db: f32) {
+        self.input_trim.store(db.to_bits(), Ordering::Relaxed);
+    }
+
+    fn set_output_trim_db(&self, db: f32) {
+        self.output_trim.store(db.to_bits(), Ordering::Relaxed);
+    }
+
+    fn input_trim_db(&self) -> f32 {
+        f32::from_bits(self.input_trim.load(Ordering::Relaxed))
+    }
+
+    fn output_trim_db(&self) -> f32 {
+        f32::from_bits(self.output_trim.load(Ordering::Relaxed))
     }
 
     fn nam_models_dir(&self) -> Option<PathBuf> {

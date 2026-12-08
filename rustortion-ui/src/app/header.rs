@@ -1,13 +1,14 @@
-use iced::widget::{row, space, text};
+use iced::widget::{responsive, row, space, text};
 use iced::{Alignment, Element};
 
 use super::SharedApp;
-use crate::backend::ParamBackend;
+use crate::backend::{ParamBackend, Trim};
+use crate::components::level_block;
 use crate::components::preset_bar;
 use crate::components::settings_sheet;
-use crate::components::widgets::common::{SPACING_NORMAL, text_button};
+use crate::components::widgets::common::text_button;
 use crate::messages::{Message, SettingsMessage, TunerMessage};
-use crate::theme::{self, SPACE_XS, TOP_ROW_HEIGHT, TYPE_TITLE};
+use crate::theme::{COLUMN_MAX, SPACE_XS, TOP_ROW_HEIGHT};
 use crate::tr;
 
 impl<B: ParamBackend> SharedApp<B> {
@@ -49,37 +50,33 @@ impl<B: ParamBackend> SharedApp<B> {
         .into()
     }
 
-    /// Row 2, the levels row (layout C, user 2026-12-08): a left end and a right end, each
-    /// level's word → bar → value.
+    /// Row 2, the levels row (layout C, user 2026-12-08): the IN block from the column's left
+    /// edge, the OUT block ending on its right edge; the wide form once the column is 1040.
     pub(super) fn view_meter_row(&self) -> Option<Element<'_, Message>> {
         self.backend.capabilities().has_peak_meter.then(|| {
-            row![
-                levels_left_end(),
-                space::horizontal(),
-                self.levels_right_end()
-            ]
+            responsive(move |size| {
+                let wide = size.width >= COLUMN_MAX;
+                row![
+                    self.level_block(Trim::Input, wide),
+                    space::horizontal(),
+                    self.level_block(Trim::Output, wide),
+                ]
+                .height(TOP_ROW_HEIGHT)
+                .align_y(Alignment::Center)
+                .into()
+            })
             .height(TOP_ROW_HEIGHT)
-            .align_y(Alignment::Center)
             .into()
         })
     }
 
-    /// `OUT`, the built bar and its value, the value's last ink on the column's right edge.
-    /// RL-3i replaces it with the OUT level block.
-    fn levels_right_end(&self) -> Element<'_, Message> {
-        row![
-            text(tr!(meter_out))
-                .size(TYPE_TITLE)
-                .style(theme::text_meta),
-            self.peak_meter_display.view()
-        ]
-        .spacing(SPACING_NORMAL)
-        .align_y(Alignment::Center)
-        .into()
+    /// One level block; the trim is read from the backend on every view, so host automation
+    /// moves the slider (SG-7).
+    fn level_block(&self, trim: Trim, wide: bool) -> Element<'static, Message> {
+        let trim_db = match trim {
+            Trim::Input => self.backend.input_trim_db(),
+            Trim::Output => self.backend.output_trim_db(),
+        };
+        level_block::view(trim, &self.peak_meter_display, trim_db, wide, tr!())
     }
-}
-
-/// Empty today, so nothing is drawn. RL-3i replaces it with the IN level block.
-fn levels_left_end() -> Element<'static, Message> {
-    space().into()
 }

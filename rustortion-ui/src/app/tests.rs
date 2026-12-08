@@ -16,6 +16,7 @@ use crate::theme;
 
 mod chain;
 mod gate;
+mod levels;
 mod tuner;
 mod undo;
 
@@ -136,14 +137,22 @@ impl ParamBackend for MockBackend {
 }
 
 fn app(stages: Vec<StageConfig>) -> SharedApp<MockBackend> {
-    SharedApp {
-        backend: MockBackend {
+    app_with(
+        MockBackend {
             calls: Mutex::new(Vec::new()),
             capabilities: Capabilities::plugin(),
             meters: Mutex::new(MeterFeed::default()),
             rate: 48_000,
             tuner_reading: Mutex::new(None),
         },
+        stages,
+    )
+}
+
+/// An app over `backend` holding `stages`, everything else at its default.
+fn app_with<B: ParamBackend>(backend: B, stages: Vec<StageConfig>) -> SharedApp<B> {
+    SharedApp {
+        backend,
         collapsed_stages: vec![false; stages.len()],
         stages,
         dirty_params: HashMap::new(),
