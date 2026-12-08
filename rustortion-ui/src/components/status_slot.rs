@@ -104,6 +104,8 @@ struct Line {
     key: Option<&'static str>,
     /// A preset's description, which the next preset's selection replaces or clears.
     describes_preset: bool,
+    /// Reported for the preset being picked: that pick's own description leaves it up (PR-3).
+    stands_in: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -192,7 +194,35 @@ impl StatusSlot {
             expires,
             key,
             describes_preset: false,
+            stands_in: false,
         });
+    }
+
+    /// [`Self::report_as`] for a line about the preset being picked, shown in place of its
+    /// description (RL-4 PR-3); the next preset's selection replaces or clears it.
+    pub fn report_for_preset(
+        &mut self,
+        key: &'static str,
+        kind: StatusKind,
+        text: impl Into<String>,
+        action: Option<StatusAction>,
+    ) {
+        self.report_for_preset_at(Instant::now(), key, kind, text, action);
+    }
+
+    fn report_for_preset_at(
+        &mut self,
+        now: Instant,
+        key: &'static str,
+        kind: StatusKind,
+        text: impl Into<String>,
+        action: Option<StatusAction>,
+    ) {
+        self.report_keyed_at(now, Some(key), kind, text, action);
+        if let Some(line) = self.line.as_mut().filter(|l| l.key == Some(key)) {
+            line.describes_preset = true;
+            line.stands_in = true;
+        }
     }
 
     /// The selected preset's description as a timed info line; none, or blank, shows nothing
@@ -202,6 +232,10 @@ impl StatusSlot {
     }
 
     fn describe_preset_at(&mut self, now: Instant, description: Option<&str>) {
+        if let Some(line) = self.line.as_mut().filter(|l| l.stands_in) {
+            line.stands_in = false;
+            return;
+        }
         if let Some(description) = description.map(str::trim).filter(|d| !d.is_empty()) {
             self.report_at(now, StatusKind::Info, description, None);
             if let Some(line) = self.line.as_mut().filter(|l| l.kind == StatusKind::Info) {
@@ -673,6 +707,65 @@ mod tests {
         );
         slot.describe_preset(None);
         assert_eq!(shown_text(&slot), Some("boom"));
+    }
+
+    /// RL-4 PR-3: a line about the preset just picked stands in for that load's description.
+    #[test]
+    fn a_preset_line_takes_the_description_s_place_for_that_load() {
+        let mut slot = StatusSlot::default();
+        slot.report_for_preset("ir", StatusKind::Info, "IR still off", action());
+        slot.describe_preset(Some("Bright clean"));
+        assert_eq!(shown_text(&slot), Some("IR still off"));
+
+        let mut slot = StatusSlot::default();
+        slot.report_for_preset("ir", StatusKind::Info, "IR still off", action());
+        slot.describe_preset(None);
+        assert_eq!(shown_text(&slot), Some("IR still off"), "no description");
+
+        // The next load's description replaces it, or its lack clears it.
+        slot.describe_preset(Some("Tight lead"));
+        assert_eq!(shown_text(&slot), Some("Tight lead"));
+        slot.report_for_preset("ir", StatusKind::Info, "IR still off", action());
+        slot.describe_preset(None);
+        slot.describe_preset(None);
+        assert!(shown_text(&slot).is_none());
+    }
+
+    #[test]
+    fn a_warning_outranks_a_preset_line() {
+        let mut slot = StatusSlot::default();
+        slot.report(StatusKind::Warning, "Output clipped", None);
+        slot.report_for_preset("ir", StatusKind::Info, "IR still off", action());
+        slot.describe_preset(Some("Bright clean"));
+        assert_eq!(shown_text(&slot), Some("Output clipped"));
+
+        let mut slot = StatusSlot::default();
+        slot.report_for_preset("ir", StatusKind::Info, "IR still off", action());
+        slot.report(StatusKind::Error, "boom", None);
+        assert_eq!(shown_text(&slot), Some("boom"));
+        // The replaced line leaves nothing behind to swallow a later description.
+        slot.update(StatusMessage::Dismiss, BarState::default());
+        slot.describe_preset(Some("Bright clean"));
+        assert_eq!(shown_text(&slot), Some("Bright clean"));
+    }
+
+    /// An info line with an action lives 8 s, and `withdraw` takes it down by its key.
+    #[test]
+    fn a_preset_line_with_an_action_lasts_8_s_and_withdraws_by_key() {
+        let t0 = Instant::now();
+        let mut slot = StatusSlot::default();
+        slot.report_for_preset_at(t0, "ir", StatusKind::Info, "IR still off", action());
+        assert!(slot.needs_tick());
+        tick(&mut slot, at(t0, 7));
+        assert_eq!(shown_text(&slot), Some("IR still off"));
+        tick(&mut slot, at(t0, 8));
+        assert!(shown_text(&slot).is_none(), "gone after 8 s");
+
+        slot.report_for_preset("ir", StatusKind::Info, "IR still off", action());
+        slot.withdraw("other");
+        assert_eq!(shown_text(&slot), Some("IR still off"));
+        slot.withdraw("ir");
+        assert!(shown_text(&slot).is_none());
     }
 
     #[test]

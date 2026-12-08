@@ -18,6 +18,7 @@ mod chain;
 mod gate;
 mod ir_status;
 mod levels;
+mod preset_ir;
 mod scroll;
 mod tuner;
 mod undo;

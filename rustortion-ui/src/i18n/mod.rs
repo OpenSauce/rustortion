@@ -439,6 +439,10 @@ pub struct Translations {
     pub status_settings_discarded: &'static str,
     pub status_language_not_saved: &'static str,
 
+    // A preset that leaves the IR switch unset (RL-4 PR-3)
+    pub status_ir_still_off: &'static str,
+    pub action_turn_on: &'static str,
+
     // Undo / Redo (RL-3 UN-1, UN-6); step names fill the hint and the result
     pub status_edits_kept: &'static str,
     pub status_undid: &'static str,
@@ -818,6 +822,10 @@ pub static EN: Translations = Translations {
     status_settings_discarded: "Changes were not applied",
     status_language_not_saved: "Could not save the language: {}",
 
+    // RL-4 PR-3
+    status_ir_still_off: "Cabinet IR is still off: not set by this preset.",
+    action_turn_on: "Turn On",
+
     // Undo / Redo (RL-3 UN-1, UN-6)
     status_edits_kept: "Edits to '{}' are kept in Undo",
     status_undid: "Undid: {}",
@@ -1188,6 +1196,10 @@ pub static ZH_CN: Translations = Translations {
     status_settings_discarded: "更改未应用",
     status_language_not_saved: "无法保存语言：{}",
 
+    // RL-4 PR-3
+    status_ir_still_off: "箱体 IR 仍为关闭：此预设未设置该开关。",
+    action_turn_on: "开启",
+
     // Undo / Redo (RL-3 UN-1, UN-6)
     status_edits_kept: "对 '{}' 的修改已保留在撤销记录中",
     status_undid: "已撤销：{}",
@@ -1477,6 +1489,22 @@ mod tests {
             ),
             ("Could not save the language: {}", "无法保存语言：{}")
         );
+    }
+
+    /// RL-4 §L: the line for a preset that leaves the IR off, and its action (PR-3).
+    #[test]
+    fn preset_ir_keys_match_rl4_section_l() {
+        let keys: [(Getter, &str, &str); 2] = [
+            (
+                |t| t.status_ir_still_off,
+                "Cabinet IR is still off: not set by this preset.",
+                "箱体 IR 仍为关闭：此预设未设置该开关。",
+            ),
+            (|t| t.action_turn_on, "Turn On", "开启"),
+        ];
+        for (get, en, zh) in keys {
+            assert_eq!((get(&EN), get(&ZH_CN)), (en, zh));
+        }
     }
 
     /// RL-3i: the level blocks' hints and clip warnings, as RL-3 §L has them.
