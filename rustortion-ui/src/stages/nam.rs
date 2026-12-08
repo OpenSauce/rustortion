@@ -60,6 +60,7 @@ pub const MIX: SliderSpec = SliderSpec::new("/mix", 0.0, 1.0, D.mix, 0.01);
 /// Every slider the pane draws.
 pub const SLIDERS: [SliderSpec; 3] = [INPUT_GAIN, OUTPUT_GAIN, MIX];
 /// The pane's label tooltips by field (TT-1); the AMP tab's card is a link row with no labels.
+/// Mirrors the keys `nam_browser/pane.rs` renders directly; keep the two in step.
 pub const TIPS: [(&str, Tip); 3] = [
     (INPUT_GAIN.field, |t| t.nam_input_gain_tip),
     (OUTPUT_GAIN.field, |t| t.nam_output_gain_tip),

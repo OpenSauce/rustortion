@@ -889,15 +889,15 @@ pub static EN: Translations = Translations {
     step_load: "Load '{}'",
 
     // TT-2a
-    tip_preamp_clipper: "How the preamp clips: Soft is round and smooth, Hard is edgy and buzzy.",
+    tip_preamp_clipper: "How the preamp clips: Soft is round and smooth, Hard is edgy; the tube types add warmth.",
     tip_preamp_gain: "Higher: the preamp is driven harder, for more distortion and sustain.",
     tip_preamp_bias: "Away from 0, one side clips before the other, for a warmer, fuller break-up.",
     tip_compressor_threshold: "Lower: compression starts on quieter playing, so more of it gets evened out.",
     tip_compressor_ratio: "Higher: loud notes are held down harder; 1:1 does nothing.",
     tip_compressor_attack: "Higher: it reacts more slowly, so more of each note's pick attack gets through.",
     tip_compressor_release: "Higher: it lets go more slowly after a loud note, for a smoother, less pumping sound.",
-    tip_compressor_makeup: "Adds level back after compression, to match the volume with the stage off.",
-    tip_tonestack_model: "Amp family voicing: Modern is tight, British pushes the mids, American scoops them.",
+    tip_compressor_makeup: "Sets the output level after compression: boost to make up the loss, or cut it.",
+    tip_tonestack_model: "Moves where Bass, Treble and Presence act: lowest on American, highest on Modern.",
     tip_tonestack_bass: "Low end: 1.00 is flat, lower thins it out, higher adds weight.",
     tip_tonestack_mid: "Midrange: 1.00 is flat, lower scoops it, higher pushes the guitar forward.",
     tip_tonestack_treble: "Highs: 1.00 is flat, lower darkens the tone, higher adds bite and sparkle.",
@@ -907,7 +907,7 @@ pub static EN: Translations = Translations {
     tip_poweramp_sag: "Higher: hard hits squash the amp's headroom, for a softer, spongier feel.",
     tip_poweramp_sag_release: "Higher: headroom comes back more slowly after a hard hit, for a spongier feel.",
     tip_level_gain: "Volume at this point in the chain; 1.00 leaves it unchanged.",
-    tip_noise_gate_threshold: "Below this level the gate closes; Key from input reads your guitar before the chain.",
+    tip_noise_gate_threshold: "Opens above this level, shuts a little below it; Key from input reads your guitar instead.",
     tip_noise_gate_range: "How far a closed gate turns the sound down; Mute silences it.",
     tip_noise_gate_attack: "Higher: the gate opens more slowly, softening the start of each note.",
     tip_noise_gate_hold: "How long the gate stays open after you go quiet, before it starts to close.",
@@ -1305,15 +1305,15 @@ pub static ZH_CN: Translations = Translations {
     step_load: "载入 '{}'",
 
     // TT-2a
-    tip_preamp_clipper: "前级的削波方式：Soft 圆润平滑，Hard 尖锐有颗粒感。",
+    tip_preamp_clipper: "前级的削波方式：Soft 圆润平滑，Hard 尖锐；各电子管类型更添温暖。",
     tip_preamp_gain: "调高：前级推得更狠，失真和延音更多。",
     tip_preamp_bias: "偏离 0 时，一侧先于另一侧削波，破音更温暖、更饱满。",
     tip_compressor_threshold: "调低：较轻的演奏也会被压缩，更多音符被拉平。",
     tip_compressor_ratio: "调高：响亮的音符被压得更狠；1:1 时不起作用。",
     tip_compressor_attack: "调高：反应更慢，每个音的拨弦起音保留更多。",
     tip_compressor_release: "调高：响亮音符过后松开得更慢，声音更平滑、抽吸感更少。",
-    tip_compressor_makeup: "压缩后补回电平，使音量与关闭此模块时相当。",
-    tip_tonestack_model: "音箱风格：Modern 紧实，British 突出中频，American 挖空中频。",
+    tip_compressor_makeup: "设定压缩后的输出电平：可提升以补回损失，也可衰减。",
+    tip_tonestack_model: "低音、高音和临场感的作用频点：American 最低，Modern 最高。",
     tip_tonestack_bass: "低频：1.00 为平直，调低更单薄，调高更厚重。",
     tip_tonestack_mid: "中频：1.00 为平直，调低挖空中频，调高让吉他更靠前。",
     tip_tonestack_treble: "高频：1.00 为平直，调低更暗，调高更有咬劲和光泽。",
@@ -1323,7 +1323,7 @@ pub static ZH_CN: Translations = Translations {
     tip_poweramp_sag: "调高：重拨时功放余量被压低，手感更软、更有弹性。",
     tip_poweramp_sag_release: "调高：重拨后余量恢复得更慢，手感更有弹性。",
     tip_level_gain: "效果链此处的音量；1.00 表示不变。",
-    tip_noise_gate_threshold: "低于此电平时噪声门关闭；开启“从输入检测”后读取进入效果链前的吉他信号。",
+    tip_noise_gate_threshold: "高于此电平时打开，略低于此电平时关闭；开启“从输入检测”后改为读取吉他信号。",
     tip_noise_gate_range: "噪声门关闭时把声音压低多少；静音则完全无声。",
     tip_noise_gate_attack: "调高：噪声门打开得更慢，使每个音的起音更柔和。",
     tip_noise_gate_hold: "停止演奏后噪声门保持打开的时间，之后才开始关闭。",
@@ -1880,6 +1880,42 @@ mod tests {
                 let len = get(&EN).chars().count();
                 assert!(len <= 90, "{key} is {len} characters in EN");
             }
+        }
+    }
+
+    /// TT-2a rev1: wording grounded in the DSP (tone stack corners, gate hysteresis).
+    #[test]
+    fn dsp_grounded_tips_match_review_text() {
+        assert_eq!(
+            (EN.tip_tonestack_model, ZH_CN.tip_tonestack_model),
+            (
+                "Moves where Bass, Treble and Presence act: lowest on American, highest on Modern.",
+                "低音、高音和临场感的作用频点：American 最低，Modern 最高。",
+            )
+        );
+        assert_eq!(
+            EN.tip_noise_gate_threshold,
+            "Opens above this level, shuts a little below it; Key from input reads your guitar instead."
+        );
+        assert_eq!(
+            EN.tip_preamp_clipper,
+            "How the preamp clips: Soft is round and smooth, Hard is edgy; the tube types add warmth."
+        );
+    }
+
+    /// Pick-list tips name options as the pick list draws them, and the gate tip names the checkbox.
+    #[test]
+    fn tips_name_options_by_their_shown_labels() {
+        use rustortion_core::amp::stages::clipper::ClipperType;
+        use rustortion_core::amp::stages::tonestack::ToneStackModel;
+        for t in [&EN, &ZH_CN] {
+            for m in [ToneStackModel::American, ToneStackModel::Modern] {
+                assert!(t.tip_tonestack_model.contains(&m.to_string()), "{m}");
+            }
+            for c in [ClipperType::Soft, ClipperType::Hard] {
+                assert!(t.tip_preamp_clipper.contains(&c.to_string()), "{c}");
+            }
+            assert!(t.tip_noise_gate_threshold.contains(t.gate_key_from_input));
         }
     }
 }
