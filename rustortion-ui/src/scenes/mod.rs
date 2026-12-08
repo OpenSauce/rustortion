@@ -618,7 +618,8 @@ pub fn all() -> Vec<Scene> {
                 ]
             },
         ),
-        // No IR files (LS-7): the hint at the list's top, `0 IRs`.
+        // No IR files (LS-7): the hint at the list's top, `0 IRs`; as a start-up with an empty
+        // folder, no IR is picked.
         Scene::new(
             "standalone-nam-irs-none-800x600",
             Standalone,
@@ -628,6 +629,7 @@ pub fn all() -> Vec<Scene> {
         .with_prepare(|app| {
             app.ir_cabinet_control
                 .replace_available_irs(Vec::new(), true);
+            app.ir_cabinet_control.set_selected_ir(None);
         }),
         // RL-2 I-2/I-3: Lowpass off (dim slider and value, full-contrast checkbox and name).
         Scene::new(
