@@ -239,7 +239,6 @@ pub struct Translations {
     pub range: &'static str,
     pub gate_mute: &'static str,
     pub gate_key_from_input: &'static str,
-    pub hint_gate_key_from_input: &'static str,
     pub hint_gate_open: &'static str,
     pub hint_gate_closing: &'static str,
     pub hint_gate_closed: &'static str,
@@ -463,6 +462,46 @@ pub struct Translations {
     pub step_pitch_shift: &'static str,
     pub step_input_filters: &'static str,
     pub step_load: &'static str,
+
+    // Stage parameter label tooltips (TT-2a)
+    pub tip_preamp_clipper: &'static str,
+    pub tip_preamp_gain: &'static str,
+    pub tip_preamp_bias: &'static str,
+    pub tip_compressor_threshold: &'static str,
+    pub tip_compressor_ratio: &'static str,
+    pub tip_compressor_attack: &'static str,
+    pub tip_compressor_release: &'static str,
+    pub tip_compressor_makeup: &'static str,
+    pub tip_tonestack_model: &'static str,
+    pub tip_tonestack_bass: &'static str,
+    pub tip_tonestack_mid: &'static str,
+    pub tip_tonestack_treble: &'static str,
+    pub tip_tonestack_presence: &'static str,
+    pub tip_poweramp_type: &'static str,
+    pub tip_poweramp_drive: &'static str,
+    pub tip_poweramp_sag: &'static str,
+    pub tip_poweramp_sag_release: &'static str,
+    pub tip_level_gain: &'static str,
+    pub tip_noise_gate_threshold: &'static str,
+    pub tip_noise_gate_range: &'static str,
+    pub tip_noise_gate_attack: &'static str,
+    pub tip_noise_gate_hold: &'static str,
+    pub tip_noise_gate_release: &'static str,
+    pub tip_noise_gate_key_from_input: &'static str,
+    pub tip_multiband_saturator_low_freq: &'static str,
+    pub tip_multiband_saturator_high_freq: &'static str,
+    pub tip_multiband_saturator_drive: &'static str,
+    pub tip_multiband_saturator_level: &'static str,
+    pub tip_delay_time: &'static str,
+    pub tip_delay_feedback: &'static str,
+    pub tip_delay_mix: &'static str,
+    pub tip_reverb_room_size: &'static str,
+    pub tip_reverb_damping: &'static str,
+    pub tip_reverb_mix: &'static str,
+    pub tip_eq_band: &'static str,
+    pub tip_tremolo_rate: &'static str,
+    pub tip_tremolo_depth: &'static str,
+    pub tip_tremolo_shape: &'static str,
 }
 
 impl Translations {
@@ -626,7 +665,6 @@ pub static EN: Translations = Translations {
     range: "Range",
     gate_mute: "Mute",
     gate_key_from_input: "Key from input",
-    hint_gate_key_from_input: "Threshold is measured on the dry input",
     hint_gate_open: "Gate open: the signal is above the threshold.",
     hint_gate_closing: "Gate closing: fading out over the Release time.",
     hint_gate_closed: "Gate closed: below the threshold, so turned down.",
@@ -849,6 +887,46 @@ pub static EN: Translations = Translations {
     step_pitch_shift: "Pitch Shift",
     step_input_filters: "Input Filters",
     step_load: "Load '{}'",
+
+    // TT-2a
+    tip_preamp_clipper: "How the preamp clips: Soft is round and smooth, Hard is edgy; the tube types add warmth.",
+    tip_preamp_gain: "Higher: the preamp is driven harder, for more distortion and sustain.",
+    tip_preamp_bias: "Away from 0, one side clips before the other, for a warmer, fuller break-up.",
+    tip_compressor_threshold: "Lower: compression starts on quieter playing, so more of it gets evened out.",
+    tip_compressor_ratio: "Higher: loud notes are held down harder; 1:1 does nothing.",
+    tip_compressor_attack: "Higher: it reacts more slowly, so more of each note's pick attack gets through.",
+    tip_compressor_release: "Higher: it lets go more slowly after a loud note, for a smoother, less pumping sound.",
+    tip_compressor_makeup: "Sets the output level after compression: boost to make up the loss, or cut it.",
+    tip_tonestack_model: "Moves where Bass, Treble and Presence act: lowest on American, highest on Modern.",
+    tip_tonestack_bass: "Low end: 1.00 is flat, lower thins it out, higher adds weight.",
+    tip_tonestack_mid: "Midrange: 1.00 is flat, lower scoops it, higher pushes the guitar forward.",
+    tip_tonestack_treble: "Highs: 1.00 is flat, lower darkens the tone, higher adds bite and sparkle.",
+    tip_tonestack_presence: "Very top end: 1.00 is flat, higher adds air and edge, lower smooths it.",
+    tip_poweramp_type: "Output tube style: Class A is smooth, AB and B add grit to quiet notes.",
+    tip_poweramp_drive: "Higher: the power section is pushed harder, for more compression and break-up.",
+    tip_poweramp_sag: "Higher: hard hits squash the amp's headroom, for a softer, spongier feel.",
+    tip_poweramp_sag_release: "Higher: headroom comes back more slowly after a hard hit, for a spongier feel.",
+    tip_level_gain: "Volume at this point in the chain; 1.00 leaves it unchanged.",
+    tip_noise_gate_threshold: "Opens above this level, shuts a little below it; Key from input reads your guitar instead.",
+    tip_noise_gate_range: "How far a closed gate turns the sound down; Mute silences it.",
+    tip_noise_gate_attack: "Higher: the gate opens more slowly, softening the start of each note.",
+    tip_noise_gate_hold: "How long the gate stays open after you go quiet, before it starts to close.",
+    tip_noise_gate_release: "Higher: a slower fade once the gate closes, so the ends of notes sound natural.",
+    tip_noise_gate_key_from_input: "The gate listens to your guitar as it enters the chain, not to the signal at this point. Use it when a boost or NAM stage before the gate changes the level.",
+    tip_multiband_saturator_low_freq: "Where the low band ends and the mid band starts.",
+    tip_multiband_saturator_high_freq: "Where the mid band ends and the high band starts.",
+    tip_multiband_saturator_drive: "Higher: more saturation in this band only.",
+    tip_multiband_saturator_level: "This band's volume in the mix; 1.00 leaves it unchanged.",
+    tip_delay_time: "Time between your note and each echo.",
+    tip_delay_feedback: "Higher: more repeats, each echo fading more slowly.",
+    tip_delay_mix: "Balance of your dry signal and the echoes; 100% is echoes only.",
+    tip_reverb_room_size: "Higher: a bigger space with a longer tail.",
+    tip_reverb_damping: "Higher: the tail loses its highs faster, for a darker, softer room.",
+    tip_reverb_mix: "Balance of your dry signal and the reverb; 100% is reverb only.",
+    tip_eq_band: "Boosts or cuts the sound around this frequency; 0 leaves it flat.",
+    tip_tremolo_rate: "How fast the volume pulses.",
+    tip_tremolo_depth: "Higher: deeper dips in volume; at 100% each dip goes silent.",
+    tip_tremolo_shape: "Higher: the smooth wave turns into a hard on-off chop.",
 };
 
 pub static ZH_CN: Translations = Translations {
@@ -1003,7 +1081,6 @@ pub static ZH_CN: Translations = Translations {
     range: "范围",
     gate_mute: "静音",
     gate_key_from_input: "从输入检测",
-    hint_gate_key_from_input: "阈值按干输入信号测量",
     hint_gate_open: "门已打开：信号高于阈值。",
     hint_gate_closing: "门正在关闭：在释放时间内淡出。",
     hint_gate_closed: "门已关闭：低于阈值，已被压低。",
@@ -1226,6 +1303,46 @@ pub static ZH_CN: Translations = Translations {
     step_pitch_shift: "音高移位",
     step_input_filters: "输入滤波器",
     step_load: "载入 '{}'",
+
+    // TT-2a
+    tip_preamp_clipper: "前级的削波方式：Soft 圆润平滑，Hard 尖锐；各电子管类型更添温暖。",
+    tip_preamp_gain: "调高：前级推得更狠，失真和延音更多。",
+    tip_preamp_bias: "偏离 0 时，一侧先于另一侧削波，破音更温暖、更饱满。",
+    tip_compressor_threshold: "调低：较轻的演奏也会被压缩，更多音符被拉平。",
+    tip_compressor_ratio: "调高：响亮的音符被压得更狠；1:1 时不起作用。",
+    tip_compressor_attack: "调高：反应更慢，每个音的拨弦起音保留更多。",
+    tip_compressor_release: "调高：响亮音符过后松开得更慢，声音更平滑、抽吸感更少。",
+    tip_compressor_makeup: "设定压缩后的输出电平：可提升以补回损失，也可衰减。",
+    tip_tonestack_model: "低音、高音和临场感的作用频点：American 最低，Modern 最高。",
+    tip_tonestack_bass: "低频：1.00 为平直，调低更单薄，调高更厚重。",
+    tip_tonestack_mid: "中频：1.00 为平直，调低挖空中频，调高让吉他更靠前。",
+    tip_tonestack_treble: "高频：1.00 为平直，调低更暗，调高更有咬劲和光泽。",
+    tip_tonestack_presence: "最高频段：1.00 为平直，调高更通透锐利，调低更柔和。",
+    tip_poweramp_type: "功放管类型：Class A 平滑，AB 和 B 在小音量时带颗粒感。",
+    tip_poweramp_drive: "调高：功放部分推得更狠，压缩感和破音更多。",
+    tip_poweramp_sag: "调高：重拨时功放余量被压低，手感更软、更有弹性。",
+    tip_poweramp_sag_release: "调高：重拨后余量恢复得更慢，手感更有弹性。",
+    tip_level_gain: "效果链此处的音量；1.00 表示不变。",
+    tip_noise_gate_threshold: "高于此电平时打开，略低于此电平时关闭；开启“从输入检测”后改为读取吉他信号。",
+    tip_noise_gate_range: "噪声门关闭时把声音压低多少；静音则完全无声。",
+    tip_noise_gate_attack: "调高：噪声门打开得更慢，使每个音的起音更柔和。",
+    tip_noise_gate_hold: "停止演奏后噪声门保持打开的时间，之后才开始关闭。",
+    tip_noise_gate_release: "调高：噪声门关闭时淡出更慢，音尾更自然。",
+    tip_noise_gate_key_from_input: "门限检测的是进入效果链时的吉他信号，而不是此处的信号。当噪声门之前的增益或 NAM 模块改变了电平时使用。",
+    tip_multiband_saturator_low_freq: "低频段结束、中频段开始的位置。",
+    tip_multiband_saturator_high_freq: "中频段结束、高频段开始的位置。",
+    tip_multiband_saturator_drive: "调高：仅增加此频段的饱和度。",
+    tip_multiband_saturator_level: "此频段在混合中的音量；1.00 表示不变。",
+    tip_delay_time: "弹奏与每次回声之间的时间。",
+    tip_delay_feedback: "调高：重复次数更多，每次回声衰减更慢。",
+    tip_delay_mix: "干信号与回声的平衡；100% 时只有回声。",
+    tip_reverb_room_size: "调高：空间更大，尾音更长。",
+    tip_reverb_damping: "调高：尾音的高频衰减更快，空间更暗、更柔和。",
+    tip_reverb_mix: "干信号与混响的平衡；100% 时只有混响。",
+    tip_eq_band: "提升或衰减此频率附近的声音；0 为平直。",
+    tip_tremolo_rate: "音量起伏的速度。",
+    tip_tremolo_depth: "调高：音量下沉更深；100% 时每次下沉都会静音。",
+    tip_tremolo_shape: "调高：平滑的波形变成硬切的开关效果。",
 };
 
 #[cfg(test)]
@@ -1693,6 +1810,112 @@ mod tests {
         let same = ["nam_add_stage", "open_midi"];
         for (key, get, _) in DESIGN_A_KEYS {
             assert_eq!(get(&ZH_CN) == get(&EN), same.contains(key), "{key}");
+        }
+    }
+
+    /// The stage parameter label tooltips (TT-2a).
+    const STAGE_TIP_KEYS: &[(&str, Getter)] = &[
+        ("tip_preamp_clipper", |t| t.tip_preamp_clipper),
+        ("tip_preamp_gain", |t| t.tip_preamp_gain),
+        ("tip_preamp_bias", |t| t.tip_preamp_bias),
+        ("tip_compressor_threshold", |t| t.tip_compressor_threshold),
+        ("tip_compressor_ratio", |t| t.tip_compressor_ratio),
+        ("tip_compressor_attack", |t| t.tip_compressor_attack),
+        ("tip_compressor_release", |t| t.tip_compressor_release),
+        ("tip_compressor_makeup", |t| t.tip_compressor_makeup),
+        ("tip_tonestack_model", |t| t.tip_tonestack_model),
+        ("tip_tonestack_bass", |t| t.tip_tonestack_bass),
+        ("tip_tonestack_mid", |t| t.tip_tonestack_mid),
+        ("tip_tonestack_treble", |t| t.tip_tonestack_treble),
+        ("tip_tonestack_presence", |t| t.tip_tonestack_presence),
+        ("tip_poweramp_type", |t| t.tip_poweramp_type),
+        ("tip_poweramp_drive", |t| t.tip_poweramp_drive),
+        ("tip_poweramp_sag", |t| t.tip_poweramp_sag),
+        ("tip_poweramp_sag_release", |t| t.tip_poweramp_sag_release),
+        ("tip_level_gain", |t| t.tip_level_gain),
+        ("tip_noise_gate_threshold", |t| t.tip_noise_gate_threshold),
+        ("tip_noise_gate_range", |t| t.tip_noise_gate_range),
+        ("tip_noise_gate_attack", |t| t.tip_noise_gate_attack),
+        ("tip_noise_gate_hold", |t| t.tip_noise_gate_hold),
+        ("tip_noise_gate_release", |t| t.tip_noise_gate_release),
+        ("tip_noise_gate_key_from_input", |t| {
+            t.tip_noise_gate_key_from_input
+        }),
+        ("tip_multiband_saturator_low_freq", |t| {
+            t.tip_multiband_saturator_low_freq
+        }),
+        ("tip_multiband_saturator_high_freq", |t| {
+            t.tip_multiband_saturator_high_freq
+        }),
+        ("tip_multiband_saturator_drive", |t| {
+            t.tip_multiband_saturator_drive
+        }),
+        ("tip_multiband_saturator_level", |t| {
+            t.tip_multiband_saturator_level
+        }),
+        ("tip_delay_time", |t| t.tip_delay_time),
+        ("tip_delay_feedback", |t| t.tip_delay_feedback),
+        ("tip_delay_mix", |t| t.tip_delay_mix),
+        ("tip_reverb_room_size", |t| t.tip_reverb_room_size),
+        ("tip_reverb_damping", |t| t.tip_reverb_damping),
+        ("tip_reverb_mix", |t| t.tip_reverb_mix),
+        ("tip_eq_band", |t| t.tip_eq_band),
+        ("tip_tremolo_rate", |t| t.tip_tremolo_rate),
+        ("tip_tremolo_depth", |t| t.tip_tremolo_depth),
+        ("tip_tremolo_shape", |t| t.tip_tremolo_shape),
+    ];
+
+    #[test]
+    fn stage_tips_are_filled_translated_and_short() {
+        assert_eq!(STAGE_TIP_KEYS.len(), 38);
+        for (key, get) in STAGE_TIP_KEYS {
+            for lang in LANGUAGES {
+                let value = get(Translations::for_language(*lang));
+                assert!(!value.trim().is_empty(), "{key} is empty in {lang}");
+                assert_eq!(value, value.trim(), "{key} has stray whitespace in {lang}");
+            }
+            assert_ne!(get(&EN), get(&ZH_CN), "{key} is untranslated");
+            // The key row's explanation is long on purpose (TT-2a).
+            if *key != "tip_noise_gate_key_from_input" {
+                let len = get(&EN).chars().count();
+                assert!(len <= 90, "{key} is {len} characters in EN");
+            }
+        }
+    }
+
+    /// TT-2a rev1: wording grounded in the DSP (tone stack corners, gate hysteresis).
+    #[test]
+    fn dsp_grounded_tips_match_review_text() {
+        assert_eq!(
+            (EN.tip_tonestack_model, ZH_CN.tip_tonestack_model),
+            (
+                "Moves where Bass, Treble and Presence act: lowest on American, highest on Modern.",
+                "低音、高音和临场感的作用频点：American 最低，Modern 最高。",
+            )
+        );
+        assert_eq!(
+            EN.tip_noise_gate_threshold,
+            "Opens above this level, shuts a little below it; Key from input reads your guitar instead."
+        );
+        assert_eq!(
+            EN.tip_preamp_clipper,
+            "How the preamp clips: Soft is round and smooth, Hard is edgy; the tube types add warmth."
+        );
+    }
+
+    /// Pick-list tips name options as the pick list draws them, and the gate tip names the checkbox.
+    #[test]
+    fn tips_name_options_by_their_shown_labels() {
+        use rustortion_core::amp::stages::clipper::ClipperType;
+        use rustortion_core::amp::stages::tonestack::ToneStackModel;
+        for t in [&EN, &ZH_CN] {
+            for m in [ToneStackModel::American, ToneStackModel::Modern] {
+                assert!(t.tip_tonestack_model.contains(&m.to_string()), "{m}");
+            }
+            for c in [ClipperType::Soft, ClipperType::Hard] {
+                assert!(t.tip_preamp_clipper.contains(&c.to_string()), "{c}");
+            }
+            assert!(t.tip_noise_gate_threshold.contains(t.gate_key_from_input));
         }
     }
 }

@@ -2,11 +2,11 @@ use iced::widget::column;
 use iced::Element;
 
 use rustortion_core::amp::stages::compressor::CompressorConfig;
-use crate::components::widgets::common::{labeled_slider, stage_card, SliderSpec, StageViewState, SPACING_TIGHT};
+use crate::components::widgets::common::{labeled_slider_tip, stage_card, SliderSpec, StageViewState, SPACING_TIGHT};
 use crate::messages::Message;
 use crate::tr;
 
-use super::{ParamUpdate, StageMessage};
+use super::{tip_for, ParamUpdate, StageMessage, Tip};
 
 // --- Message ---
 
@@ -41,6 +41,14 @@ const RELEASE: SliderSpec = SliderSpec::new("/release_ms", 10.0, 1000.0, D.relea
 const MAKEUP: SliderSpec = SliderSpec::new("/makeup_db", -12.0, 24.0, D.makeup_db, 0.1);
 /// Every slider the card draws.
 pub const SLIDERS: [SliderSpec; 5] = [THRESHOLD, RATIO, ATTACK, RELEASE, MAKEUP];
+/// Each slider's label tooltip, by field.
+pub const TIPS: [(&str, Tip); 5] = [
+    (THRESHOLD.field, |t| t.tip_compressor_threshold),
+    (RATIO.field, |t| t.tip_compressor_ratio),
+    (ATTACK.field, |t| t.tip_compressor_attack),
+    (RELEASE.field, |t| t.tip_compressor_release),
+    (MAKEUP.field, |t| t.tip_compressor_makeup),
+];
 
 pub fn view(
     idx: usize,
@@ -53,8 +61,9 @@ pub fn view(
         state,
         || {
             column![
-                labeled_slider(
+                labeled_slider_tip(
                     tr!(threshold),
+                    tip_for(&TIPS, THRESHOLD),
                     THRESHOLD,
                     cfg.threshold_db,
                     move |v| Message::Stage(
@@ -63,8 +72,9 @@ pub fn view(
                     ),
                     |v| format!("{v:.1} {}", tr!(db)),
                 ),
-                labeled_slider(
+                labeled_slider_tip(
                     tr!(ratio),
+                    tip_for(&TIPS, RATIO),
                     RATIO,
                     cfg.ratio,
                     move |v| Message::Stage(
@@ -73,8 +83,9 @@ pub fn view(
                     ),
                     |v| format!("{v:.1}:1"),
                 ),
-                labeled_slider(
+                labeled_slider_tip(
                     tr!(attack),
+                    tip_for(&TIPS, ATTACK),
                     ATTACK,
                     cfg.attack_ms,
                     move |v| Message::Stage(
@@ -83,8 +94,9 @@ pub fn view(
                     ),
                     |v| format!("{v:.1} {}", tr!(ms)),
                 ),
-                labeled_slider(
+                labeled_slider_tip(
                     tr!(release),
+                    tip_for(&TIPS, RELEASE),
                     RELEASE,
                     cfg.release_ms,
                     move |v| Message::Stage(
@@ -93,8 +105,9 @@ pub fn view(
                     ),
                     |v| format!("{v:.0} {}", tr!(ms)),
                 ),
-                labeled_slider(
+                labeled_slider_tip(
                     tr!(makeup),
+                    tip_for(&TIPS, MAKEUP),
                     MAKEUP,
                     cfg.makeup_db,
                     move |v| Message::Stage(
@@ -108,4 +121,12 @@ pub fn view(
             .into()
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_slider_has_a_label_tooltip() {
+        crate::stages::assert_tips_cover(&super::SLIDERS, &super::TIPS);
+    }
 }

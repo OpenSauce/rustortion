@@ -8,7 +8,7 @@ use crate::components::widgets::common::{SliderSpec, StageViewState, stage_link_
 use crate::messages::{Message, NamTabMessage};
 use crate::tr;
 
-use super::ParamUpdate;
+use super::{ParamUpdate, Tip};
 
 // --- Message ---
 
@@ -59,6 +59,13 @@ pub const OUTPUT_GAIN: SliderSpec =
 pub const MIX: SliderSpec = SliderSpec::new("/mix", 0.0, 1.0, D.mix, 0.01);
 /// Every slider the pane draws.
 pub const SLIDERS: [SliderSpec; 3] = [INPUT_GAIN, OUTPUT_GAIN, MIX];
+/// The pane's label tooltips by field (TT-1); the AMP tab's card is a link row with no labels.
+/// Mirrors the keys `nam_browser/pane.rs` renders directly; keep the two in step.
+pub const TIPS: [(&str, Tip); 3] = [
+    (INPUT_GAIN.field, |t| t.nam_input_gain_tip),
+    (OUTPUT_GAIN.field, |t| t.nam_output_gain_tip),
+    (MIX.field, |t| t.nam_mix_tip),
+];
 
 /// "NAM 2 · leaf"; an empty stage is "NAM 1" alone, since its tag says why (AM-5).
 fn row_label(idx: usize, cfg: &NamConfig) -> String {
@@ -88,6 +95,11 @@ pub fn view(idx: usize, cfg: &NamConfig, state: StageViewState) -> Element<'_, M
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_slider_has_a_label_tooltip() {
+        crate::stages::assert_tips_cover(&SLIDERS, &TIPS);
+    }
 
     #[test]
     fn the_amp_tab_row_names_the_stage_and_its_model() {

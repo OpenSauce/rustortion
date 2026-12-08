@@ -3,12 +3,12 @@ use iced::Element;
 
 use rustortion_core::amp::stages::poweramp::{PowerAmpConfig, PowerAmpType};
 use crate::components::widgets::common::{
-    labeled_picker, labeled_slider, stage_card, SliderSpec, StageViewState, SPACING_TIGHT,
+    labeled_picker_tip, labeled_slider_tip, stage_card, SliderSpec, StageViewState, SPACING_TIGHT,
 };
 use crate::messages::Message;
 use crate::tr;
 
-use super::{ParamUpdate, StageMessage};
+use super::{tip_for, ParamUpdate, StageMessage, Tip};
 
 // --- Message ---
 
@@ -45,6 +45,12 @@ const SAG: SliderSpec = SliderSpec::new("/sag", 0.0, 1.0, D.sag, 0.05);
 const SAG_RELEASE: SliderSpec = SliderSpec::new("/sag_release", 40.0, 200.0, D.sag_release, 5.0);
 /// Every slider the card draws.
 pub const SLIDERS: [SliderSpec; 3] = [DRIVE, SAG, SAG_RELEASE];
+/// Each slider's label tooltip, by field.
+pub const TIPS: [(&str, Tip); 3] = [
+    (DRIVE.field, |t| t.tip_poweramp_drive),
+    (SAG.field, |t| t.tip_poweramp_sag),
+    (SAG_RELEASE.field, |t| t.tip_poweramp_sag_release),
+];
 
 pub fn view(
     idx: usize,
@@ -57,11 +63,12 @@ pub fn view(
         state,
         || {
             column![
-                labeled_picker(tr!(type_label), POWER_AMP_TYPES, Some(cfg.amp_type), move |t| {
+                labeled_picker_tip(tr!(type_label), Some(tr!(tip_poweramp_type)), POWER_AMP_TYPES, Some(cfg.amp_type), move |t| {
                     Message::Stage(idx, StageMessage::PowerAmp(PowerAmpMessage::TypeChanged(t)))
                 }),
-                labeled_slider(
+                labeled_slider_tip(
                     tr!(drive),
+                    tip_for(&TIPS, DRIVE),
                     DRIVE,
                     cfg.drive,
                     move |v| Message::Stage(
@@ -70,8 +77,9 @@ pub fn view(
                     ),
                     |v| format!("{v:.2}"),
                 ),
-                labeled_slider(
+                labeled_slider_tip(
                     tr!(sag),
+                    tip_for(&TIPS, SAG),
                     SAG,
                     cfg.sag,
                     move |v| Message::Stage(
@@ -80,8 +88,9 @@ pub fn view(
                     ),
                     |v| format!("{v:.2}"),
                 ),
-                labeled_slider(
+                labeled_slider_tip(
                     tr!(sag_release),
+                    tip_for(&TIPS, SAG_RELEASE),
                     SAG_RELEASE,
                     cfg.sag_release,
                     move |v| Message::Stage(
@@ -100,6 +109,11 @@ pub fn view(
 #[cfg(test)]
 mod tests {
     use rustortion_core::amp::stages::poweramp::PowerAmpConfig;
+
+    #[test]
+    fn every_slider_has_a_label_tooltip() {
+        crate::stages::assert_tips_cover(&super::SLIDERS, &super::TIPS);
+    }
 
     #[test]
     fn test_preset_backward_compat() {

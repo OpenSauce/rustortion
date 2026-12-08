@@ -51,12 +51,38 @@ pub fn label_cell(label: &str) -> text::Text<'_> {
         .style(theme::text_label)
 }
 
+/// [`label_cell`], with `tip_text` over the label's words when given (TT-2a). The cell keeps
+/// its width, so the row does not move.
+fn tipped_label_cell<'a>(label: &'a str, tip_text: Option<&'a str>) -> Element<'a, Message> {
+    match tip_text {
+        None => label_cell(label).into(),
+        Some(tip_text) => container(tip(
+            text(column_label(label))
+                .wrapping(Wrapping::None)
+                .style(theme::text_label),
+            tip_text,
+            tooltip::Position::Top,
+        ))
+        .width(LABEL_COLUMN)
+        .into(),
+    }
+}
+
 /// `label` | `control` on the shared columns, centred on one row.
 pub fn labeled_row<'a>(
     label: &'a str,
     control: impl Into<Element<'a, Message>>,
 ) -> iced::widget::Row<'a, Message> {
-    row![label_cell(label), control.into()].align_y(Alignment::Center)
+    labeled_row_tip(label, None, control)
+}
+
+/// [`labeled_row`] with `tip_text` on the label.
+pub fn labeled_row_tip<'a>(
+    label: &'a str,
+    tip_text: Option<&'a str>,
+    control: impl Into<Element<'a, Message>>,
+) -> iced::widget::Row<'a, Message> {
+    row![tipped_label_cell(label, tip_text), control.into()].align_y(Alignment::Center)
 }
 
 /// A slider's range, step and Ctrl/Cmd-click default. `field` is the JSON pointer of the
@@ -126,8 +152,21 @@ pub fn labeled_slider<'a, F: 'a + Fn(f32) -> Message>(
     on_change: F,
     format: impl Fn(f32) -> String + 'a,
 ) -> Element<'a, Message> {
-    labeled_row(
+    labeled_slider_tip(label, None, spec, value, on_change, format)
+}
+
+/// [`labeled_slider`] with `tip_text` on the label; the slider keeps its status-slot hint.
+pub fn labeled_slider_tip<'a, F: 'a + Fn(f32) -> Message>(
+    label: &'a str,
+    tip_text: Option<&'a str>,
+    spec: SliderSpec,
+    value: f32,
+    on_change: F,
+    format: impl Fn(f32) -> String + 'a,
+) -> Element<'a, Message> {
+    labeled_row_tip(
         label,
+        tip_text,
         slider_with_value(spec, value, on_change, format(value)),
     )
     .height(ROW_HEIGHT)
@@ -142,9 +181,11 @@ fn fader(theme: &iced::Theme, status: slider::Status) -> slider::Style {
 }
 
 /// A vertical fader: band name above (11 px, label colour), value below (11 px, title colour).
-/// Range and step come from `spec`; Ctrl/Cmd-click resets to `spec.default`.
+/// Range and step come from `spec`; Ctrl/Cmd-click resets to `spec.default`. `tip_text` goes on
+/// the band name.
 pub fn labeled_vertical_slider<'a, F: 'a + Fn(f32) -> Message>(
     label: String,
+    tip_text: Option<&'a str>,
     spec: SliderSpec,
     value: f32,
     on_change: F,
@@ -152,8 +193,13 @@ pub fn labeled_vertical_slider<'a, F: 'a + Fn(f32) -> Message>(
     height: f32,
 ) -> Element<'a, Message> {
     let key = slider_key(spec, &on_change(value));
+    let name = text(label).size(TYPE_META).style(theme::text_label);
+    let name = match tip_text {
+        Some(tip_text) => tip(name, tip_text, tooltip::Position::Top),
+        None => name.into(),
+    };
     column![
-        text(label).size(TYPE_META).style(theme::text_label),
+        name,
         hint(
             vertical_slider(spec.range(), value, on_change)
                 .height(height)
@@ -824,8 +870,23 @@ pub fn labeled_picker<'a, T>(
 where
     T: ToString + PartialEq + Clone + 'a,
 {
-    labeled_row(
+    labeled_picker_tip(label, None, options, selected, on_change)
+}
+
+/// [`labeled_picker`] with `tip_text` on the label.
+pub fn labeled_picker_tip<'a, T>(
+    label: &'a str,
+    tip_text: Option<&'a str>,
+    options: impl Into<Vec<T>>,
+    selected: Option<T>,
+    on_change: impl Fn(T) -> Message + 'a,
+) -> Element<'a, Message>
+where
+    T: ToString + PartialEq + Clone + 'a,
+{
+    labeled_row_tip(
         label,
+        tip_text,
         styled_pick_list(options, selected, on_change).width(Length::Fill),
     )
     .into()

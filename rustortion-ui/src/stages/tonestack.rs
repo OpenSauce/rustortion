@@ -3,12 +3,12 @@ use iced::Element;
 
 use rustortion_core::amp::stages::tonestack::{ToneStackConfig, ToneStackModel};
 use crate::components::widgets::common::{
-    labeled_picker, labeled_slider, stage_card, SliderSpec, StageViewState, SPACING_TIGHT,
+    labeled_picker_tip, labeled_slider_tip, stage_card, SliderSpec, StageViewState, SPACING_TIGHT,
 };
 use crate::messages::Message;
 use crate::tr;
 
-use super::{ParamUpdate, StageMessage};
+use super::{tip_for, ParamUpdate, StageMessage, Tip};
 
 // --- Message ---
 
@@ -49,6 +49,13 @@ const TREBLE: SliderSpec = SliderSpec::new("/treble", 0.0, 2.0, D.treble, 0.05);
 const PRESENCE: SliderSpec = SliderSpec::new("/presence", 0.0, 2.0, D.presence, 0.05);
 /// Every slider the card draws.
 pub const SLIDERS: [SliderSpec; 4] = [BASS, MID, TREBLE, PRESENCE];
+/// Each slider's label tooltip, by field.
+pub const TIPS: [(&str, Tip); 4] = [
+    (BASS.field, |t| t.tip_tonestack_bass),
+    (MID.field, |t| t.tip_tonestack_mid),
+    (TREBLE.field, |t| t.tip_tonestack_treble),
+    (PRESENCE.field, |t| t.tip_tonestack_presence),
+];
 
 pub fn view(
     idx: usize,
@@ -61,14 +68,15 @@ pub fn view(
         state,
         || {
             column![
-                labeled_picker(tr!(model), TONE_STACK_MODELS, Some(cfg.model), move |m| {
+                labeled_picker_tip(tr!(model), Some(tr!(tip_tonestack_model)), TONE_STACK_MODELS, Some(cfg.model), move |m| {
                     Message::Stage(
                         idx,
                         StageMessage::ToneStack(ToneStackMessage::ModelChanged(m)),
                     )
                 }),
-                labeled_slider(
+                labeled_slider_tip(
                     tr!(bass),
+                    tip_for(&TIPS, BASS),
                     BASS,
                     cfg.bass,
                     move |v| Message::Stage(
@@ -77,8 +85,9 @@ pub fn view(
                     ),
                     |v| format!("{v:.2}"),
                 ),
-                labeled_slider(
+                labeled_slider_tip(
                     tr!(mid),
+                    tip_for(&TIPS, MID),
                     MID,
                     cfg.mid,
                     move |v| Message::Stage(
@@ -87,8 +96,9 @@ pub fn view(
                     ),
                     |v| format!("{v:.2}"),
                 ),
-                labeled_slider(
+                labeled_slider_tip(
                     tr!(treble),
+                    tip_for(&TIPS, TREBLE),
                     TREBLE,
                     cfg.treble,
                     move |v| Message::Stage(
@@ -97,8 +107,9 @@ pub fn view(
                     ),
                     |v| format!("{v:.2}"),
                 ),
-                labeled_slider(
+                labeled_slider_tip(
                     tr!(presence),
+                    tip_for(&TIPS, PRESENCE),
                     PRESENCE,
                     cfg.presence,
                     move |v| Message::Stage(
@@ -112,4 +123,12 @@ pub fn view(
             .into()
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_slider_has_a_label_tooltip() {
+        crate::stages::assert_tips_cover(&super::SLIDERS, &super::TIPS);
+    }
 }
