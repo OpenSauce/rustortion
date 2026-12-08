@@ -213,36 +213,12 @@ mod tests {
     use super::*;
     use rustortion_core::preset::{InputFilterConfig, SaveError, Source};
     use std::fs;
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::path::Path;
     use std::time::{Duration, Instant};
 
+    use crate::scratch::TempDir;
+
     const TIMEOUT: Duration = Duration::from_secs(10);
-
-    /// A scratch folder removed on drop (the ui crate has no `tempfile`).
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new() -> Self {
-            static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir()
-                .join(format!("rustortion-preset-io-{}-{n}", std::process::id()));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     /// `block_on` on a helper thread, bounded so a hung worker fails the test instead of the run.
     fn wait<T: Send + 'static>(future: impl Future<Output = T> + Send + 'static) -> T {

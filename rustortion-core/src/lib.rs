@@ -37,3 +37,28 @@ pub mod metronome;
 pub mod nam;
 pub mod preset;
 pub mod tuner;
+
+use std::path::{Path, PathBuf};
+
+/// `<config_dir>/rustortion`, the per-user folder both hosts share.
+pub fn user_config_dir_in(config_dir: &Path) -> PathBuf {
+    config_dir.join("rustortion")
+}
+
+/// [`user_config_dir_in`] the OS config dir; `None` without one, never a CWD fallback.
+pub fn user_config_dir() -> Option<PathBuf> {
+    dirs::config_dir().map(|dir| user_config_dir_in(&dir))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_config_dir_is_rustortion_under_the_config_dir() {
+        assert_eq!(
+            user_config_dir_in(Path::new("/home/u/.config")),
+            PathBuf::from("/home/u/.config/rustortion")
+        );
+    }
+}
