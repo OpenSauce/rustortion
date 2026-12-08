@@ -6,6 +6,7 @@ use rustortion_core::amp::stages::StageMeter;
 use rustortion_core::audio::peak_meter::PeakMeterInfo;
 use rustortion_core::preset::InputFilterConfig;
 use rustortion_core::preset::stage_config::StageConfig;
+use rustortion_core::tuner::TunerInfo;
 
 use crate::backend::{Capabilities, ExternalEvent, ParamBackend};
 
@@ -23,6 +24,16 @@ pub const SCENE_IRS: &[&str] = &[
 
 /// Peak meter reading the standalone scenes show: −12.5 dBFS, not clipping.
 pub const SCENE_PEAK_DB: f32 = -12.5;
+
+/// D-8: what every tuner poll reads, A 3 cents sharp, in tune.
+pub fn scene_tuner_info() -> TunerInfo {
+    TunerInfo {
+        frequency: Some(110.3),
+        note: Some("A".to_owned()),
+        cents_off: Some(3.0),
+        in_tune: true,
+    }
+}
 
 /// Answers every query from constants and ignores every command.
 pub struct SceneBackend {
@@ -118,6 +129,10 @@ impl ParamBackend for SceneBackend {
 
     fn rescan_nam_models(&self) -> Result<usize, String> {
         Err("scene backend has no models folder".to_owned())
+    }
+
+    fn tuner_info(&self) -> Option<TunerInfo> {
+        Some(scene_tuner_info())
     }
 
     /// The fixed readings, never consumed; the generation never moves.

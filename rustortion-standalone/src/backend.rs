@@ -9,6 +9,7 @@ use rustortion_core::audio::peak_meter::PeakMeterInfo;
 use rustortion_core::audio::samplers::Samplers;
 use rustortion_core::preset::InputFilterConfig;
 use rustortion_core::preset::stage_config::StageConfig;
+use rustortion_core::tuner::TunerInfo;
 use rustortion_ui::backend::{Capabilities, ExternalEvent, ParamBackend};
 
 use crate::audio::manager::Manager;
@@ -215,6 +216,18 @@ impl ParamBackend for StandaloneBackend {
             xrun_count,
             cpu_load,
         })
+    }
+
+    fn set_tuner_enabled(&self, enabled: bool) {
+        self.manager.engine().set_tuner_enabled(enabled);
+    }
+
+    fn reset_tuner(&self) {
+        self.manager.tuner().reset();
+    }
+
+    fn tuner_info(&self) -> Option<TunerInfo> {
+        Some(self.manager.tuner().get_tuner_info())
     }
 }
 

@@ -9,6 +9,7 @@ use rustortion_core::audio::stage_meters::StageMetersHandle;
 use rustortion_core::ir::cabinet::{DEFAULT_IR_GAIN, DEFAULT_MAX_IR_MS};
 use rustortion_core::ir::loader::IrLoader;
 use rustortion_core::preset::InputFilterConfig;
+use rustortion_core::tuner::{Tuner, TunerHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -115,6 +116,8 @@ enum PluginTask {
 struct EngineSlot {
     handle: EngineHandle,
     meters: LevelMeterHandles,
+    /// This activation's tuner; the editor clones it for one poll at a time.
+    tuner: Arc<TunerHandle>,
     pitch: Option<i32>,
     filters: Option<InputFilterConfig>,
 }
@@ -220,6 +223,11 @@ pub(crate) struct SharedState {
     task_executor: OnceLock<AsyncExecutor<RustortionPlugin>>,
     /// Stage readings for the editor, one set per instance; every engine it builds publishes here.
     stage_meters: StageMetersHandle,
+    /// The editor's Tuner sheet is open: `process()` feeds the tuner and mutes. A level read
+    /// every block, so it outlives activations; never saved (TUNER-P).
+    tuner_enabled: AtomicBool,
+    /// Bumped by each editor window, so a late drop of an old one leaves the new one's tuner alone.
+    editor_generation: AtomicU64,
 }
 
 impl Default for SharedState {
@@ -246,6 +254,8 @@ impl Default for SharedState {
             ir_requests: Mutex::new(IrRequests::default()),
             task_executor: OnceLock::new(),
             stage_meters: StageMetersHandle::new(),
+            tuner_enabled: AtomicBool::new(false),
+            editor_generation: AtomicU64::new(0),
         }
     }
 }
@@ -322,11 +332,12 @@ impl SharedState {
         Some(self.engine.lock().ok()?.as_ref()?.handle.clone())
     }
 
-    fn set_engine(&self, engine: Option<(EngineHandle, LevelMeterHandles)>) {
+    fn set_engine(&self, engine: Option<(EngineHandle, LevelMeterHandles, Arc<TunerHandle>)>) {
         if let Ok(mut slot) = self.engine.lock() {
-            *slot = engine.map(|(handle, meters)| EngineSlot {
+            *slot = engine.map(|(handle, meters, tuner)| EngineSlot {
                 handle,
                 meters,
+                tuner,
                 pitch: None,
                 filters: None,
             });
@@ -336,6 +347,37 @@ impl SharedState {
     /// The running engine's level meters, or `None` while deactivated.
     pub(crate) fn level_meters(&self) -> Option<LevelMeterHandles> {
         Some(self.engine.lock().ok()?.as_ref()?.meters.clone())
+    }
+
+    /// The running activation's tuner, or `None` while deactivated. The engine lock is
+    /// released on return, so pitch detection never runs under it (C4).
+    pub(crate) fn tuner(&self) -> Option<Arc<TunerHandle>> {
+        let slot = self.engine.lock().ok()?;
+        slot.as_ref().map(|s| Arc::clone(&s.tuner))
+    }
+
+    /// Turn the tuner and its mute on or off; `process()` picks it up on its next block.
+    pub(crate) fn set_tuner_enabled(&self, enabled: bool) {
+        self.tuner_enabled.store(enabled, Ordering::Release);
+    }
+
+    pub(crate) fn tuner_enabled(&self) -> bool {
+        self.tuner_enabled.load(Ordering::Acquire)
+    }
+
+    /// A new editor window: the tuner starts off, and the window's generation is returned.
+    pub(crate) fn open_editor_tuner(&self) -> u64 {
+        self.set_tuner_enabled(false);
+        self.editor_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    /// The window of `generation` is gone: turn the tuner off unless a newer window owns it.
+    pub(crate) fn close_editor_tuner(&self, generation: u64) {
+        if self.editor_generation.load(Ordering::Acquire) == generation {
+            self.set_tuner_enabled(false);
+        }
     }
 
     /// Send `semitones` to the running engine and record it, under one lock so the record
@@ -499,6 +541,8 @@ struct RustortionPlugin {
     output_buf: Vec<f32>,
     /// Built with each engine, so `process()` never creates one.
     meters: Option<LevelMeters>,
+    /// The tuner's audio-thread half, built with each engine; fed while `tuner_enabled`.
+    tuner: Option<Tuner>,
     /// Latency last reported to the host, so `set_latency_samples` is only
     /// called when it actually changes (it can restart host playback).
     reported_latency: u32,
@@ -580,6 +624,7 @@ impl Default for RustortionPlugin {
             input_buf: Vec::new(),
             output_buf: Vec::new(),
             meters: None,
+            tuner: None,
             reported_latency: 0,
             engaged_fifo: None,
             reported: ReportOnce::default(),
@@ -648,6 +693,44 @@ fn silence(buffer: &mut Buffer, from: usize) {
             ch[from..].fill(0.0);
         }
     }
+}
+
+/// The raw input to the tuner (on or off per `tuner`), then Input Level, then the IN meter.
+/// Returns whether a non-finite sample was zeroed.
+fn prepare_input(
+    input_buf: &mut [f32],
+    tuner: Option<(&mut Tuner, bool)>,
+    input_level: &FloatParam,
+    input_meter: Option<&mut PeakMeter>,
+) -> bool {
+    // The tuner hears the raw input, before Input Level, as the engine's taps the untrimmed
+    // input (SG-7); a bad host sample is zeroed before it.
+    let mut nonfinite = false;
+    for s in input_buf.iter_mut() {
+        if !s.is_finite() {
+            *s = 0.0;
+            nonfinite = true;
+        }
+    }
+    if let Some((tuner, on)) = tuner {
+        tuner.set_enabled(on);
+        tuner.process(input_buf);
+    }
+    // A sample the gain overflows is zeroed too, so the IN meter never holds +inf (C3). The
+    // IN meter keeps metering while the tuner mutes.
+    for s in input_buf.iter_mut() {
+        let gained = *s * input_level.smoothed.next();
+        if gained.is_finite() {
+            *s = gained;
+        } else {
+            *s = 0.0;
+            nonfinite = true;
+        }
+    }
+    if let Some(meter) = input_meter {
+        meter.process(input_buf);
+    }
+    nonfinite
 }
 
 /// Sum every input channel into `input_buf` at unity average gain.
@@ -1363,15 +1446,18 @@ impl RustortionPlugin {
             Ok((mut engine, handle, rt_drop_rx)) => {
                 engine.attach_stage_meters(self.shared.stage_meters.clone());
                 let (meters, meter_handles) = LevelMeters::new(sample_rate);
+                let (tuner, tuner_handle) = Tuner::new(sample_rate);
                 self.engine = Some(engine);
                 self.engine_handle = Some(handle.clone());
                 self.meters = Some(meters);
+                self.tuner = Some(tuner);
                 self.rt_drop_thread = Some(std::thread::spawn(move || {
                     rt_drop_rx.run();
                 }));
 
                 // Store handle in shared state for background tasks
-                self.shared.set_engine(Some((handle, meter_handles)));
+                self.shared
+                    .set_engine(Some((handle, meter_handles, Arc::new(tuner_handle))));
 
                 // Pre-allocate audio buffers
                 self.input_buf.resize(max_buffer_size, 0.0);
@@ -1762,23 +1848,23 @@ impl Plugin for RustortionPlugin {
 
             sum_to_mono(buffer, input_buf, num_samples);
 
-            // Input Level, then the IN meter. A non-finite sample is zeroed here, so the
-            // meter never holds +inf (the engine would zero it anyway).
-            let mut input_nonfinite = false;
-            for s in input_buf.iter_mut() {
-                let gained = *s * self.params.input_level.smoothed.next();
-                if gained.is_finite() {
-                    *s = gained;
-                } else {
-                    *s = 0.0;
-                    input_nonfinite = true;
-                }
-            }
-            if let Some(meters) = self.meters.as_mut() {
-                meters.input.process(input_buf);
-            }
+            let tuner_on = self.shared.tuner_enabled();
+            let input_nonfinite = prepare_input(
+                input_buf,
+                self.tuner.as_mut().map(|t| (t, tuner_on)),
+                &self.params.input_level,
+                self.meters.as_mut().map(|m| &mut m.input),
+            );
 
-            let failed = engine.process(input_buf, output_buf).is_err();
+            // Tuner on: the chain is skipped and frozen, as the engine's own tuner does, but its
+            // messages still apply, so everything below (latency included) keeps reporting (C2).
+            let failed = if tuner_on {
+                engine.handle_messages();
+                output_buf.fill(0.0);
+                false
+            } else {
+                engine.process(input_buf, output_buf).is_err()
+            };
             let nonfinite = engine.take_nonfinite_seen() || input_nonfinite;
             // An integer compare here; the warning is formatted in the task executor.
             let rejected = engine.rejected_messages();
@@ -1875,6 +1961,7 @@ impl Plugin for RustortionPlugin {
         if let Some(mut meters) = self.meters.take() {
             meters.reset();
         }
+        self.tuner = None;
         // 1. Unpublish the engine first, so background tasks become no-ops. The IR loader
         //    stays: activation replaces it. The preset list is process-global.
         self.shared.set_engine(None);
@@ -3805,7 +3892,11 @@ mod tests {
             );
             let (engine, handle, rt_drop) =
                 Engine::new_for_plugin(48_000, 256, Some(cabinet), 1.0).unwrap();
-            shared.set_engine(Some((handle.clone(), LevelMeters::new(48_000).1)));
+            shared.set_engine(Some((
+                handle.clone(),
+                LevelMeters::new(48_000).1,
+                Arc::new(Tuner::new(48_000).1),
+            )));
             let queued = record_tasks(&shared);
             Self {
                 shared,
@@ -7029,6 +7120,205 @@ mod tests {
             }
         }
         assert!(in_info(&gui_backend(&plugin)).peak_db > -100.0);
+        plugin.deactivate();
+    }
+
+    // --- TUNER-P: the tuner in the plugin ---
+
+    /// The sine `play_sine` feeds, for the tuner readings below.
+    const SINE_HZ: f32 = 1000.0;
+
+    /// `level_plugin(0, 0)`, but activated in `ProcessMode::Offline` (a render).
+    fn offline_level_plugin() -> (RustortionPlugin, Host) {
+        let mut plugin = plugin_with_params(0, base_param());
+        host_sets(&plugin.params.hp_enabled, false);
+        host_sets(&plugin.params.lp_enabled, false);
+        host_sets(&plugin.params.ir_bypass, true);
+        editor_store(&plugin.params, &[level(1.0)]);
+        let config = BufferConfig {
+            sample_rate: SR,
+            min_buffer_size: None,
+            max_buffer_size: 512,
+            process_mode: ProcessMode::Offline,
+        };
+        snap_smoothers(&plugin.params);
+        assert!(plugin.activate_with(&config, &ActivateProbe::default(), |_, _| {}));
+        plugin.reset();
+        let mut host = Host::new(512);
+        host.block(&mut plugin);
+        (plugin, host)
+    }
+
+    /// Spec test: every channel is silent while the tuner is on, with a non-zero input (C5b),
+    /// and the sound returns once it is off. The IN meter keeps metering while muted (C5a).
+    #[test]
+    fn the_tuner_mutes_every_channel_while_on_and_not_after() {
+        let (mut plugin, mut host) = level_plugin(0.0, 0.0);
+        let before = play_sine(&mut plugin, &mut host, 0.5, 4);
+        assert!((before - 0.5).abs() < 0.01, "passes the input: {before}");
+
+        plugin.shared.set_tuner_enabled(true);
+        let muted = play_sine(&mut plugin, &mut host, 0.5, 4);
+        assert_eq!(muted.to_bits(), 0.0_f32.to_bits(), "muted: {muted}");
+        // The IN meter holds its peak; reset it so the reading comes from the muted blocks.
+        plugin.reset();
+        play_sine(&mut plugin, &mut host, 0.5, 4);
+        let input = in_info(&gui_backend(&plugin)).peak_db;
+        assert!(
+            // 20·log10(0.5) = -6.02 dB.
+            (input + 6.02).abs() < 0.5,
+            "IN while muted: {input}"
+        );
+
+        plugin.shared.set_tuner_enabled(false);
+        let after = play_sine(&mut plugin, &mut host, 0.5, 4);
+        assert!((after - 0.5).abs() < 0.01, "sound back: {after}");
+        plugin.deactivate();
+    }
+
+    /// SG-7: the tuner taps the raw input, so a -30 dB Input Level cannot make it deaf. A
+    /// 0.05 sine is RMS 0.035, above the detector's 0.01 floor; after -30 dB it is 0.0011.
+    #[test]
+    fn the_tuner_hears_the_raw_input_below_input_level() {
+        let (mut plugin, mut host) = level_plugin(-30.0, 0.0);
+        let backend = gui_backend(&plugin);
+        plugin.shared.set_tuner_enabled(true);
+        backend.reset_tuner();
+        // 12 blocks of 512: more than the 4096-sample analysis window.
+        play_sine(&mut plugin, &mut host, 0.05, 12);
+        let info = backend.tuner_info().expect("a running tuner");
+        let hz = info.frequency.expect("a reading from the raw input");
+        assert!((hz - SINE_HZ).abs() < 2.0, "{hz}");
+        plugin.deactivate();
+        assert!(backend.tuner_info().is_none(), "no tuner while deactivated");
+    }
+
+    /// Spec test: after a reactivation with the tuner on the plugin is still muted, on a new
+    /// tuner; the old one is released (no leak) and turning it off brings the sound back.
+    #[test]
+    fn reactivation_with_the_tuner_on_stays_muted_on_a_new_tuner() {
+        let (mut plugin, mut host) = level_plugin(0.0, 0.0);
+        plugin.shared.set_tuner_enabled(true);
+        let first = plugin.shared.tuner().expect("published");
+        plugin.deactivate();
+        assert!(plugin.shared.tuner().is_none());
+        assert!(plugin.tuner.is_none());
+        assert_eq!(Arc::strong_count(&first), 1, "the slot let go of it");
+
+        activate_at(&mut plugin, 512);
+        let second = plugin.shared.tuner().expect("published");
+        assert!(!Arc::ptr_eq(&first, &second));
+        let muted = play_sine(&mut plugin, &mut host, 0.5, 4);
+        assert_eq!(muted.to_bits(), 0.0_f32.to_bits(), "{muted}");
+
+        plugin.shared.set_tuner_enabled(false);
+        assert!(play_sine(&mut plugin, &mut host, 0.5, 4) > 0.4);
+        plugin.deactivate();
+    }
+
+    /// C1: no offline special case; a render with the Tuner open is silent, as the sheet says.
+    #[test]
+    fn an_offline_activation_with_the_tuner_on_is_muted() {
+        let (mut plugin, mut host) = offline_level_plugin();
+        assert!(plugin.tuner.is_some(), "built in every mode");
+        assert!(play_sine(&mut plugin, &mut host, 0.5, 2) > 0.4);
+        plugin.shared.set_tuner_enabled(true);
+        let muted = play_sine(&mut plugin, &mut host, 0.5, 2);
+        assert_eq!(muted.to_bits(), 0.0_f32.to_bits(), "{muted}");
+        plugin.deactivate();
+    }
+
+    /// C2: a pitch change applied while muted re-reports the latency then, not on close.
+    #[test]
+    fn a_latency_change_while_muted_is_reported_while_muted() {
+        let (mut plugin, mut host) = running_plugin();
+        plugin.shared.set_tuner_enabled(true);
+        host.block(&mut plugin);
+        assert_eq!(*host.probe.latencies.borrow(), Vec::<u32>::new());
+
+        host_sets(&plugin.params.pitch_shift, -3);
+        host.block(&mut plugin);
+        let executor = plugin.task_executor();
+        for task in host.take_tasks() {
+            executor(task);
+        }
+        host.block(&mut plugin);
+        assert_eq!(*host.probe.latencies.borrow(), [PITCH_LATENCY]);
+        assert!(host.channels.iter().flatten().all(|s| *s == 0.0), "muted");
+        plugin.deactivate();
+    }
+
+    /// Spec test: closing the editor turns the tuner off; a new window starts with it off;
+    /// an old window dropped late leaves the newer window's tuner alone (N2).
+    #[test]
+    fn the_editor_window_owns_the_tuner_switch() {
+        let shared = Arc::new(SharedState::default());
+        assert!(
+            !shared.tuner_enabled(),
+            "a fresh instance (and a restore) starts off"
+        );
+
+        let window = editor::TunerGuard::open(&shared);
+        shared.set_tuner_enabled(true);
+        drop(window);
+        assert!(!shared.tuner_enabled(), "closing the editor turned it off");
+
+        shared.set_tuner_enabled(true);
+        let old = editor::TunerGuard::open(&shared);
+        assert!(
+            !shared.tuner_enabled(),
+            "a new window opens with the sheet closed"
+        );
+        let new = editor::TunerGuard::open(&shared);
+        shared.set_tuner_enabled(true);
+        drop(old);
+        assert!(shared.tuner_enabled(), "the old window's late drop");
+        drop(new);
+        assert!(!shared.tuner_enabled());
+    }
+
+    /// Spec test: the editor's Toggle reaches the plugin; Toggle again unmutes it.
+    #[test]
+    fn the_sheet_s_toggle_mutes_and_unmutes_the_plugin() {
+        use rustortion_ui::messages::TunerMessage;
+        let (mut plugin, mut host) = level_plugin(0.0, 0.0);
+        let mut app = editor_on(&plugin, &Arc::new(TestHost::default()));
+        assert!(app.backend.capabilities().has_tuner);
+        let _ = app.update(Message::Tuner(TunerMessage::Toggle));
+        assert!(app.tuner.is_open());
+        assert!(plugin.shared.tuner_enabled());
+        let muted = play_sine(&mut plugin, &mut host, 0.5, 2);
+        assert_eq!(muted.to_bits(), 0.0_f32.to_bits(), "{muted}");
+        let _ = app.update(Message::Tuner(TunerMessage::Toggle));
+        assert!(!plugin.shared.tuner_enabled());
+        assert!(play_sine(&mut plugin, &mut host, 0.5, 2) > 0.4);
+        plugin.deactivate();
+    }
+
+    /// Heap case: the tuner on at 4x, odd block lengths (the FIFO engages), switching on and
+    /// off between blocks, never allocates.
+    #[test]
+    fn the_tuner_path_does_not_allocate_at_4x_with_odd_blocks() {
+        let mut plugin = plugin_with_chain(4, 0);
+        activate_at(&mut plugin, 512);
+        let mut host = Host::new(512);
+        host.block(&mut plugin);
+        let lengths = [512_usize, 333, 97, 511, 1, 256, 129, 512, 7, 300];
+        for (block, len) in lengths.into_iter().cycle().take(40).enumerate() {
+            for channel in &mut host.channels {
+                channel.resize(len, 0.0);
+                for (i, s) in channel.iter_mut().enumerate() {
+                    *s = 0.4 * (f32::from(u16::try_from(i).unwrap()) * 0.13).sin();
+                }
+            }
+            plugin.shared.set_tuner_enabled(block % 13 != 12);
+            assert_eq!(
+                host.block(&mut plugin),
+                0,
+                "block {block} ({len}) allocated"
+            );
+        }
+        assert!(engine_fifo_engaged(&plugin), "odd blocks engage the FIFO");
         plugin.deactivate();
     }
 }

@@ -13,7 +13,6 @@ use crate::backend::StandaloneBackend;
 use crate::gui::components::dialogs::settings::{JackStatus, SheetContext};
 use crate::gui::handlers::midi::MidiHandler;
 use crate::gui::handlers::settings::{LiveHost, SettingsHandler, SettingsHost, Unapplied};
-use crate::gui::handlers::tuner::TunerHandler;
 use crate::midi::start_midi_manager;
 use crate::settings::{AudioSettings, Settings, TrimDebounce};
 use rustortion_core::audio::engine::{newly_rejected, rejected_messages_warning};
@@ -36,19 +35,17 @@ use rustortion_ui::handlers::preset_io::PresetIo;
 use rustortion_ui::i18n;
 use rustortion_ui::messages::{
     HotkeyMessage, Message, MidiMessage, NamTabMessage, PresetMessage, SettingsMessage, StoreOp,
-    StoreOutcome, TunerMessage,
+    StoreOutcome,
 };
 use rustortion_ui::theme::ColorTheme;
 use rustortion_ui::tr;
 
-const TUNER_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const MIDI_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 pub struct AmplifierApp {
     shared: SharedApp<StandaloneBackend>,
     settings: Settings,
     settings_handler: SettingsHandler,
-    tuner_handler: TunerHandler,
     midi_handler: MidiHandler,
     /// Engine refusal count as of the last warning; read on the peak-meter tick.
     rejected_seen: u32,
@@ -195,6 +192,7 @@ impl AmplifierApp {
             nam_browser: NamBrowser::default(),
             theme: settings.color_theme,
             show_settings: false,
+            tuner: rustortion_ui::components::dialogs::tuner::TunerSheet::default(),
             status: rustortion_ui::components::status_slot::StatusSlot::default(),
             gate_meters: rustortion_ui::app::gate_meters::GateMeters::default(),
             history: rustortion_ui::history::HistoryHandle::default(),
@@ -216,7 +214,6 @@ impl AmplifierApp {
             shared,
             settings,
             settings_handler,
-            tuner_handler: TunerHandler::new(),
             midi_handler,
             rejected_seen: 0,
             trim_debounce: TrimDebounce::default(),
@@ -237,7 +234,6 @@ impl AmplifierApp {
         };
         let dialogs = [
             self.settings_handler.view(&settings),
-            self.tuner_handler.view(),
             self.midi_handler.view(),
             self.shared.hotkey_handler.view(),
         ];
@@ -260,12 +256,6 @@ impl AmplifierApp {
     pub fn subscription(&self) -> Subscription<Message> {
         let shared_sub = self.shared.subscription();
 
-        let tuner_sub = if self.tuner_handler.is_enabled() {
-            time::every(TUNER_POLL_INTERVAL).map(|_| Message::Tuner(TunerMessage::Update))
-        } else {
-            Subscription::none()
-        };
-
         let midi_sub = if self.midi_handler.is_visible()
             || self.midi_handler.get_selected_controller().is_some()
         {
@@ -274,7 +264,7 @@ impl AmplifierApp {
             Subscription::none()
         };
 
-        Subscription::batch(vec![shared_sub, tuner_sub, midi_sub])
+        Subscription::batch(vec![shared_sub, midi_sub])
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -447,11 +437,6 @@ impl AmplifierApp {
                 }
                 return task;
             }
-            Message::Tuner(msg) => {
-                return self
-                    .tuner_handler
-                    .handle(msg, self.shared.backend.manager());
-            }
             Message::Midi(msg) => return self.handle_midi(msg),
             other => {
                 debug!("Unhandled message: {other:?}");
@@ -496,7 +481,6 @@ impl AmplifierApp {
     const fn topmost_own_sheet(&self) -> Option<OwnSheet> {
         topmost_own_sheet(
             self.settings_handler.is_visible(),
-            self.tuner_handler.is_visible(),
             if self.midi_handler.is_visible() {
                 Some(self.midi_handler.is_learning())
             } else {
@@ -507,13 +491,11 @@ impl AmplifierApp {
 
     /// Dialogs other than the hotkey dialog; any of them swallows every key press.
     const fn other_dialog_visible(&self) -> bool {
-        self.settings_handler.is_visible()
-            || self.tuner_handler.is_visible()
-            || self.midi_handler.is_visible()
-            // A preset-switch hotkey fired between Save and Yes would swap the
-            // whole chain out from under the pending confirmation, which then
-            // writes the newly loaded chain over the confirmed name.
-            || self.shared.preset_handler.is_prompt_visible()
+        other_dialog_visible(
+            self.settings_handler.is_visible(),
+            self.midi_handler.is_visible(),
+            &self.shared,
+        )
     }
 
     fn persist_collapse_state(&mut self) {
@@ -587,12 +569,25 @@ fn update_shell(shell: &mut impl Shell, message: Message) -> Task<Message> {
     }
 }
 
+/// Settings, MIDI, the shared Tuner sheet or the overwrite prompt is up: keys are swallowed.
+const fn other_dialog_visible<B: ParamBackend>(
+    settings: bool,
+    midi: bool,
+    shared: &SharedApp<B>,
+) -> bool {
+    settings
+        || midi
+        || shared.tuner.is_open()
+        // A preset-switch hotkey fired between Save and Yes would swap the
+        // whole chain out from under the pending confirmation, which then
+        // writes the newly loaded chain over the confirmed name.
+        || shared.preset_handler.is_prompt_visible()
+}
+
 /// The topmost of this shell's sheets, in `view`'s order; `midi` is its learning flag.
-const fn topmost_own_sheet(settings: bool, tuner: bool, midi: Option<bool>) -> Option<OwnSheet> {
+const fn topmost_own_sheet(settings: bool, midi: Option<bool>) -> Option<OwnSheet> {
     if settings {
         Some(OwnSheet::Settings)
-    } else if tuner {
-        Some(OwnSheet::Tuner)
     } else if let Some(learning) = midi {
         Some(OwnSheet::Midi { learning })
     } else {
@@ -604,16 +599,14 @@ const fn topmost_own_sheet(settings: bool, tuner: bool, midi: Option<bool>) -> O
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OwnSheet {
     Settings,
-    Tuner,
     Midi { learning: bool },
 }
 
 impl OwnSheet {
-    /// What Esc sends: the sheet's Close (Toggle for the tuner), or Cancel while learning.
+    /// What Esc sends: the sheet's Close, or Cancel while learning.
     const fn escape_message(self) -> Message {
         match self {
             Self::Settings => Message::Settings(SettingsMessage::Close),
-            Self::Tuner => Message::Tuner(TunerMessage::Toggle),
             Self::Midi { learning: true } => Message::Midi(MidiMessage::CancelLearning),
             Self::Midi { learning: false } => Message::Midi(MidiMessage::Close),
         }
@@ -946,7 +939,8 @@ mod tests {
     use rustortion_ui::hotkey::{HotkeyMapping, HotkeySettings};
     use rustortion_ui::tabs::Tab;
 
-    struct NullBackend(Capabilities);
+    /// The second field records every `set_tuner_enabled`.
+    struct NullBackend(Capabilities, std::sync::Mutex<Vec<bool>>);
 
     impl ParamBackend for NullBackend {
         fn set_parameter(&self, _: usize, _: &'static str, _: f32) {}
@@ -983,6 +977,9 @@ mod tests {
         fn rescan_nam_models(&self) -> Result<usize, String> {
             Ok(0)
         }
+        fn set_tuner_enabled(&self, enabled: bool) {
+            self.1.lock().unwrap().push(enabled);
+        }
     }
 
     /// Shared app whose hotkeys map `k` to the preset "Lead".
@@ -991,7 +988,7 @@ mod tests {
             mappings: vec![HotkeyMapping::new("k".into(), vec![], "Lead".into())],
         };
         SharedApp {
-            backend: NullBackend(Capabilities::standalone()),
+            backend: NullBackend(Capabilities::standalone(), std::sync::Mutex::default()),
             stages: Vec::new(),
             collapsed_stages: Vec::new(),
             dirty_params: HashMap::new(),
@@ -1007,6 +1004,7 @@ mod tests {
             nam_browser: NamBrowser::default(),
             theme: rustortion_ui::theme::ColorTheme::default(),
             show_settings: false,
+            tuner: rustortion_ui::components::dialogs::tuner::TunerSheet::default(),
             status: rustortion_ui::components::status_slot::StatusSlot::default(),
             gate_meters: rustortion_ui::app::gate_meters::GateMeters::default(),
             history: rustortion_ui::history::HistoryHandle::default(),
@@ -1156,14 +1154,10 @@ mod tests {
 
     #[test]
     fn escape_sends_each_own_sheets_close_button_message() {
-        // The same messages as the sheets' Close buttons (`dialogs/{settings,tuner,midi}.rs`).
+        // The same messages as the sheets' Close buttons (`dialogs/{settings,midi}.rs`).
         assert!(matches!(
             own_escape(OwnSheet::Settings, true),
             Message::Settings(SettingsMessage::Close)
-        ));
-        assert!(matches!(
-            own_escape(OwnSheet::Tuner, true),
-            Message::Tuner(TunerMessage::Toggle)
         ));
         assert!(matches!(
             own_escape(OwnSheet::Midi { learning: false }, true),
@@ -1231,7 +1225,6 @@ mod tests {
         let hotkeys = HotkeyHandler::new(HotkeySettings::default());
         for sheet in [
             OwnSheet::Settings,
-            OwnSheet::Tuner,
             OwnSheet::Midi { learning: false },
             OwnSheet::Midi { learning: true },
         ] {
@@ -1285,8 +1278,12 @@ mod tests {
         fn handle(&mut self, message: Message) -> Task<Message> {
             match message {
                 Message::KeyPressed(ref key, _) => {
-                    let own = topmost_own_sheet(self.settings.is_visible(), false, self.midi);
-                    let other = self.settings.is_visible() || self.midi.is_some();
+                    let own = topmost_own_sheet(self.settings.is_visible(), self.midi);
+                    let other = other_dialog_visible(
+                        self.settings.is_visible(),
+                        self.midi.is_some(),
+                        &self.shared,
+                    );
                     match route_key(key, own, other, &self.shared.hotkey_handler) {
                         KeyRoute::Own(close) => update_shell(self, close),
                         KeyRoute::Blocked => Task::none(),
@@ -1355,7 +1352,7 @@ mod tests {
 
         /// What a click on the scrim sends now, as `AmplifierApp::view` computes it.
         fn scrim(&self) -> Message {
-            let own = topmost_own_sheet(self.settings.is_visible(), false, self.midi);
+            let own = topmost_own_sheet(self.settings.is_visible(), self.midi);
             scrim_message(own, &self.shared.hotkey_handler)
         }
 
@@ -1370,6 +1367,44 @@ mod tests {
                 Settings::default().audio.buffer_size
             );
         }
+    }
+
+    /// TUNER-P C5(c): the Tuner is a shared sheet now. Esc reaches the shared update and closes
+    /// it, turning the tuner off once; any other key is swallowed while it is open.
+    #[test]
+    fn escape_closes_the_shared_tuner_and_other_keys_are_blocked() {
+        use rustortion_ui::messages::TunerMessage;
+        let mut shell = TestShell::new();
+        shell.send(Message::Tuner(TunerMessage::Toggle));
+        assert!(shell.shared.tuner.is_open());
+        let k = Key::Character("k".into());
+        assert!(matches!(
+            route_key(
+                &k,
+                topmost_own_sheet(false, None),
+                other_dialog_visible(false, false, &shell.shared),
+                &shell.shared.hotkey_handler,
+            ),
+            KeyRoute::Blocked
+        ));
+        assert!(matches!(
+            route_key(
+                &esc(),
+                topmost_own_sheet(false, None),
+                true,
+                &shell.shared.hotkey_handler
+            ),
+            KeyRoute::Shared
+        ));
+        assert_eq!(shell.send(Message::KeyPressed(k, Modifiers::empty())), 0);
+        assert!(
+            shell.shared.tuner.is_open(),
+            "k neither closes it nor fires"
+        );
+
+        shell.send(Message::KeyPressed(esc(), Modifiers::empty()));
+        assert!(!shell.shared.tuner.is_open());
+        assert_eq!(*shell.shared.backend.1.lock().unwrap(), [true, false]);
     }
 
     #[test]

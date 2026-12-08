@@ -18,13 +18,15 @@ Sauce Light. `standalone-amp-sauce-{dark,light}-800x600` are `standalone-amp-rai
 in the two Sauce palettes (TH-2). The other `*-nam-*` scenes are the NAM tab's states: model missing, rate
 mismatch, two NAM stages, and no NAM stage with filter text (`plugin-nam-none-900x700`).
 `plugin-settings-900x700` is the plugin's NAM tab with the ⚙ settings sheet (the theme picker) open.
+`plugin-tuner-900x700` is the plugin's AMP tab with the Tuner sheet open (TUNER-P), D-8's reading.
 `standalone-{settings,midi,hotkeys,tuner}-*-rail-800x600` are the standalone's dialogs as sheets over
 the AMP tab (RL-2 §D, RL-3 §SE): Settings matching and mismatching JACK, scrolled to the end of its body
 (`Scene::scrolled_to_end` snaps a scrollable before drawing), with an Audio row not applied and 2x
 oversampling against the chain's 48 kHz model, and at 1280×800 where nothing scrolls; MIDI idle / learning / captured, Hotkeys
-with a capture and a preset chosen or not, the Tuner 3 cents sharp. Settings, MIDI and the Tuner keep
-their state in the standalone, so `src/scenes/dialogs.rs` hands their views
-(`components::dialogs::{settings, midi, tuner}`) fixed data. CJK
+with a capture and a preset chosen or not, the Tuner 3 cents sharp. Settings and MIDI keep their state
+in the standalone, so `src/scenes/dialogs.rs` hands their views (`components::dialogs::{settings, midi}`)
+fixed data. The Tuner is `SharedApp`'s own sheet in both shells: its scenes open it with `Toggle` and
+take one `Update`, which `SceneBackend::tuner_info` answers with D-8's reading. CJK
 needs a system font, so there is no ZH_CN dialog scene.
 `standalone-status-*-rail-800x600` and `plugin-status-error-rail-900x700` are the AMP tab with the
 tab row's status slot showing each kind (RL-3 §SS): a hint, an info line, a save, a recording with

@@ -221,6 +221,10 @@ pub fn all() -> Vec<Scene> {
         Scene::new("plugin-settings-900x700", Plugin, (900.0, 700.0), || {
             vec![Message::TabSelected(Tab::Nam), Message::OpenSettingsSheet]
         }),
+        // TUNER-P: the Tuner sheet over the AMP tab, D-8's reading.
+        Scene::new("plugin-tuner-900x700", Plugin, (900.0, 700.0), || {
+            dialogs::tuner_open(tab(Tab::Amp))
+        }),
         Scene::new("standalone-amp-800x600", Standalone, (800.0, 600.0), || {
             tab(Tab::Amp)
         }),
@@ -516,7 +520,14 @@ pub fn all() -> Vec<Scene> {
             "standalone-midi-captured-rail-800x600",
             dialogs::midi_captured,
         ),
-        dialog("standalone-tuner-rail-800x600", dialogs::tuner),
+        // TUNER-P: the shared Tuner sheet, drawn by `SharedApp::view` in both shells.
+        Scene::new(
+            "standalone-tuner-rail-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || dialogs::tuner_open(dialogs::under_sheet()),
+        )
+        .with_theme(ColorTheme::Rail),
         Scene::new(
             "standalone-hotkeys-rail-800x600",
             Standalone,
@@ -1295,6 +1306,7 @@ fn scene_app(backend: SceneBackend) -> SharedApp<SceneBackend> {
         nam_browser: NamBrowser::default(),
         theme: ColorTheme::default(),
         show_settings: false,
+        tuner: crate::components::dialogs::tuner::TunerSheet::default(),
         status: StatusSlot::default(),
         gate_meters: GateMeters::default(),
         history: crate::history::HistoryHandle::default(),
@@ -1366,12 +1378,18 @@ mod tests {
         for s in all() {
             let app = s.app();
             let sheet = s.overlay.and_then(|overlay| overlay(&app)).is_some();
-            let dialog = ["settings", "midi", "hotkeys", "tuner"]
+            let dialog = ["settings", "midi", "hotkeys"]
                 .iter()
                 .any(|d| s.id.starts_with(&format!("standalone-{d}-")));
             assert_eq!(sheet, dialog, "{}", s.id);
             if dialog {
                 assert_eq!(s.shell, Shell::Standalone, "{}", s.id);
+            }
+            // The shared Tuner sheet is the app's own, in both shells (TUNER-P).
+            let tuner = s.id.starts_with("standalone-tuner-") || s.id.starts_with("plugin-tuner-");
+            assert_eq!(app.tuner.is_open(), tuner, "{}", s.id);
+            if tuner {
+                assert_eq!(app.tuner.info().note.as_deref(), Some("A"), "{}", s.id);
             }
         }
     }

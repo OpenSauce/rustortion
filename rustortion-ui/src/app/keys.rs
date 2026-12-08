@@ -10,7 +10,9 @@ use crate::components::status_slot::StatusKind;
 use crate::components::{nam_browser, preset_bar};
 use crate::hotkey;
 use crate::i18n::fill;
-use crate::messages::{HotkeyMessage, Message, PresetGuiMessage, PresetMessage, StatusMessage};
+use crate::messages::{
+    HotkeyMessage, Message, PresetGuiMessage, PresetMessage, StatusMessage, TunerMessage,
+};
 use crate::tr;
 
 /// The main window's text fields; an undo key does nothing while one has focus (UN-1).
@@ -62,8 +64,8 @@ impl<B: ParamBackend> SharedApp<B> {
         if matches!(key, Key::Named(Named::Escape)) {
             return self.escape();
         }
-        // The plugin's sheet blocks keys as the standalone's dialogs do (D-2).
-        if self.show_settings {
+        // The shared sheets block keys as the standalone's dialogs do (D-2).
+        if self.show_settings || self.tuner.is_open() {
             return UpdateResult::Handled(Task::none());
         }
         if self.hotkey_handler.is_learning() {
@@ -84,9 +86,10 @@ impl<B: ParamBackend> SharedApp<B> {
     }
 
     /// The standalone's undo keys (the plugin has the glyphs only: hosts take those keys).
-    /// None while the name field, a prompt, the sheet or the hotkey sheet has the keys.
+    /// None while the name field, a prompt or a sheet has the keys.
     pub fn history_key_message(&self, key: &Key, modifiers: Modifiers) -> Option<Message> {
         let busy = self.show_settings
+            || self.tuner.is_open()
             || self.hotkey_handler.is_visible()
             || self.preset_handler.is_save_input_visible()
             || self.preset_handler.is_prompt_visible();
@@ -119,6 +122,8 @@ impl<B: ParamBackend> SharedApp<B> {
     fn escape(&mut self) -> UpdateResult {
         let message = if self.show_settings {
             Message::CloseSettingsSheet
+        } else if self.tuner.is_open() {
+            TunerMessage::Toggle.into()
         } else if self.hotkey_handler.is_learning() {
             HotkeyMessage::CancelLearning.into()
         } else if self.hotkey_handler.is_visible() {
