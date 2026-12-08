@@ -166,6 +166,7 @@ impl<B: ParamBackend> SharedApp<B> {
                     self.nam_browser.focus_stage(idx);
                 }
             }
+            Message::OpenStage(idx) => return UpdateResult::Handled(self.open_stage(idx)),
             Message::SetStages(stages) => {
                 self.show_stages(stages);
                 let mark = self.gate_meters.mark();

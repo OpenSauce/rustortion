@@ -192,14 +192,15 @@ pub fn blocks(facts: &ChainFacts<'_>) -> Vec<Block> {
         let tab = tab_for_stage(stage);
         // The stage card's title (`stage_card`).
         let title = format!("{} {}", stage_type_label(&stage.stage_type()), idx + 1);
-        // A NAM word opens its own stage; on the NAM tab only the focused one is bright.
+        // A word brings its card to the list top (SG-17); a NAM word opens its stage on the NAM
+        // tab, where only the focused one is bright.
         let (open_tab, problem, on_press) = match stage {
             StageConfig::Nam(cfg) => (
                 on(Tab::Nam) && facts.focused_nam == Some(idx),
                 (facts.nam_status)(cfg).reason(),
                 Message::Nam(NamTabMessage::OpenStage(idx)),
             ),
-            _ => (on(tab), None, Message::TabSelected(tab)),
+            _ => (on(tab), None, Message::OpenStage(idx)),
         };
         out.push(Block::new(
             stage_abbreviation(stage),
@@ -571,12 +572,12 @@ mod tests {
         assert_eq!(labels, ["HP/LP", "NG", "NAM", "Dly", "CAB"]);
 
         assert!(matches!(b[0].on_press, Message::TabSelected(Tab::Io)));
-        assert!(matches!(b[1].on_press, Message::TabSelected(Tab::Amp)));
+        assert!(matches!(b[1].on_press, Message::OpenStage(0)));
         assert!(matches!(
             b[2].on_press,
             Message::Nam(NamTabMessage::OpenStage(1))
         ));
-        assert!(matches!(b[3].on_press, Message::TabSelected(Tab::Effects)));
+        assert!(matches!(b[3].on_press, Message::OpenStage(2)));
         assert!(matches!(b[4].on_press, Message::TabSelected(Tab::Cabinet)));
         // Open tab bright, others quiet.
         assert_eq!(b[1].state, BlockState::Open);

@@ -32,6 +32,8 @@ pub use crate::stages::{
 pub enum Message {
     // Tab navigation
     TabSelected(Tab),
+    /// A chain word: open the stage's tab and bring its header to the top of the list (SG-17).
+    OpenStage(usize),
 
     // App-level messages
     /// Add a stage of this type at the end of its tab's stages (AM-3).

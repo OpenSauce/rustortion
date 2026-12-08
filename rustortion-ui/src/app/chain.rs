@@ -1,12 +1,18 @@
-use iced::Element;
+use iced::advanced::widget::operation::scrollable::{self, AbsoluteOffset, Scrollable};
+use iced::advanced::widget::operation::{Operation, Outcome};
+use iced::advanced::widget::{Id, operate};
+use iced::{Element, Rectangle, Task, Vector};
 
 use super::SharedApp;
+use super::layout::LIST_ID;
 use crate::backend::ParamBackend;
 use crate::components::minimap;
 use crate::components::nam_browser::status::{self, NamStatus};
 use crate::components::status_slot::HintKey;
 use crate::i18n::Translations;
 use crate::messages::{Message, StatusMessage};
+use crate::stages::StageConfig;
+use crate::tabs::tab_for_stage;
 use crate::theme;
 use crate::tr;
 use rustortion_core::amp::stages::nam::NamConfig;
@@ -68,6 +74,21 @@ impl<B: ParamBackend> SharedApp<B> {
         }
     }
 
+    /// A stage word's click: its tab opens and its header goes to the top of the list (F-13).
+    /// Nothing for a NAM stage (its word sends `NamTabMessage::OpenStage`) or a removed index.
+    pub(super) fn open_stage(&mut self, idx: usize) -> Task<Message> {
+        let Some(stage) = self.stages.get(idx) else {
+            return Task::none();
+        };
+        if matches!(stage, StageConfig::Nam(_)) {
+            return Task::none();
+        }
+        self.active_tab = tab_for_stage(stage);
+        // Both hosts run returned actions on the rebuilt, laid-out view (iced_winit 0.14
+        // `lib.rs:1222-1240`, iced_baseview 0.6 `shell/mod.rs:549-571`): a new tab is ready.
+        operate(ScrollToStage::new(idx)).discard()
+    }
+
     /// The chain line, the window's last row: `IN › … › CAB › OUT`, wrapping upward (SG-15).
     pub(super) fn view_chain_line(&self) -> Element<'_, Message> {
         self.chain_line_in(tr!())
@@ -86,4 +107,88 @@ impl<B: ParamBackend> SharedApp<B> {
 /// `IN` / `OUT`: plain 12 px words in the meta colour, inline in the chain; never pressable.
 fn end_word(label: &'static str) -> iced::widget::Text<'static> {
     minimap::word(label).style(theme::text_meta)
+}
+
+/// The id of stage `idx`'s card in its tab's list. Word and card both take the chain index
+/// from the same `stages`, so they agree after any reorder, add or remove.
+pub(super) fn stage_id(idx: usize) -> Id {
+    Id::from(format!("stage-{idx}"))
+}
+
+/// The list offset that puts a header at `header_top` at the top of the list, clamped to the
+/// scroll range. Layout coordinates: content bounds do not move as the list scrolls.
+pub(super) fn header_offset(
+    header_top: f32,
+    content_top: f32,
+    content_height: f32,
+    list_height: f32,
+) -> f32 {
+    (header_top - content_top).clamp(0.0, (content_height - list_height).max(0.0))
+}
+
+/// Reads the list's and a stage card's bounds, then scrolls the list to that card (F-13).
+pub(super) struct ScrollToStage {
+    card: Id,
+    /// The list's bounds and its content's.
+    list: Option<(Rectangle, Rectangle)>,
+    header: Option<Rectangle>,
+}
+
+impl ScrollToStage {
+    pub(super) fn new(idx: usize) -> Self {
+        Self {
+            card: stage_id(idx),
+            list: None,
+            header: None,
+        }
+    }
+
+    /// The offset to scroll to, once both the list and the card were found.
+    pub(super) fn offset(&self) -> Option<f32> {
+        let (list, content) = self.list?;
+        let header = self.header?;
+        Some(header_offset(
+            header.y,
+            content.y,
+            content.height,
+            list.height,
+        ))
+    }
+}
+
+impl Operation for ScrollToStage {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+
+    fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+        if id == Some(&self.card) {
+            self.header = Some(bounds);
+        }
+    }
+
+    fn scrollable(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+        _translation: Vector,
+        _state: &mut dyn Scrollable,
+    ) {
+        if id == Some(&Id::new(LIST_ID)) {
+            self.list = Some((bounds, content_bounds));
+        }
+    }
+
+    fn finish(&self) -> Outcome<()> {
+        self.offset().map_or(Outcome::None, |y| {
+            Outcome::Chain(Box::new(scrollable::scroll_to(
+                Id::new(LIST_ID),
+                AbsoluteOffset {
+                    x: None,
+                    y: Some(y),
+                },
+            )))
+        })
+    }
 }
