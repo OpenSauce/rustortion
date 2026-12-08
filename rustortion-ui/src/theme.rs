@@ -311,13 +311,13 @@ static SAUCE_LIGHT_DIM: LazyLock<Theme> = LazyLock::new(|| dim_theme(&SAUCE_LIGH
 impl ColorTheme {
     /// In the theme picker's order.
     pub const ALL: [Self; 4] = [
-        Self::TokyoNight,
-        Self::Rail,
         Self::SauceDark,
         Self::SauceLight,
+        Self::TokyoNight,
+        Self::Rail,
     ];
-    /// Tokyo Night until the charcoal palette is finished (RL-1 update 2).
-    pub const DEFAULT: Self = Self::TokyoNight;
+    /// Sauce Dark, as SauceEQ (user, 2026-12-08).
+    pub const DEFAULT: Self = Self::SauceDark;
 
     /// The stable name in `settings.json` and the plugin state.
     pub const fn key(self) -> &'static str {
@@ -1323,7 +1323,7 @@ mod tests {
         ] {
             let loaded: ColorTheme = serde_json::from_str(json)
                 .unwrap_or_else(|e| panic!("{json} must still load: {e}"));
-            assert_eq!(loaded, ColorTheme::TokyoNight, "{json}");
+            assert_eq!(loaded, ColorTheme::DEFAULT, "{json}");
         }
     }
 
@@ -1335,7 +1335,7 @@ mod tests {
             theme: ColorTheme,
         }
         let h: Holder = serde_json::from_str("{}").unwrap();
-        assert_eq!(h.theme, ColorTheme::TokyoNight);
+        assert_eq!(h.theme, ColorTheme::DEFAULT);
         let h: Holder = serde_json::from_str(r#"{"theme":"rail"}"#).unwrap();
         assert_eq!(h.theme, ColorTheme::Rail);
     }
@@ -1343,7 +1343,7 @@ mod tests {
     #[test]
     fn themes_show_their_proper_names_in_picker_order() {
         let names: Vec<String> = ColorTheme::ALL.iter().map(ToString::to_string).collect();
-        assert_eq!(names, ["Tokyo Night", "Rail", "Sauce Dark", "Sauce Light"]);
+        assert_eq!(names, ["Sauce Dark", "Sauce Light", "Tokyo Night", "Rail"]);
     }
 
     #[test]
@@ -1369,9 +1369,9 @@ mod tests {
     }
 
     #[test]
-    fn tokyo_night_is_the_default_and_the_two_themes_differ() {
-        // RL-1 update 2: Tokyo Night until the charcoal palette is finished.
-        assert_eq!(ColorTheme::default(), ColorTheme::TokyoNight);
+    fn sauce_dark_is_the_default_and_the_two_themes_differ() {
+        // User 2026-12-08: the default is Sauce Dark, as SauceEQ.
+        assert_eq!(ColorTheme::default(), ColorTheme::SauceDark);
         assert_ne!(
             Palette::of(&ColorTheme::Rail.theme()).accent,
             Palette::of(&ColorTheme::TokyoNight.theme()).accent

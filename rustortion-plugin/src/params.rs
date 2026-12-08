@@ -522,7 +522,7 @@ mod tests {
         ]
         .into();
         params.deserialize_fields(&old_state);
-        assert_eq!(*params.color_theme.lock().unwrap(), ColorTheme::TokyoNight);
+        assert_eq!(*params.color_theme.lock().unwrap(), ColorTheme::DEFAULT);
         assert_eq!(*params.active_tab.lock().unwrap(), Tab::Nam);
         assert_eq!(params.chain_state.get().map(|s| s.len()), Some(1));
     }
@@ -543,7 +543,7 @@ mod tests {
         ]
         .into();
         params.deserialize_fields(&newer_state);
-        assert_eq!(*params.color_theme.lock().unwrap(), ColorTheme::TokyoNight);
+        assert_eq!(*params.color_theme.lock().unwrap(), ColorTheme::DEFAULT);
         assert_eq!(params.chain_state.get().map(|s| s.len()), Some(1));
         assert_eq!(params.saved_ir_or(None).as_deref(), Some("Loaded Cab"));
         assert_eq!(

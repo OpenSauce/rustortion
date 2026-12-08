@@ -509,7 +509,7 @@ mod tests {
         fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
 
         let loaded = Settings::load_from(&path).unwrap();
-        assert_eq!(loaded.color_theme, ColorTheme::TokyoNight);
+        assert_eq!(loaded.color_theme, ColorTheme::DEFAULT);
         assert_eq!(
             loaded.language,
             Some(Language::ZhCn),
@@ -522,7 +522,7 @@ mod tests {
         fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
         assert_eq!(
             Settings::load_from(&path).unwrap().color_theme,
-            ColorTheme::TokyoNight
+            ColorTheme::DEFAULT
         );
     }
 
