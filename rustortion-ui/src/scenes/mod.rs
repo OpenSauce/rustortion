@@ -230,7 +230,8 @@ pub fn all() -> Vec<Scene> {
             (900.0, 700.0),
             plugin_settings,
         ),
-        // PL-3: a 44.1 kHz model at 2x, so the NAM note warns.
+        // PL-3: a 44.1 kHz model against the scene's 48 kHz, so the NAM note warns. Kept at 1x:
+        // `SceneBackend` reports 1x to the NAM pane behind the sheet whatever the pick.
         Scene::new(
             "plugin-settings-mismatch-900x700",
             Plugin,
@@ -239,7 +240,6 @@ pub fn all() -> Vec<Scene> {
                 vec![
                     Message::TabSelected(Tab::Nam),
                     Message::Nam(NamTabMessage::ModelClicked(SCENE_RATE_MODEL.into())),
-                    Message::OversamplingChanged(2),
                     Message::OpenSettingsSheet,
                 ]
             },
@@ -1542,7 +1542,7 @@ mod tests {
     }
 
     /// PL-3: the sheet's NAM note, as `SharedApp::view` builds it, plain at rest and warning
-    /// with a 44.1 kHz model at 2x (the model's own rate, not the scene's 48 kHz).
+    /// with a 44.1 kHz model against the scene's 48 kHz.
     #[test]
     fn the_plugin_settings_scenes_show_the_nam_note_they_name() {
         use crate::components::dialogs::settings::NamNote;
