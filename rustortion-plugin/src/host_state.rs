@@ -16,6 +16,22 @@ pub const CHAIN_STATE_KEY: &str = "chain_state";
 /// Persist key of [`CurrentPreset`]; written only when there is one.
 pub const CURRENT_PRESET_KEY: &str = "current_preset";
 
+/// Persist key marking a state taken before the instance played anything (DEF-1): loading
+/// it keeps the instance fresh. Older builds ignore it.
+pub const FRESH_INSERT_KEY: &str = "fresh_insert";
+
+/// DEF-1: whether a chainless restore plays the user's last preset instead of rule 4. Only a
+/// slot never loaded from a non-fresh state, still empty, at the default index.
+#[must_use]
+pub const fn takes_fresh_pick(
+    fresh: bool,
+    chained: bool,
+    has_current: bool,
+    preset_idx: i32,
+) -> bool {
+    fresh && !chained && !has_current && preset_idx == 0
+}
+
 /// The selected preset by identity, with the bytes it had when selected and the
 /// `preset_idx` value it was selected under.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -31,16 +47,29 @@ impl CurrentPreset {
     }
 }
 
-#[derive(Default)]
 struct ChainSlot {
     stages: Option<Vec<StageConfig>>,
     current: Option<CurrentPreset>,
+    /// No host state seen, or only states carrying [`FRESH_INSERT_KEY`].
+    fresh: bool,
+}
+
+impl Default for ChainSlot {
+    fn default() -> Self {
+        Self {
+            stages: None,
+            current: None,
+            fresh: true,
+        }
+    }
 }
 
 /// Chain, current preset and counters, read under one lock.
 pub struct ChainView {
     pub stages: Option<Vec<StageConfig>>,
     pub current: Option<CurrentPreset>,
+    /// See [`takes_fresh_pick`].
+    pub fresh: bool,
     pub revision: u64,
     pub edits: u64,
     /// Host state loads and host preset picks so far: what replaced the rig (UN-8).
@@ -49,16 +78,35 @@ pub struct ChainView {
 
 impl ChainView {
     /// The preset this state shows: for a chain, the current one (else the legacy index);
-    /// chainless, the one that plays.
+    /// chainless, the one that plays. `None` while a fresh pick is still to be made.
     #[must_use]
     pub fn shown_preset(&self, preset_idx: i32, list: &PluginPresets) -> Option<CurrentPreset> {
         match (&self.stages, &self.current) {
             (Some(_), Some(current)) => Some(current.clone()),
             (Some(_), None) => resolve_chainless(None, preset_idx, list).map(|r| r.current),
-            (None, current) => {
-                resolve_chainless(current.as_ref(), preset_idx, list).map(|r| r.current)
-            }
+            (None, _) => self.chainless(preset_idx, list).map(|r| r.current),
         }
+    }
+
+    /// See [`takes_fresh_pick`].
+    #[must_use]
+    pub const fn takes_fresh_pick(&self, preset_idx: i32) -> bool {
+        takes_fresh_pick(
+            self.fresh,
+            self.stages.is_some(),
+            self.current.is_some(),
+            preset_idx,
+        )
+    }
+
+    /// [`resolve_chainless`] for this state, except that a slot awaiting its fresh pick
+    /// resolves to nothing: only a restore makes that pick, so no other path plays rule 4 for it.
+    #[must_use]
+    pub fn chainless(&self, preset_idx: i32, list: &PluginPresets) -> Option<Resolved> {
+        if self.takes_fresh_pick(preset_idx) {
+            return None;
+        }
+        resolve_chainless(self.current.as_ref(), preset_idx, list)
     }
 }
 
@@ -124,6 +172,7 @@ impl PersistedChain {
         ChainView {
             stages: guard.stages.clone(),
             current: guard.current.clone(),
+            fresh: guard.fresh,
             revision: self.revision(),
             edits: self.edits(),
             replaced: (self.generation(), self.host_picks.load(Ordering::Acquire)),
@@ -140,14 +189,15 @@ impl PersistedChain {
         self.lock().current.as_ref().map(|c| c.preset_ref.clone())
     }
 
-    /// The current preset's identity and whether a chain is stored, in one read.
-    pub fn identity(&self) -> (Option<(PresetRef, i32)>, bool) {
+    /// The current preset's identity, whether a chain is stored and whether the slot is
+    /// fresh, in one read.
+    pub fn identity(&self) -> (Option<(PresetRef, i32)>, bool, bool) {
         let guard = self.lock();
         let identity = guard
             .current
             .as_ref()
             .map(|c| (c.preset_ref.clone(), c.host_idx));
-        (identity, guard.stages.is_some())
+        (identity, guard.stages.is_some(), guard.fresh)
     }
 
     /// Editor write, made only if nothing else changed the chain since the editor saw
@@ -219,9 +269,18 @@ impl PersistedChain {
         self.revision.fetch_add(1, Ordering::AcqRel);
     }
 
-    fn load_from_host(&self, stages: Option<Vec<StageConfig>>, current: Option<CurrentPreset>) {
+    fn load_from_host(
+        &self,
+        stages: Option<Vec<StageConfig>>,
+        current: Option<CurrentPreset>,
+        fresh: bool,
+    ) {
         let mut guard = self.lock();
-        *guard = ChainSlot { stages, current };
+        *guard = ChainSlot {
+            stages,
+            current,
+            fresh,
+        };
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.revision.fetch_add(1, Ordering::AcqRel);
         drop(guard);
@@ -254,6 +313,9 @@ unsafe impl Params for PersistedChain {
                 Err(err) => log::warn!("Could not serialize current_preset: {err}"),
             }
         }
+        if guard.fresh && guard.stages.is_none() && guard.current.is_none() {
+            serialized.insert(FRESH_INSERT_KEY.to_owned(), "true".to_owned());
+        }
         drop(guard);
         serialized
     }
@@ -280,7 +342,9 @@ unsafe impl Params for PersistedChain {
                 .inspect_err(|err| log::warn!("Could not deserialize current_preset: {err}"))
                 .ok()
         });
-        self.load_from_host(stages, current);
+        // Presence only: this can run on the audio thread, so nothing else is read (DEF-1 B5).
+        let fresh = serialized.contains_key(FRESH_INSERT_KEY);
+        self.load_from_host(stages, current, fresh);
     }
 }
 
@@ -348,9 +412,13 @@ pub fn resolve_chainless(
 pub fn shown_ref(
     identity: Option<(&PresetRef, i32)>,
     chained: bool,
+    fresh: bool,
     preset_idx: i32,
     list: &PluginPresets,
 ) -> Option<PresetRef> {
+    if takes_fresh_pick(fresh, chained, identity.is_some(), preset_idx) {
+        return None;
+    }
     let snapshot_idx = match identity {
         Some((preset_ref, _)) if chained => return Some(preset_ref.clone()),
         Some((_, host_idx)) => Some(host_idx),
@@ -481,9 +549,23 @@ mod tests {
         assert!(restored.get().is_none());
     }
 
+    /// A state loaded without the marker: no longer fresh, so it serialises as before DEF-1.
+    fn loaded_empty() -> PersistedChain {
+        let chain = PersistedChain::default();
+        chain.deserialize_fields(&fields(Some("null")));
+        chain
+    }
+
+    /// [`fields`] plus the DEF-1 fresh marker.
+    fn fresh_fields() -> BTreeMap<String, String> {
+        let mut state = fields(Some("null"));
+        state.insert("fresh_insert".to_owned(), "true".to_owned());
+        state
+    }
+
     #[test]
     fn absent_current_preset_is_not_serialised() {
-        let chain = PersistedChain::default();
+        let chain = loaded_empty();
         assert_eq!(chain.serialize_fields(), fields(Some("null")));
         editor_store(&chain, &two_stages());
         assert_eq!(chain.serialize_fields(), fields(Some(TWO_STAGES_JSON)));
@@ -690,26 +772,115 @@ mod tests {
         let alpha = PresetRef::factory("Alpha");
         // Chained: the current preset, whatever the index.
         assert_eq!(
-            shown_ref(Some((&alpha, 1)), true, 0, &list),
+            shown_ref(Some((&alpha, 1)), true, false, 0, &list),
             Some(alpha.clone())
         );
         // Chainless: rule 2, rule 3 (and its out-of-range case).
         assert_eq!(
-            shown_ref(Some((&alpha, 1)), false, 1, &list),
+            shown_ref(Some((&alpha, 1)), false, false, 1, &list),
             Some(alpha.clone())
         );
         assert_eq!(
-            shown_ref(Some((&alpha, 1)), false, 0, &list),
+            shown_ref(Some((&alpha, 1)), false, false, 0, &list),
             Some(PresetRef::factory("Zed"))
         );
-        assert_eq!(shown_ref(Some((&alpha, 1)), false, 9, &list), Some(alpha));
+        assert_eq!(
+            shown_ref(Some((&alpha, 1)), false, false, 9, &list),
+            Some(alpha)
+        );
         // No current preset: rule 4, chained or not.
         let factory = crate::factory::plugin_presets();
         assert_eq!(
-            shown_ref(None, true, 4, factory),
+            shown_ref(None, true, false, 4, factory),
             Some(PresetRef::factory("Crunch"))
         );
-        assert_eq!(shown_ref(None, false, 12, factory), None);
+        assert_eq!(shown_ref(None, false, false, 12, factory), None);
+    }
+
+    // --- DEF-1: the fresh-insert marker ---
+
+    #[test]
+    fn the_marker_is_written_only_while_fresh_and_empty() {
+        assert_eq!(PersistedChain::default().serialize_fields(), fresh_fields());
+
+        // Gone after an adopt, an editor pick, an editor chain write or a host pick.
+        let adopted = PersistedChain::default();
+        assert!(adopted.adopt_resolved(adopted.revision(), None, current("Crunch", 0, 1.0)));
+        let picked = PersistedChain::default();
+        assert!(picked.store_current_from_editor(current("Crunch", 4, 1.0), picked.revision()));
+        let edited = PersistedChain::default();
+        editor_store(&edited, &two_stages());
+        let host_picked = PersistedChain::default();
+        assert!(host_picked.clear_for_preset(0, current("Crunch", 4, 1.0)));
+        for chain in [adopted, picked, edited, host_picked] {
+            assert!(!chain.serialize_fields().contains_key(FRESH_INSERT_KEY));
+        }
+    }
+
+    #[test]
+    fn loading_the_marker_keeps_the_slot_fresh_and_its_absence_clears_it() {
+        let chain = PersistedChain::default();
+        assert!(chain.snapshot().fresh);
+        chain.deserialize_fields(&fields(Some("null")));
+        assert!(!chain.snapshot().fresh, "a state without the marker");
+        assert_eq!(chain.generation(), 1);
+
+        chain.deserialize_fields(&fresh_fields());
+        let view = chain.snapshot();
+        assert!(view.fresh && view.stages.is_none() && view.current.is_none());
+        assert_eq!(
+            chain.generation(),
+            2,
+            "a marker load still counts as a load"
+        );
+        assert_eq!(chain.serialize_fields(), fresh_fields());
+    }
+
+    #[test]
+    fn the_fresh_rule_needs_an_empty_fresh_slot_at_index_0() {
+        assert!(takes_fresh_pick(true, false, false, 0));
+        assert!(!takes_fresh_pick(false, false, false, 0), "a legacy state");
+        assert!(!takes_fresh_pick(true, true, false, 0), "a chain");
+        assert!(!takes_fresh_pick(true, false, true, 0), "a current preset");
+        assert!(!takes_fresh_pick(true, false, false, 4), "a moved index");
+    }
+
+    /// B7: until a restore makes the pick, no other resolver plays or shows rule 4's Bitey.
+    #[test]
+    fn a_slot_awaiting_its_fresh_pick_resolves_to_nothing_elsewhere() {
+        let list = crate::factory::plugin_presets();
+        let chain = PersistedChain::default();
+        chain.deserialize_fields(&fresh_fields());
+        let view = chain.snapshot();
+        assert!(view.chainless(0, list).is_none());
+        assert!(view.shown_preset(0, list).is_none());
+        let (identity, chained, fresh) = chain.identity();
+        assert_eq!(
+            shown_ref(
+                identity.as_ref().map(|(r, i)| (r, *i)),
+                chained,
+                fresh,
+                0,
+                list
+            ),
+            None
+        );
+
+        // A marker state at a moved index keeps rule 4: Crunch at 4.
+        assert_eq!(
+            view.chainless(4, list).map(|r| r.current.preset_ref),
+            Some(PresetRef::factory("Crunch"))
+        );
+        assert_eq!(
+            shown_ref(None, false, true, 4, list),
+            Some(PresetRef::factory("Crunch"))
+        );
+        // A legacy state at 0 keeps rule 4: Bitey.
+        let legacy = loaded_empty().snapshot();
+        assert_eq!(
+            legacy.chainless(0, list).map(|r| r.current.preset_ref),
+            Some(PresetRef::factory("Bitey"))
+        );
     }
 
     #[test]
@@ -731,7 +902,9 @@ mod tests {
 
     #[test]
     fn serialises_byte_identical_to_the_old_option_vec_format() {
-        let chain = PersistedChain::default();
+        // DEF-1 B3: a never-loaded empty chain adds the fresh marker; a loaded one does not.
+        assert_eq!(PersistedChain::default().serialize_fields(), fresh_fields());
+        let chain = loaded_empty();
         assert_eq!(chain.serialize_fields(), fields(Some("null")));
 
         editor_store(&chain, &[]);

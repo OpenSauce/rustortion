@@ -397,10 +397,11 @@ static SEED_FAILURE_SHOWN: AtomicBool = AtomicBool::new(false);
 
 /// The selected preset as the restore rules show it, from the persisted state now.
 fn shown_target(params: &RustortionParams, shared: &SharedState) -> Option<PresetRef> {
-    let (identity, chained) = params.chain_state.identity();
+    let (identity, chained, fresh) = params.chain_state.identity();
     shown_ref(
         identity.as_ref().map(|(r, i)| (r, *i)),
         chained,
+        fresh,
         params.preset_idx.value(),
         shared.embedded(),
     )
@@ -566,17 +567,22 @@ pub fn apply_ui(app: &mut SharedApp<PluginBackend>, message: Message) -> UpdateR
         Trigger::Saved(written) => after == Some(&written) || moved,
         Trigger::Moves { reply } => moved && !(reply && is_repoint(before.as_ref(), after)),
     };
-    if capture {
-        capture_selected(app);
+    if capture
+        && capture_selected(app)
+        && let Some(selected) = app.preset_handler.selected_ref()
+    {
+        // DEF-1: the next fresh insert starts here.
+        app.backend.shared_state().remember_preset(&selected.name);
     }
     result
 }
 
 /// Record the selected preset and write its host number (PS-5b §1). On the embedded
 /// read-only list a manifest name is its `Factory` entry at its manifest position.
-fn capture_selected(app: &SharedApp<PluginBackend>) {
+/// True if recorded (a stale editor's capture is refused).
+fn capture_selected(app: &SharedApp<PluginBackend>) -> bool {
     let Some(selected) = app.preset_handler.selected_ref().cloned() else {
-        return;
+        return false;
     };
     let embedded = app.backend.shared_state().embedded();
     let local = !app.backend.capabilities().has_preset_management;
@@ -610,7 +616,7 @@ fn capture_selected(app: &SharedApp<PluginBackend>) {
             (selected, preset, number)
         }
     };
-    app.backend.capture_preset(preset_ref, preset, number);
+    app.backend.capture_preset(preset_ref, preset, number)
 }
 
 fn boot(
@@ -687,6 +693,9 @@ pub fn startup(
     // this window outlives that cycle. `PluginBackend` resolves each of them
     // from `SharedState` per call instead; `host_sync` follows later changes.
 
+    // Opened before the first activation: the fresh pick is made and recorded here (DEF-1).
+    crate::ensure_fresh_pick(params, shared_state);
+
     // The chain, current preset and revision in one read, then the preset index: a load
     // landing in between moves the counters, and the next sync catches it.
     let generation = params.chain_state.generation();
@@ -724,7 +733,19 @@ pub fn startup(
 
     // Show the IR the engine is running. `set_available_irs` picked the first one.
     let preset_ir = shown.as_ref().and_then(|c| c.preset.ir_name.clone());
-    ir_cabinet.set_selected_ir(params.saved_ir_or(preset_ir));
+    let selected_ir = params.saved_ir_or(preset_ir);
+    let cab_off_preset = selected_ir.is_none()
+        && shown
+            .as_ref()
+            .is_some_and(|c| c.preset.ir_enabled == Some(false));
+    ir_cabinet.set_selected_ir(selected_ir);
+
+    // DEF-1: a fresh insert on a preset that ships with the cab off (NAM Starter) turns the
+    // switch off as a GUI pick does. First window only, so a cab turned back on stays on.
+    if shared_state.first_editor_window() && view.fresh && cab_off_preset && !ir_bypassed {
+        backend.set_ir_bypass(true);
+        ir_cabinet.set_bypassed(true);
+    }
 
     // Until the folder is read: the embedded list, read-only, plus the shown preset if it
     // is not among them, so the right name shows from the first frame.

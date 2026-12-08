@@ -321,6 +321,7 @@ mod tests {
         let params = RustortionParams::default();
         let fields = params.serialize_fields();
         let keys: Vec<&str> = fields.keys().map(String::as_str).collect();
+        // DEF-1: a never-activated, never-loaded instance adds the fresh marker.
         assert_eq!(
             keys,
             [
@@ -328,10 +329,12 @@ mod tests {
                 "chain_state",
                 "color_theme",
                 "editor_size",
+                "fresh_insert",
                 "ir_name",
                 "oversampling_factor"
             ]
         );
+        assert_eq!(fields["fresh_insert"], "true");
         assert_eq!(fields["chain_state"], "null");
         assert_eq!(fields["editor_size"], "null");
         assert_eq!(fields["color_theme"], r#""tokyo_night""#);
