@@ -353,9 +353,7 @@ impl<B: ParamBackend> SharedApp<B> {
             Message::ThemeChanged(theme) => self.theme = theme,
             // A failed save keeps the pick for this session (RL-3l §4).
             Message::LanguageChanged(language) => {
-                i18n::set_language(language);
-                if let Err(e) = self.backend.save_language(language) {
-                    let line = fill(tr!(status_language_not_saved), &[&e]);
+                if let Some(line) = pick_language(&self.backend, language, i18n::set_language) {
                     self.status.report(StatusKind::Error, line, None);
                 }
             }
@@ -909,6 +907,20 @@ impl<B: ParamBackend> SharedApp<B> {
 fn report_undoable(status: &mut StatusSlot, line: String) {
     let undo = StatusAction::new(tr!(undo), Message::Undo);
     status.report_as(history::UNDO_LINE, StatusKind::Info, line, Some(undo));
+}
+
+/// Applies a language pick through `set` and saves it per user; `Some` is the line saying the
+/// save failed. Tests pass a recording `set`: the global language is shared across test threads.
+fn pick_language(
+    backend: &impl ParamBackend,
+    language: i18n::Language,
+    set: impl FnOnce(i18n::Language),
+) -> Option<String> {
+    set(language);
+    backend
+        .save_language(language)
+        .err()
+        .map(|e| fill(tr!(status_language_not_saved), &[&e]))
 }
 
 /// The rigs store the same (a preset's JSON; `StageConfig` has no `PartialEq`).

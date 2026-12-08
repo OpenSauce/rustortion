@@ -558,19 +558,38 @@ fn the_settings_sheet_opens_and_closes() {
 }
 
 /// PL-4 (RL-3l-b): the pick applies at once and is saved per user through the backend.
+/// Through `pick_language`'s setter: no test may switch the shared global away from English.
 #[test]
 fn a_language_pick_applies_at_once_and_is_saved_through_the_backend() {
-    use crate::i18n::{Language, get_language, set_language};
-    let mut picked = app(Vec::new());
-    picked.update(Message::LanguageChanged(Language::ZhCn));
-    // Back to English at once: other tests in this binary read the global language.
-    let switched = get_language();
-    set_language(Language::English);
-    assert_eq!(switched, Language::ZhCn);
+    use crate::i18n::Language;
+    let picked = app(Vec::new());
+    let mut set = None;
+    let line = pick_language(&picked.backend, Language::ZhCn, |l| set = Some(l));
+    assert_eq!(set, Some(Language::ZhCn));
     assert_eq!(calls(&picked), [Call::SaveLanguage(Language::ZhCn)]);
-    assert_eq!(status_text(&picked), None, "a saved pick reports nothing");
+    assert_eq!(line, None, "a saved pick reports nothing");
 
-    // A failed save keeps the pick for this session and says why in the slot.
+    // A failed save still applies the pick for this session and says why.
+    let failing = MockBackend {
+        language_error: Some("read-only file system"),
+        ..app(Vec::new()).backend
+    };
+    let mut set = None;
+    let line = pick_language(&failing, Language::ZhCn, |l| set = Some(l));
+    assert_eq!(set, Some(Language::ZhCn));
+    assert_eq!(
+        failing.calls.lock().unwrap().as_slice(),
+        [Call::SaveLanguage(Language::ZhCn)]
+    );
+    let line = line.expect("a failed save reports a line");
+    assert!(line.contains("read-only file system"), "{line}");
+}
+
+/// The `update` arm reports a failed save in the slot (English only: a no-op on the global).
+#[test]
+fn a_failed_language_save_shows_an_error_line() {
+    use crate::i18n::{Language, set_language};
+    set_language(Language::English);
     let mut failing = app_with(
         MockBackend {
             language_error: Some("read-only file system"),
@@ -579,22 +598,13 @@ fn a_language_pick_applies_at_once_and_is_saved_through_the_backend() {
         Vec::new(),
     );
     failing.update(Message::LanguageChanged(Language::English));
-    assert_eq!(get_language(), Language::English);
     assert_eq!(calls(&failing), [Call::SaveLanguage(Language::English)]);
     let shown = failing.status.shown(failing.bar_state());
     let Some(crate::components::status_slot::Shown::Line { kind, text, .. }) = shown else {
         panic!("no status line: {shown:?}");
     };
     assert_eq!(kind, StatusKind::Error);
-    // Either language: other tests in this binary switch the global one.
-    assert!(
-        [
-            "Could not save the language: read-only file system",
-            "无法保存语言：read-only file system"
-        ]
-        .contains(&text),
-        "{text}"
-    );
+    assert_eq!(text, "Could not save the language: read-only file system");
 }
 
 #[test]

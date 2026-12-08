@@ -16,13 +16,11 @@ use crate::font::{Icon, icon};
 use crate::i18n::{self, LANGUAGES};
 use crate::messages::Message;
 use crate::stages::StageConfig;
-use crate::theme::{self, ColorTheme, ICON_CELL, ROW_GAP, SPACE_M};
+use crate::theme::{self, ColorTheme, ICON_CELL, LABEL_COLUMN, ROW_GAP, SPACE_M};
 use crate::tr;
 
 /// The plugin sheet's width (PL-1; H-13: sheets are 640 / 480 / 360).
 pub const SHEET_WIDTH: f32 = 480.0;
-/// The plugin sheet's label column (PL-1).
-pub const LABEL_COLUMN: f32 = 144.0;
 /// The ⚙ glyph size (P-3).
 const GEAR_SIZE: f32 = 22.0;
 
