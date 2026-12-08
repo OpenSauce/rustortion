@@ -206,6 +206,7 @@ pub struct Translations {
     pub stage_nam: &'static str,
     pub nam_native_rate: &'static str,
     pub nam_rate_mismatch_title: &'static str,
+    pub nam_rate_mismatch_short: &'static str,
     pub nam_rate_mismatch_explain: &'static str,
     pub nam_rate_mismatch_tooltip: &'static str,
     pub nam_rate_model: &'static str,
@@ -362,6 +363,8 @@ pub struct Translations {
     pub nam_edge_output: &'static str,
     pub nam_edge_cab: &'static str,
     pub nam_goes_after: &'static str,
+    pub nam_hint_add: &'static str,
+    pub nam_hint_add_first: &'static str,
     pub nam_cab_section: &'static str,
     pub nam_ir_not_found: &'static str,
     pub nam_ir_previous_playing: &'static str,
@@ -590,6 +593,7 @@ pub static EN: Translations = Translations {
     stage_nam: "NAM",
     nam_native_rate: "Native rate",
     nam_rate_mismatch_title: "BYPASSED: sample rate mismatch",
+    nam_rate_mismatch_short: "Sample rate mismatch",
     nam_rate_mismatch_explain: "NAM models are not resampled, so this stage passes the dry signal through unchanged.",
     nam_rate_mismatch_tooltip: "Different rate from the engine: this model would be bypassed",
     nam_rate_model: "Model",
@@ -746,6 +750,8 @@ pub static EN: Translations = Translations {
     nam_edge_output: "Output",
     nam_edge_cab: "Cab IR",
     nam_goes_after: "It will go after:",
+    nam_hint_add: "Add an empty NAM stage after this one",
+    nam_hint_add_first: "Add an empty NAM stage",
     nam_cab_section: "CAB",
     nam_ir_not_found: "IR not found",
     nam_ir_previous_playing: "The previous cab may still be playing.",
@@ -964,6 +970,7 @@ pub static ZH_CN: Translations = Translations {
     stage_nam: "NAM",
     nam_native_rate: "原始采样率",
     nam_rate_mismatch_title: "已旁通：采样率不匹配",
+    nam_rate_mismatch_short: "采样率不匹配",
     nam_rate_mismatch_explain: "NAM 模型不会被重采样，因此该模块会直接输出未处理的干信号。",
     nam_rate_mismatch_tooltip: "与引擎采样率不同：该模型将被旁通",
     nam_rate_model: "模型",
@@ -1120,6 +1127,8 @@ pub static ZH_CN: Translations = Translations {
     nam_edge_output: "输出",
     nam_edge_cab: "箱体 IR",
     nam_goes_after: "将插入到以下模块之后：",
+    nam_hint_add: "在此模块之后添加一个空的 NAM 模块",
+    nam_hint_add_first: "添加一个空的 NAM 模块",
     nam_cab_section: "箱体",
     nam_ir_not_found: "未找到 IR",
     nam_ir_previous_playing: "之前的箱体可能仍在播放。",
@@ -1559,6 +1568,32 @@ mod tests {
                 |t| t.stages_empty,
                 "No stages on this tab yet. Add one below.",
                 "此页还没有级。请在下方添加。",
+            ),
+        ];
+        for (get, en, zh) in keys {
+            assert_eq!((get(&EN), get(&ZH_CN)), (en, zh));
+        }
+    }
+
+    /// RL-4 §L: `+ NAM`'s hints (SW-8), ZH as the designer drafted them; the rate words of a
+    /// word's hint (SW-5, orchestrator ruling on RL-4a taste 2).
+    #[test]
+    fn nam_switcher_keys_match_rl4_section_l() {
+        let keys: [(Getter, &str, &str); 3] = [
+            (
+                |t| t.nam_rate_mismatch_short,
+                "Sample rate mismatch",
+                "采样率不匹配",
+            ),
+            (
+                |t| t.nam_hint_add,
+                "Add an empty NAM stage after this one",
+                "在此模块之后添加一个空的 NAM 模块",
+            ),
+            (
+                |t| t.nam_hint_add_first,
+                "Add an empty NAM stage",
+                "添加一个空的 NAM 模块",
             ),
         ];
         for (get, en, zh) in keys {

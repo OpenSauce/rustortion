@@ -149,6 +149,7 @@ impl<B: ParamBackend> SharedApp<B> {
             self.refresh_edited();
         }
         self.retext_chain_hint();
+        self.retext_nam_hints();
         if !self.gate_poll_wanted() {
             self.gate_meters.stopped();
         }
@@ -485,6 +486,10 @@ impl<B: ParamBackend> SharedApp<B> {
                     fill(tr!(step_add), &[&history::stage_label(StageType::Nam, at)])
                 };
                 (fixed(name), None, false)
+            }
+            Message::Nam(NamTabMessage::AddStage) => {
+                let label = history::stage_label(StageType::Nam, self.nam_insert_index());
+                (fixed(fill(tr!(step_add), &[&label])), None, false)
             }
             Message::IrSelected(_) | Message::IrBypassed(_) if !loading => {
                 (fixed(tr!(step_cabinet_ir).to_owned()), None, false)

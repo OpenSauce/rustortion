@@ -32,7 +32,7 @@ use crate::backend::{ParamBackend, Trim};
 use crate::components::dialogs::common::over;
 use crate::components::dialogs::settings;
 use crate::components::ir_cabinet_control::IrCabinetControl;
-use crate::components::nam_browser::NamBrowser;
+use crate::components::nam_browser::{self, NamBrowser};
 use crate::components::peak_meter::PeakMeterDisplay;
 use crate::components::pitch_shift_control::PitchShiftControl;
 use crate::components::preset_bar::{Recording, ShareLooks};
@@ -468,6 +468,81 @@ pub fn all() -> Vec<Scene> {
                 Message::Nam(NamTabMessage::FilterChanged("scene".into())),
             ]
         }),
+        // RL-4 SW: the switcher row in Rail (`states.png` S1–S13).
+        Scene::new(
+            "standalone-nam-none-rail-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || {
+                vec![
+                    Message::TabSelected(Tab::Nam),
+                    Message::RemoveStage(SCENE_NAM_INDEX),
+                ]
+            },
+        )
+        .with_theme(ColorTheme::Rail),
+        Scene::new(
+            "standalone-nam-empty-rail-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || vec![Message::TabSelected(Tab::Nam), add_nam()],
+        )
+        .with_theme(ColorTheme::Rail),
+        Scene::new(
+            "standalone-nam-hint-rail-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || {
+                vec![
+                    Message::TabSelected(Tab::Nam),
+                    add_nam(),
+                    Message::Status(StatusMessage::Hint {
+                        key: HintKey::Indexed(nam_browser::WORD_HINT, SCENE_NAM_INDEX),
+                        // The scene chain's NAM stage at the scene backend's 48 kHz.
+                        text: nam_browser::word_hint(
+                            SCENE_NAM_INDEX,
+                            &NamConfig {
+                                model_name: Some(SCENE_NAM_MODEL.to_owned()),
+                                ..NamConfig::default()
+                            },
+                            48_000,
+                        )
+                        .into(),
+                    }),
+                ]
+            },
+        )
+        .with_theme(ColorTheme::Rail),
+        Scene::new(
+            "standalone-nam-nine-rail-800x600",
+            Standalone,
+            (800.0, 600.0),
+            nine_nam_stages,
+        )
+        .with_theme(ColorTheme::Rail),
+        Scene::new(
+            "plugin-nam-nine-rail-900x700",
+            Plugin,
+            (900.0, 700.0),
+            nine_nam_stages,
+        )
+        .with_theme(ColorTheme::Rail),
+        Scene::new(
+            "standalone-nam-full-rail-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || {
+                vec![
+                    Message::TabSelected(Tab::Nam),
+                    Message::SetStages(full_chain()),
+                    Message::Status(StatusMessage::Hint {
+                        key: HintKey::Named(nam_browser::ADD_HINT),
+                        text: crate::tr!(nam_chain_full).into(),
+                    }),
+                ]
+            },
+        )
+        .with_theme(ColorTheme::Rail),
         // RL-2 I-2/I-3: Lowpass off (dim slider and value, full-contrast checkbox and name).
         Scene::new(
             "standalone-input-800x600",
@@ -790,6 +865,42 @@ fn input_shifted() -> Vec<Message> {
     ]
 }
 
+/// `+ NAM` pressed: an empty stage after the selected one (SW-7, NU-6).
+const fn add_nam() -> Message {
+    Message::Nam(NamTabMessage::AddStage)
+}
+
+/// Nine NAM stages between a gate and an EQ, NAM 2 selected (`nam-many-800x600.png`, S11):
+/// NAM 4 bypassed, NAM 6 missing its model, NAM 9 at 44.1 kHz, so the words wrap.
+fn nine_nam_stages() -> Vec<Message> {
+    let nam = |model: &str, bypassed: bool| {
+        StageConfig::Nam(NamConfig {
+            model_name: Some(model.to_owned()),
+            bypassed,
+            ..NamConfig::default()
+        })
+    };
+    const TWIN: &str = "Scene Amps/Clean Twin";
+    let chain = vec![
+        StageConfig::from(StageType::NoiseGate),
+        nam(SCENE_NAM_MODEL, false),
+        nam(TWIN, false),
+        nam(SCENE_NAM_MODEL, true),
+        nam(SCENE_NO_LOUDNESS_MODEL, false),
+        nam(SCENE_MISSING_MODEL, false),
+        nam(TWIN, false),
+        nam(SCENE_NAM_MODEL, false),
+        nam(SCENE_RATE_MODEL, false),
+        nam(TWIN, false),
+        StageConfig::from(StageType::Eq),
+    ];
+    vec![
+        Message::SetStages(chain),
+        Message::TabSelected(Tab::Nam),
+        Message::Nam(NamTabMessage::StageFocused(1)),
+    ]
+}
+
 /// The scene chain padded with Levels to the chain's capacity.
 fn full_chain() -> Vec<StageConfig> {
     let mut chain = scene_chain();
@@ -1098,6 +1209,24 @@ fn edit(app: &mut SharedApp<SceneBackend>) {
 pub fn zh_cn() -> Vec<Scene> {
     let zh = |id, prepare| bar(id, prepare).in_zh_cn();
     vec![
+        // RL-4 SW-8 in ZH: `+ NAM` pressed, the pointer back on it.
+        Scene::new(
+            "standalone-nam-empty-zh-rail-800x600",
+            Shell::Standalone,
+            (800.0, 600.0),
+            || {
+                vec![
+                    Message::TabSelected(Tab::Nam),
+                    add_nam(),
+                    Message::Status(StatusMessage::Hint {
+                        key: HintKey::Named(nam_browser::ADD_HINT),
+                        text: crate::tr!(nam_hint_add).into(),
+                    }),
+                ]
+            },
+        )
+        .with_theme(ColorTheme::Rail)
+        .in_zh_cn(),
         zh("standalone-bar-zh-rail-800x600", |_| {}),
         zh("standalone-bar-zh-overwrite-rail-800x600", |app| {
             type_name(app, "Scene Lead");

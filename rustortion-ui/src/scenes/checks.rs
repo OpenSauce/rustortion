@@ -1665,3 +1665,124 @@ fn a_latched_meter_is_outlined_under_the_pointer_and_a_clear_one_is_not() {
         }
     }
 }
+
+/// What a click at `at` on scene `id` sends.
+fn nam_click(id: &str, at: Point) -> Vec<Message> {
+    let scene = by_id(id).expect("scene");
+    let app = scene.app();
+    click_at(scene.root(&app), scene.size, at).expect("click")
+}
+
+/// The NAM tab's messages among `sent`.
+fn nam_tab_sent(sent: &[Message]) -> Vec<String> {
+    sent.iter()
+        .filter_map(|m| match m {
+            Message::Nam(msg) => Some(format!("{msg:?}")),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_switcher_and_plus_nam_stay_put_while_the_stage_scrolls() {
+    // PN-2: the switcher row (126–150) is outside the scrollable; a short window makes the
+    // rate notice's unit scroll under it.
+    let mut scene = by_id("standalone-nam-rate-800x600").expect("scene");
+    scene.size = Size::new(800.0, 420.0);
+    let top = render(&scene).expect("render");
+    scene.scrolled_to_end = Some(crate::components::nam_browser::STAGE_SCROLL_ID);
+    let end = render(&scene).expect("render");
+    let differs = |ys: std::ops::Range<u32>| {
+        ys.flat_map(|y| (373..780).map(move |x| (x, y)))
+            .any(|(x, y)| pixel(&top, x, y) != pixel(&end, x, y))
+    };
+    assert!(!differs(126..150), "the switcher scrolled with the stage");
+    assert!(differs(160..300), "the stage did not scroll");
+}
+
+#[test]
+fn a_word_selects_its_stage_and_plus_nam_adds_until_the_chain_is_full() {
+    // SW-4, SW-6: nine stages, NAM 2 selected; NAM 3 on the first line (126–150), NAM 8 first
+    // on the second (150–174). The word's cell is the line's full height.
+    let nine = "standalone-nam-nine-rail-800x600";
+    for y in [127.0, 138.0, 148.0] {
+        assert_eq!(
+            nam_tab_sent(&nam_click(nine, Point::new(440.0, y))),
+            ["StageFocused(2)"],
+            "NAM 3 at y {y}"
+        );
+    }
+    assert_eq!(
+        nam_tab_sent(&nam_click(nine, Point::new(390.0, 162.0))),
+        ["StageFocused(7)"]
+    );
+    assert!(
+        nam_tab_sent(&nam_click(nine, Point::new(390.0, 138.0))).is_empty(),
+        "the selected word does nothing"
+    );
+    // SW-7, SW-8: `+ NAM` (732–774) on the first line; off on a full chain, with its hint.
+    assert_eq!(
+        nam_tab_sent(&nam_click(nine, Point::new(752.0, 138.0))),
+        ["AddStage"]
+    );
+    let full = nam_click("standalone-nam-full-rail-800x600", Point::new(752.0, 138.0));
+    assert!(nam_tab_sent(&full).is_empty(), "{full:?}");
+    assert!(
+        full.iter().any(|m| matches!(
+            m,
+            Message::Status(StatusMessage::Hint { text, .. }) if text == crate::tr!(nam_chain_full)
+        )),
+        "{full:?}"
+    );
+}
+
+#[test]
+fn the_switcher_line_lands_where_the_mockups_draw_it() {
+    // SW-1, SW-2, SW-6 at 800 (`states.png` S11): NAM 2's underline from 373 on 148–149, where
+    // a one-line row's hairline is; the hairline under the second line at 173; no ink past 774.
+    let scene = by_id("standalone-nam-nine-rail-800x600").expect("scene");
+    let p = scene.theme.palette();
+    let r = render(&scene).expect("render");
+    let accent = rgb(p.accent);
+    let under: Vec<u32> = (140..175)
+        .filter(|&y| pixel(&r, 373, y) == accent)
+        .collect();
+    assert_eq!(under, [148, 149]);
+    assert_ne!(
+        pixel(&r, 372, 148),
+        accent,
+        "the underline starts at the pane edge"
+    );
+    let line = rgb(p.line);
+    let hairline = |r: &Rendered, xs: std::ops::Range<u32>| -> Vec<u32> {
+        (140..190)
+            .filter(|&y| xs.clone().all(|x| pixel(r, x, y) == line))
+            .collect()
+    };
+    assert_eq!(hairline(&r, 373..780), [173]);
+    let window = rgb(p.window);
+    let ink_end = (373..800)
+        .filter(|&x| (129..145).any(|y| pixel(&r, x, y) != window))
+        .max();
+    assert!(ink_end.is_some_and(|x| x <= 774), "{ink_end:?}");
+    // SW-3: NAM 4's strike is one crisp row in its meta colour (x 488 is between glyphs).
+    let column: Vec<[u8; 3]> = (136..139).map(|y| pixel(&r, 488, y)).collect();
+    assert_eq!(column, [window, rgb(p.meta), window]);
+
+    // SW-9 (RL-4a M1): with no word the row is still 24 px; one word's underline covers the
+    // hairline at 148–149, as the tab underline does.
+    for (id, xs) in [
+        ("standalone-nam-none-rail-800x600", 373..780),
+        ("standalone-nam-empty-rail-800x600", 480..780),
+    ] {
+        let scene = by_id(id).expect("scene");
+        let r = render(&scene).expect("render");
+        assert_eq!(hairline(&r, xs), [149], "{id}");
+    }
+    let one = by_id("standalone-nam-empty-rail-800x600").expect("scene");
+    let r = render(&one).expect("render");
+    let under: Vec<u32> = (140..160)
+        .filter(|&y| pixel(&r, 430, y) == accent)
+        .collect();
+    assert_eq!(under, [148, 149], "NAM 4! underlined over the hairline");
+}

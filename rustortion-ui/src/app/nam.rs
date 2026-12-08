@@ -1,8 +1,9 @@
 use super::SharedApp;
 use crate::backend::ParamBackend;
-use crate::components::nam_browser::selection::ChainEdit;
-use crate::messages::{Message, NamTabMessage};
-use crate::stages::{NamMessage, StageConfig, StageMessage, StageType};
+use crate::components::nam_browser::{self, selection::ChainEdit};
+use crate::components::status_slot::HintKey;
+use crate::messages::{Message, NamTabMessage, StatusMessage};
+use crate::stages::{NamMessage, StageCategory, StageConfig, StageMessage, StageType};
 use crate::tabs::Tab;
 use rustortion_core::amp::chain::DEFAULT_CHAIN_CAPACITY;
 use rustortion_core::amp::stages::nam::NamConfig;
@@ -18,6 +19,12 @@ impl<B: ParamBackend> SharedApp<B> {
                 self.active_tab = Tab::Nam;
             }
             NamTabMessage::ModelClicked(key) => self.load_model(key),
+            NamTabMessage::AddStage => {
+                let at = self.nam_insert_index();
+                if let Some(idx) = self.insert_stage_at(at, StageConfig::from(StageType::Nam)) {
+                    self.nam_browser.focus_stage(idx);
+                }
+            }
             NamTabMessage::Rescan => {
                 // The browser reads the registry live each frame, so only the
                 // already-built stages need refreshing.
@@ -67,16 +74,58 @@ impl<B: ParamBackend> SharedApp<B> {
         }
     }
 
+    /// Re-text the switcher's hint while the pointer stays on it, so it follows the stage and
+    /// the chain (SW-5, SW-8): `+ NAM`'s own press can fill the chain under the pointer.
+    pub(super) fn retext_nam_hints(&mut self) {
+        match self.status.hint_key() {
+            Some(key @ HintKey::Named(nam_browser::ADD_HINT)) => {
+                let text = nam_browser::add_hint(
+                    self.stages.len() >= DEFAULT_CHAIN_CAPACITY,
+                    self.nam_browser.focused_stage(&self.stages).is_some(),
+                );
+                self.status.retext_hint(key, text);
+            }
+            Some(key @ HintKey::Indexed(nam_browser::WORD_HINT, idx)) => match self.stages.get(idx)
+            {
+                Some(StageConfig::Nam(cfg)) => {
+                    let engine_hz = self.backend.sample_rate() * self.backend.oversampling_factor();
+                    let text = nam_browser::word_hint(idx, cfg, engine_hz);
+                    self.status.retext_hint(key, text);
+                }
+                // The word is gone with its stage.
+                _ => self
+                    .status
+                    .update(StatusMessage::HintEnd(key), self.bar_state()),
+            },
+            _ => {}
+        }
+    }
+
+    /// Where `+ NAM` puts its stage: right after the selected NAM stage, else at the end of
+    /// the Amp section (SW-7).
+    pub(super) fn nam_insert_index(&self) -> usize {
+        self.nam_browser.focused_stage(&self.stages).map_or_else(
+            || self.category_end_index(StageCategory::Amp),
+            |idx| idx + 1,
+        )
+    }
+
     /// Insert `stage` at the end of its category and tell the backend. Returns its
     /// index, or `None` when the chain is full.
     pub(super) fn insert_stage(&mut self, stage: StageConfig) -> Option<usize> {
+        let idx = self.category_end_index(stage.category());
+        self.insert_stage_at(idx, stage)
+    }
+
+    /// Insert `stage` at `idx` and tell the backend; `None` when the chain is full.
+    fn insert_stage_at(&mut self, idx: usize, stage: StageConfig) -> Option<usize> {
         // Cap the chain so the engine's stage list never has to grow on the RT
         // thread. See `DEFAULT_CHAIN_CAPACITY`.
         if self.stages.len() >= DEFAULT_CHAIN_CAPACITY {
             return None;
         }
+        // Pending edits carry indices this insert would shift.
         self.flush_dirty_params();
-        let idx = self.category_end_index(stage.category());
         self.stages.insert(idx, stage);
         self.collapsed_stages.insert(idx, false);
         self.nam_browser.chain_edited(ChainEdit::Inserted(idx));

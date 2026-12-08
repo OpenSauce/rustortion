@@ -152,6 +152,9 @@ mod tests {
                 .map(|(words, _)| words.to_owned())
                 .or_else(|| (status == NamStatus::Empty).then(|| pane::pane_title(None)));
             assert_eq!(pane_words.map(|w| w.to_uppercase()), tag, "{case}");
+            // The switcher word warns for exactly the same stages (SW-3).
+            let (word, _) = pane::switcher_word(0, false, false, status);
+            assert_eq!(word.ends_with('!'), tag.is_some(), "{case}: switcher");
             // The list marks a model exactly when a stage holding it shows the rate notice.
             if let Some(model_hz) = model.and_then(rate) {
                 assert_eq!(
