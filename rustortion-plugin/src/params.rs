@@ -345,7 +345,8 @@ mod tests {
         assert_eq!(fields["fresh_insert"], "true");
         assert_eq!(fields["chain_state"], "null");
         assert_eq!(fields["editor_size"], "null");
-        assert_eq!(fields["color_theme"], r#""tokyo_night""#);
+        // A fresh instance stores the default theme (Sauce Dark since 2026-12-08).
+        assert_eq!(fields["color_theme"], r#""sauce_dark""#);
         assert_eq!(fields["ui_zoom"], "100");
 
         let revision = params.chain_state.revision();
@@ -522,7 +523,7 @@ mod tests {
         ]
         .into();
         params.deserialize_fields(&old_state);
-        assert_eq!(*params.color_theme.lock().unwrap(), ColorTheme::TokyoNight);
+        assert_eq!(*params.color_theme.lock().unwrap(), ColorTheme::DEFAULT);
         assert_eq!(*params.active_tab.lock().unwrap(), Tab::Nam);
         assert_eq!(params.chain_state.get().map(|s| s.len()), Some(1));
     }
@@ -543,7 +544,7 @@ mod tests {
         ]
         .into();
         params.deserialize_fields(&newer_state);
-        assert_eq!(*params.color_theme.lock().unwrap(), ColorTheme::TokyoNight);
+        assert_eq!(*params.color_theme.lock().unwrap(), ColorTheme::DEFAULT);
         assert_eq!(params.chain_state.get().map(|s| s.len()), Some(1));
         assert_eq!(params.saved_ir_or(None).as_deref(), Some("Loaded Cab"));
         assert_eq!(

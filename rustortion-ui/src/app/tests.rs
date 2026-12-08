@@ -654,7 +654,7 @@ fn the_chain_warns_for_an_unloaded_model_and_follows_the_ir_state() {
 #[test]
 fn theme_changed_sets_the_theme_both_ways() {
     let mut app = app(Vec::new());
-    assert_eq!(app.theme, ColorTheme::TokyoNight);
+    assert_eq!(app.theme, ColorTheme::DEFAULT);
     assert!(matches!(
         app.update(Message::ThemeChanged(ColorTheme::Rail)),
         UpdateResult::Handled(_)

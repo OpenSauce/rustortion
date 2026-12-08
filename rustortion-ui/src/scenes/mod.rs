@@ -1132,7 +1132,7 @@ fn bar_scenes() -> Vec<Scene> {
         }),
         // Row 4 (TB-8): edited: ` *` after the name, only the `*` accent; Update and Revert on.
         bar("standalone-bar-edited-rail-800x600", edit),
-        bar("standalone-bar-edited-800x600", edit).with_theme(ColorTheme::TokyoNight),
+        bar("standalone-bar-edited-800x600", edit).with_theme(ColorTheme::DEFAULT),
         // TB-17 with TB-8: the locked look-alike while edited, its `*` disabled like the name.
         bar("standalone-bar-edited-locked-rail-800x600", |app| {
             edit(app);
@@ -1787,7 +1787,7 @@ mod tests {
     }
 
     #[test]
-    fn scenes_draw_tokyo_night_unless_their_id_names_another_theme() {
+    fn scenes_draw_the_default_theme_unless_their_id_names_another() {
         const RAIL_SCENES: [&str; 2] = [
             "standalone-amp-rail-800x600",
             "standalone-nam-bypassed-800x600",
@@ -1800,7 +1800,7 @@ mod tests {
             } else if RAIL_SCENES.contains(&s.id) || s.id.contains("-rail-") {
                 ColorTheme::Rail
             } else {
-                ColorTheme::TokyoNight
+                ColorTheme::DEFAULT
             };
             assert_eq!(s.theme, expected, "{}", s.id);
             assert_eq!(s.app().theme, expected, "{}", s.id);
