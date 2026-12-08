@@ -121,6 +121,18 @@ fn a_model_click_that_adds_a_stage_is_one_step() {
     assert_eq!(app.stages.len(), 1);
 }
 
+/// SW-7: `+ NAM` is one step, named for the stage it adds.
+#[test]
+fn plus_nam_is_one_step_named_for_the_new_stage() {
+    let mut app = app(vec![nam(Some("a")), stage(StageType::Preamp)]);
+    let _ = app.update(Message::Nam(NamTabMessage::AddStage));
+    assert_eq!(app.stages.len(), 3);
+    assert_eq!(steps(&app), (1, 0));
+    assert_eq!(app.history.names().undo.as_deref(), Some("Add NAM 2"));
+    undo(&mut app);
+    assert_eq!(app.stages.len(), 2);
+}
+
 /// UN-4: a slider drag is one step, however many changes; the next control starts another.
 #[test]
 fn a_drag_is_one_step() {

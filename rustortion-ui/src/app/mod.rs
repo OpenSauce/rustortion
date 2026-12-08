@@ -486,6 +486,10 @@ impl<B: ParamBackend> SharedApp<B> {
                 };
                 (fixed(name), None, false)
             }
+            Message::Nam(NamTabMessage::AddStage) => {
+                let label = history::stage_label(StageType::Nam, self.nam_insert_index());
+                (fixed(fill(tr!(step_add), &[&label])), None, false)
+            }
             Message::IrSelected(_) | Message::IrBypassed(_) if !loading => {
                 (fixed(tr!(step_cabinet_ir).to_owned()), None, false)
             }

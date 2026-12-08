@@ -362,6 +362,8 @@ pub struct Translations {
     pub nam_edge_output: &'static str,
     pub nam_edge_cab: &'static str,
     pub nam_goes_after: &'static str,
+    pub nam_hint_add: &'static str,
+    pub nam_hint_add_first: &'static str,
     pub nam_cab_section: &'static str,
     pub nam_ir_not_found: &'static str,
     pub nam_ir_previous_playing: &'static str,
@@ -746,6 +748,8 @@ pub static EN: Translations = Translations {
     nam_edge_output: "Output",
     nam_edge_cab: "Cab IR",
     nam_goes_after: "It will go after:",
+    nam_hint_add: "Add an empty NAM stage after this one",
+    nam_hint_add_first: "Add an empty NAM stage",
     nam_cab_section: "CAB",
     nam_ir_not_found: "IR not found",
     nam_ir_previous_playing: "The previous cab may still be playing.",
@@ -1120,6 +1124,8 @@ pub static ZH_CN: Translations = Translations {
     nam_edge_output: "输出",
     nam_edge_cab: "箱体 IR",
     nam_goes_after: "将插入到以下模块之后：",
+    nam_hint_add: "在此模块之后添加一个空的 NAM 模块",
+    nam_hint_add_first: "添加一个空的 NAM 模块",
     nam_cab_section: "箱体",
     nam_ir_not_found: "未找到 IR",
     nam_ir_previous_playing: "之前的箱体可能仍在播放。",
@@ -1559,6 +1565,26 @@ mod tests {
                 |t| t.stages_empty,
                 "No stages on this tab yet. Add one below.",
                 "此页还没有级。请在下方添加。",
+            ),
+        ];
+        for (get, en, zh) in keys {
+            assert_eq!((get(&EN), get(&ZH_CN)), (en, zh));
+        }
+    }
+
+    /// RL-4 §L: `+ NAM`'s hints (SW-8), ZH as the designer drafted them.
+    #[test]
+    fn nam_switcher_keys_match_rl4_section_l() {
+        let keys: [(Getter, &str, &str); 2] = [
+            (
+                |t| t.nam_hint_add,
+                "Add an empty NAM stage after this one",
+                "在此模块之后添加一个空的 NAM 模块",
+            ),
+            (
+                |t| t.nam_hint_add_first,
+                "Add an empty NAM stage",
+                "添加一个空的 NAM 模块",
             ),
         ];
         for (get, en, zh) in keys {
