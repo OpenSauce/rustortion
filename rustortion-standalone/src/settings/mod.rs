@@ -703,17 +703,30 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn resolve_keeps_the_legacy_key_when_the_migration_cannot_write() {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = tempfile::tempdir().unwrap();
-        // The config folder is a file, so `user.json` cannot be created under it.
-        fs::write(dir.path().join("rustortion"), b"").unwrap();
         let path = user_json(dir.path());
-        assert_eq!(
-            resolve_language(Some(Language::ZhCn), &path),
-            (Language::ZhCn, Some(Language::ZhCn))
-        );
-        assert!(!path.exists());
+        let folder = path.parent().unwrap();
+        fs::create_dir(folder).unwrap();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o555)).unwrap();
+        // Root ignores the mode: nothing to prove there.
+        let probe_ok = fs::write(folder.join("probe"), b"").is_ok();
+
+        // No `user.json` reads as `Ok(None)`, so resolve takes the migrate branch and its write fails.
+        let read = user_settings::load_language_from(&path);
+        let result = resolve_language(Some(Language::ZhCn), &path);
+        let written = path.exists();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
+        if probe_ok {
+            return;
+        }
+        assert!(matches!(read, Ok(None)), "{read:?}");
+        assert_eq!(result, (Language::ZhCn, Some(Language::ZhCn)));
+        assert!(!written, "no user.json");
     }
 
     #[test]
