@@ -261,8 +261,8 @@ pub fn all() -> Vec<Scene> {
             (800.0, 600.0),
             chain_wrap,
         ),
-        // RL-3g end state, layout C: the OUT meter in row 2 (standalone; the plugin has no
-        // meter, so no row 2), the chain line alone at the bottom.
+        // RL-3g end state, layout C: the level blocks in row 2 (both hosts), the chain line
+        // alone at the bottom.
         Scene::new(
             "standalone-signal-row-rail-800x600",
             Standalone,
