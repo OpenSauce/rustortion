@@ -30,6 +30,11 @@ lines), and the rate notice's fix sentence with `Open Settings` (`standalone-nam
 the plugin's wording without it (`plugin-nam-rate-900x700`). `SceneBackend` is fixed at 48 kHz and 1×,
 so the oversampling and both-settings sentences are covered by unit tests only. `zh_cn()` adds
 `standalone-nam-rate-zh-800x600`.
+Every NAM scene's list carries the `Models | IRs` switch right of the filter (RL-4 LS-1).
+`standalone-nam-irs-{rail-,}800x600` are the list in IRs mode in Rail and the default theme (Sauce Dark),
+the `.wav` IR picked from it (its row marked, its folders open, `6 IRs`); `standalone-nam-irs-filtered-800x600` has
+`4x12` typed (flat rows with their folder), `standalone-nam-irs-none-800x600` no IR files (`No IRs
+found.`, `0 IRs`; the empty list is set in `prepare`). `zh_cn()` adds `standalone-nam-irs-zh-rail-800x600`.
 `plugin-settings-900x700` is the plugin's NAM tab with the ⚙ settings sheet open (RL-3 §PL: 480 px,
 General with Language, Theme and Zoom, Engine with Oversampling and the NAM note); `plugin-settings-mismatch-900x700`
 has the 44.1 kHz model in the NAM stage, so the note warns. `zh_cn()` adds `plugin-settings-zh-900x700`.

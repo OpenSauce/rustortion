@@ -32,7 +32,7 @@ use crate::backend::{ParamBackend, Trim};
 use crate::components::dialogs::common::over;
 use crate::components::dialogs::settings;
 use crate::components::ir_cabinet_control::IrCabinetControl;
-use crate::components::nam_browser::{self, NamBrowser};
+use crate::components::nam_browser::{self, ListMode, NamBrowser};
 use crate::components::peak_meter::PeakMeterDisplay;
 use crate::components::pitch_shift_control::PitchShiftControl;
 use crate::components::preset_bar::{Recording, ShareLooks};
@@ -591,6 +591,46 @@ pub fn all() -> Vec<Scene> {
             },
         )
         .with_theme(ColorTheme::Rail),
+        // RL-4 LS: the list in IRs mode, the `.wav` IR picked from it (its folders open).
+        Scene::new(
+            "standalone-nam-irs-rail-800x600",
+            Standalone,
+            (800.0, 600.0),
+            irs_mode_with_the_wav_ir,
+        )
+        .with_theme(ColorTheme::Rail),
+        Scene::new(
+            "standalone-nam-irs-800x600",
+            Standalone,
+            (800.0, 600.0),
+            irs_mode_with_the_wav_ir,
+        ),
+        // A filter typed in IRs mode: flat rows, each with its folder; the preset's IR marked.
+        Scene::new(
+            "standalone-nam-irs-filtered-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || {
+                vec![
+                    Message::TabSelected(Tab::Nam),
+                    list_mode(ListMode::Irs),
+                    Message::Nam(NamTabMessage::FilterChanged("4x12".into())),
+                ]
+            },
+        ),
+        // No IR files (LS-7): the hint at the list's top, `0 IRs`; as a start-up with an empty
+        // folder, no IR is picked.
+        Scene::new(
+            "standalone-nam-irs-none-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || vec![Message::TabSelected(Tab::Nam), list_mode(ListMode::Irs)],
+        )
+        .with_prepare(|app| {
+            app.ir_cabinet_control
+                .replace_available_irs(Vec::new(), true);
+            app.ir_cabinet_control.set_selected_ir(None);
+        }),
         // RL-2 I-2/I-3: Lowpass off (dim slider and value, full-contrast checkbox and name).
         Scene::new(
             "standalone-input-800x600",
@@ -916,6 +956,20 @@ fn input_shifted() -> Vec<Message> {
 /// `+ NAM` pressed: an empty stage after the selected one (SW-7, NU-6).
 const fn add_nam() -> Message {
     Message::Nam(NamTabMessage::AddStage)
+}
+
+/// A part of the list's `Models | IRs` switch pressed (LS-1).
+const fn list_mode(mode: ListMode) -> Message {
+    Message::Nam(NamTabMessage::ListModeChosen(mode))
+}
+
+/// The NAM tab's list in IRs mode, the one IR stored with `.wav` picked from it (LS-4).
+fn irs_mode_with_the_wav_ir() -> Vec<Message> {
+    vec![
+        Message::TabSelected(Tab::Nam),
+        list_mode(ListMode::Irs),
+        Message::IrSelected(backend::SCENE_IRS[5].to_owned()),
+    ]
 }
 
 /// Nine NAM stages between a gate and an EQ, NAM 2 selected (`nam-many-800x600.png`, S11):
@@ -1297,6 +1351,15 @@ pub fn zh_cn() -> Vec<Scene> {
                 ]
             },
         )
+        .in_zh_cn(),
+        // RL-4 LS-1 in ZH: the narrower switch, `模型 | IR` (Z-1, L11).
+        Scene::new(
+            "standalone-nam-irs-zh-rail-800x600",
+            Shell::Standalone,
+            (800.0, 600.0),
+            irs_mode_with_the_wav_ir,
+        )
+        .with_theme(ColorTheme::Rail)
         .in_zh_cn(),
         zh("standalone-bar-zh-rail-800x600", |_| {}),
         zh("standalone-bar-zh-overwrite-rail-800x600", |app| {
@@ -2258,6 +2321,102 @@ mod tests {
         let live = add_control_box("standalone-amp-rail-800x600");
         assert_eq!(live, (20, 164, 22));
         assert_eq!(add_control_box("standalone-amp-full-rail-800x600"), live);
+    }
+
+    fn nam_tab(app: &mut SharedApp<SceneBackend>, msg: NamTabMessage) {
+        let _ = app.update(Message::Nam(msg));
+    }
+
+    /// LS-2 through `update`: each mode keeps its own filter and folders; only the switch and
+    /// `+ NAM` move the mode, and neither is an undo step.
+    /// LS-4: the cabinet's IR reaches the IRs list through the app's view context.
+    #[test]
+    fn the_apps_selected_ir_marks_its_row_in_the_irs_list() {
+        let app = by_id("standalone-nam-irs-rail-800x600")
+            .expect("scene")
+            .app();
+        assert_eq!(app.nam_browser.mode(), ListMode::Irs);
+        let ctx = app.nam_view_context();
+        // The scene picks `Jesterdyne/Engl/sm57-right-01.wav`; its row drops the `.wav`.
+        assert_eq!(app.nam_browser.marked_ir_rows(&ctx), ["sm57-right-01"]);
+    }
+
+    #[test]
+    fn the_list_mode_moves_only_by_the_switch_and_plus_nam() {
+        let mut app = by_id("standalone-nam-800x600").expect("scene").app();
+        assert_eq!(app.nam_browser.mode(), ListMode::Models);
+        let steps = app.history.len();
+        nam_tab(&mut app, NamTabMessage::FilterChanged("plexi".into()));
+        nam_tab(&mut app, NamTabMessage::FolderToggled("Scene Amps".into()));
+
+        nam_tab(&mut app, NamTabMessage::ListModeChosen(ListMode::Irs));
+        assert_eq!(app.nam_browser.mode(), ListMode::Irs);
+        assert_eq!(app.nam_browser.filter(), "");
+        assert!(!app.nam_browser.folder_open("Scene Amps"));
+        nam_tab(&mut app, NamTabMessage::FilterChanged("v30".into()));
+        nam_tab(&mut app, NamTabMessage::FolderToggled("Jesterdyne".into()));
+        assert_eq!(app.history.len(), steps, "browsing is not an edit");
+
+        let _ = app.update(Message::IrSelected(backend::SCENE_IRS[1].to_owned()));
+        nam_tab(
+            &mut app,
+            NamTabMessage::ModelClicked(SCENE_RATE_MODEL.into()),
+        );
+        nam_tab(&mut app, NamTabMessage::StageFocused(SCENE_NAM_INDEX));
+        assert_eq!(app.nam_browser.mode(), ListMode::Irs, "picks keep the mode");
+        assert_eq!(
+            app.ir_cabinet_control.get_selected_ir().as_deref(),
+            Some(backend::SCENE_IRS[1])
+        );
+
+        nam_tab(&mut app, NamTabMessage::ListModeChosen(ListMode::Models));
+        assert_eq!(app.nam_browser.filter(), "plexi");
+        assert!(app.nam_browser.folder_open("Scene Amps"));
+        assert!(!app.nam_browser.folder_open("Jesterdyne"));
+        nam_tab(&mut app, NamTabMessage::ListModeChosen(ListMode::Irs));
+        assert_eq!(app.nam_browser.filter(), "v30");
+        assert!(app.nam_browser.folder_open("Jesterdyne"));
+
+        nam_tab(&mut app, NamTabMessage::AddStage);
+        assert_eq!(
+            app.nam_browser.mode(),
+            ListMode::Models,
+            "+ NAM wants a model"
+        );
+        assert_eq!(app.nam_browser.filter(), "plexi");
+    }
+
+    /// LS-1: the toolbar shares the stage pane's switcher row (126–150 at 800), and the switch
+    /// ends on the list's right edge (353) with its open part raised.
+    #[test]
+    fn the_mode_switch_sits_on_the_toolbar_row_at_the_list_edge() {
+        let scene = by_id("standalone-nam-irs-rail-800x600").expect("scene");
+        let r = render::render(&scene).expect("render");
+        let p = scene.theme.palette();
+        let raised = rgb(p.raised);
+        let field = rgb(p.field);
+        // The IRs part is open: raised pixels in the list half, in the toolbar row only.
+        let hits: Vec<(u32, u32)> = (100..200)
+            .flat_map(|y| (200..360).map(move |x| (x, y)))
+            .filter(|&(x, y)| pixel(&r, x, y) == raised)
+            .collect();
+        let xs = hits.iter().map(|h| h.0);
+        let ys = hits.iter().map(|h| h.1);
+        let (x1, y0, y1) = (xs.max(), ys.clone().min(), ys.max());
+        assert_eq!(x1, Some(352), "the open part ends on the list edge");
+        assert_eq!(
+            (y0, y1),
+            (Some(127), Some(148)),
+            "22 px, centred on 126–150"
+        );
+        // The Models part starts at 254 on the field colour, 6 px past the filter field (248).
+        assert_eq!(pixel(&r, 255, 138), field, "the closed part is the field");
+        assert_eq!(
+            pixel(&r, 251, 138),
+            rgb(p.window),
+            "the gap before the switch"
+        );
+        assert_eq!(pixel(&r, 246, 138), field, "the filter field");
     }
 
     #[test]

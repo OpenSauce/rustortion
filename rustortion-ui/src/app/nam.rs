@@ -1,6 +1,6 @@
 use super::SharedApp;
 use crate::backend::ParamBackend;
-use crate::components::nam_browser::{self, selection::ChainEdit};
+use crate::components::nam_browser::{self, ListMode, selection::ChainEdit};
 use crate::components::status_slot::HintKey;
 use crate::messages::{Message, NamTabMessage, StatusMessage};
 use crate::stages::{NamMessage, StageCategory, StageConfig, StageMessage, StageType};
@@ -19,7 +19,10 @@ impl<B: ParamBackend> SharedApp<B> {
                 self.active_tab = Tab::Nam;
             }
             NamTabMessage::ModelClicked(key) => self.load_model(key),
+            NamTabMessage::ListModeChosen(mode) => self.nam_browser.set_mode(mode),
             NamTabMessage::AddStage => {
+                // The new stage wants a model (LS-2).
+                self.nam_browser.set_mode(ListMode::Models);
                 let at = self.nam_insert_index();
                 if let Some(idx) = self.insert_stage_at(at, StageConfig::from(StageType::Nam)) {
                     self.nam_browser.focus_stage(idx);

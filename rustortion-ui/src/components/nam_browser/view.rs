@@ -4,22 +4,23 @@ use std::path::PathBuf;
 
 use iced::widget::text::{LineHeight, Wrapping};
 use iced::widget::{Space, button, column, container, row, scrollable, text, text_input, tooltip};
-use iced::{Alignment, Background, Element, Length, Padding, Theme};
+use iced::{Alignment, Background, Border, Element, Length, Padding, Theme, border};
 
 use rustortion_core::nam::registry;
 
-use super::NamBrowser;
 use super::pane::stage_pane;
 use super::selection::{PaneState, pane_state};
 use super::status::model_status;
-use super::tree::{ListRow, model_tree, visible_rows};
+use super::tree::{ListRow, ir_tree, model_tree, visible_rows};
+use super::{ListMode, NamBrowser};
 use crate::components::widgets::common::{TEXT_BUTTON_PADDING, icon_button, tip};
 use crate::font::EMBEDDED_FONT;
+use crate::i18n::{Translations, translations};
 use crate::messages::{Message, NamTabMessage};
 use crate::stages::StageConfig;
 use crate::theme::{
-    self, FIELD_HEIGHT, GLYPH_SIZE, GUTTER, HEADER_HEIGHT, Palette, RAIL_GAP, RAIL_WIDTH,
-    ROW_PITCH, SPACE_M, SPACE_XS, TYPE_BODY, TYPE_META,
+    self, FIELD_HEIGHT, GLYPH_SIZE, GUTTER, HEADER_HEIGHT, Palette, RADIUS, RAIL_GAP, RAIL_WIDTH,
+    ROW_PITCH, SPACE_M, SPACE_S, SPACE_XS, TYPE_BODY, TYPE_META,
 };
 use crate::tr;
 
@@ -55,12 +56,15 @@ pub struct NamViewContext<'a> {
     /// HP or LP is on: the first stage comes after Input Filters.
     pub input_filters_on: bool,
     pub pitch_semitones: i32,
-    /// An IR is chosen (not `NoneSelected`).
-    pub ir_selected: bool,
     /// What ⚙ sends in this host: the rate notice's `Open Settings`.
     pub open_settings: Message,
     /// The plugin: the host owns the sample rate, so the fix names the host, not Settings.
     pub host_owns_rate: bool,
+    // The IRs list mode (LS-4).
+    /// The IR folder's names, as the cabinet's pick list holds them.
+    pub irs: &'a [String],
+    /// The cabinet's IR, whether or not it is in `irs`.
+    pub selected_ir: Option<String>,
 }
 
 impl NamViewContext<'_> {
@@ -87,20 +91,23 @@ impl NamBrowser {
     }
 
     fn list_pane<'a>(&'a self, ctx: &NamViewContext<'a>, pane: &PaneState) -> Element<'a, Message> {
-        let catalog = registry::catalog();
-        let dir = ctx.models_dir.as_ref().map(|p| p.display().to_string());
-
-        let input = text_input(tr!(nam_filter_placeholder), &self.filter)
+        let filter_text = self.filter();
+        let placeholder = match self.mode {
+            ListMode::Models => tr!(nam_filter_placeholder),
+            ListMode::Irs => tr!(ir_filter_placeholder),
+        };
+        // One field for both modes, so the undo keys' focus check keeps finding it (UN-1).
+        let input = text_input(placeholder, filter_text)
             .id(FILTER_ID)
             .on_input(|f| Message::Nam(NamTabMessage::FilterChanged(f)))
             .padding([FIELD_PAD_Y, SPACE_M])
             .style(theme::text_input)
             // A no-op resend: without `on_submit` the field lets Enter through to the hotkeys.
             .on_submit(Message::Nam(NamTabMessage::FilterChanged(
-                self.filter.clone(),
+                filter_text.to_owned(),
             )));
         // Clearing must not need the keyboard, which some plugin hosts swallow.
-        let clear = (!self.filter.is_empty()).then(|| {
+        let clear = (!filter_text.is_empty()).then(|| {
             icon_button(
                 "×",
                 Some(Message::Nam(NamTabMessage::FilterChanged(String::new()))),
@@ -108,36 +115,253 @@ impl NamBrowser {
             )
         });
         // Always a row, so the input keeps its focus when the button appears. 24 px tall, so
-        // the field lines up with the stage's band (N-2).
-        let filter = row![input, clear]
-            .spacing(theme::SPACE_XXS)
-            .height(HEADER_HEIGHT)
-            .align_y(Alignment::Center);
+        // the field lines up with the stage's band (N-2); the mode switch 6 px past it (LS-1).
+        let toolbar = row![
+            row![input, clear]
+                .spacing(theme::SPACE_XXS)
+                .width(Length::Fill)
+                .align_y(Alignment::Center),
+            mode_switch(self.mode),
+        ]
+        .spacing(SPACE_S)
+        .height(HEADER_HEIGHT)
+        .align_y(Alignment::Center);
 
-        let list = if catalog.is_empty() {
-            empty_folder_hint(dir.as_deref())
-        } else {
-            let loaded = loaded_key(pane);
-            let clickable = models_clickable(ctx.chain_full, pane);
-            let rows = visible_rows(
-                &model_tree(&catalog),
-                &self.filter,
-                &self.open_folders,
-                loaded,
-            )
-            .into_iter()
-            .map(|r| list_row(r, loaded, ctx.engine_sample_rate(), clickable));
-            scrollable(column(rows).width(Length::Fill))
-                .direction(theme::scrollbar(SPACE_XS))
-                .style(theme::scrollable)
-                .height(Length::Fill)
-                .into()
+        let (list, footer) = match self.mode {
+            ListMode::Models => {
+                let catalog = registry::catalog();
+                let dir = ctx.models_dir.as_ref().map(|p| p.display().to_string());
+                let list = if catalog.is_empty() {
+                    empty_folder_hint(dir.as_deref())
+                } else {
+                    lines_view(self.lines(&ListSource::of(ctx, pane, &catalog)))
+                };
+                (list, list_footer(dir.as_deref(), catalog.len()))
+            }
+            ListMode::Irs => {
+                let list = if ctx.irs.is_empty() {
+                    ir_empty_hint()
+                } else {
+                    lines_view(self.lines(&ListSource::of(ctx, pane, &[])))
+                };
+                (list, ir_footer(ctx.irs.len()))
+            }
         };
 
-        column![filter, list, list_footer(dir.as_deref(), catalog.len())]
+        column![toolbar, list, footer]
             .spacing(SPACE_M)
             .height(Length::Fill)
             .into()
+    }
+
+    /// The labels of the IRs rows `ctx` marks, as `view` builds them (the scene tests' check).
+    #[cfg(all(test, feature = "render"))]
+    pub(crate) fn marked_ir_rows(&self, ctx: &NamViewContext<'_>) -> Vec<String> {
+        let pane = pane_state(ctx.stages, self.focus, |k| registry::get(k).is_some());
+        self.lines(&ListSource::of(ctx, &pane, &[]))
+            .into_iter()
+            .filter_map(|line| match line {
+                Line::Leaf(leaf) if leaf.loaded => Some(leaf.label),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The open mode's rows as data: what each says and sends.
+    fn lines(&self, src: &ListSource<'_>) -> Vec<Line> {
+        let list = self.list();
+        match self.mode {
+            ListMode::Models => {
+                let loaded = loaded_key(src.pane);
+                let clickable = models_clickable(src.chain_full, src.pane);
+                visible_rows(
+                    &model_tree(src.catalog),
+                    &list.filter,
+                    &list.open_folders,
+                    loaded,
+                )
+                .into_iter()
+                .map(|row| match row {
+                    ListRow::Folder {
+                        depth,
+                        label,
+                        path,
+                        open,
+                    } => Line::Folder {
+                        depth,
+                        label,
+                        path,
+                        open,
+                    },
+                    ListRow::Model {
+                        depth,
+                        label,
+                        key,
+                        folder,
+                        rate_hz,
+                    } => Line::Leaf(Leaf {
+                        depth,
+                        label,
+                        folder,
+                        marker: list_marker(rate_hz, src.engine_hz),
+                        loaded: loaded == Some(key.as_str()),
+                        on_press: clickable
+                            .then_some(Message::Nam(NamTabMessage::ModelClicked(key))),
+                    }),
+                })
+                .collect()
+            }
+            // Picking an IR needs no NAM stage and no room in the chain (LS-4).
+            ListMode::Irs => visible_rows(
+                &ir_tree(src.irs),
+                &list.filter,
+                &list.open_folders,
+                src.selected_ir,
+            )
+            .into_iter()
+            .map(|row| match row {
+                ListRow::Folder {
+                    depth,
+                    label,
+                    path,
+                    open,
+                } => Line::Folder {
+                    depth,
+                    label,
+                    path,
+                    open,
+                },
+                ListRow::Model {
+                    depth,
+                    label,
+                    key,
+                    folder,
+                    rate_hz: (),
+                } => {
+                    let selected = src.selected_ir == Some(key.as_str());
+                    Line::Leaf(Leaf {
+                        depth,
+                        label,
+                        folder,
+                        marker: None,
+                        loaded: selected,
+                        on_press: (!selected).then_some(Message::IrSelected(key)),
+                    })
+                }
+            })
+            .collect(),
+        }
+    }
+}
+
+/// What the list's rows are built from, beyond the browser's own state.
+struct ListSource<'s> {
+    catalog: &'s [(String, u32)],
+    irs: &'s [String],
+    selected_ir: Option<&'s str>,
+    pane: &'s PaneState,
+    chain_full: bool,
+    engine_hz: u32,
+}
+
+impl<'s> ListSource<'s> {
+    fn of(ctx: &'s NamViewContext<'_>, pane: &'s PaneState, catalog: &'s [(String, u32)]) -> Self {
+        Self {
+            catalog,
+            irs: ctx.irs,
+            selected_ir: ctx.selected_ir.as_deref(),
+            pane,
+            chain_full: ctx.chain_full,
+            engine_hz: ctx.engine_sample_rate(),
+        }
+    }
+}
+
+/// A list row as data, before it is drawn.
+#[derive(Debug)]
+enum Line {
+    Folder {
+        depth: usize,
+        label: String,
+        path: String,
+        open: bool,
+    },
+    Leaf(Leaf),
+}
+
+/// A model or IR row: `marker` is a model's mismatching rate, `loaded` the 3 px mark.
+#[derive(Debug)]
+struct Leaf {
+    depth: usize,
+    label: String,
+    folder: Option<String>,
+    marker: Option<u32>,
+    loaded: bool,
+    on_press: Option<Message>,
+}
+
+fn lines_view<'a>(lines: Vec<Line>) -> Element<'a, Message> {
+    let rows = lines.into_iter().map(|line| match line {
+        Line::Folder {
+            depth,
+            label,
+            path,
+            open,
+        } => folder_row(depth, label, path, open),
+        Line::Leaf(leaf) => leaf_row(leaf),
+    });
+    scrollable(column(rows).width(Length::Fill))
+        .direction(theme::scrollbar(SPACE_XS))
+        .style(theme::scrollable)
+        .height(Length::Fill)
+        .into()
+}
+
+/// Horizontal padding of a mode switch part (LS-1).
+const SWITCH_PAD_X: f32 = 9.0;
+
+/// `Models | IRs`: two parts in one 22 px field; the open part is raised (LS-1, F-4).
+fn mode_switch<'a>(open: ListMode) -> Element<'a, Message> {
+    let part = |mode: ListMode, label: &'a str, radius: border::Radius| {
+        let is_open = mode == open;
+        button(text(label).size(TYPE_BODY))
+            .padding([FIELD_PAD_Y, SWITCH_PAD_X])
+            .height(FIELD_HEIGHT)
+            .on_press_maybe((!is_open).then_some(Message::Nam(NamTabMessage::ListModeChosen(mode))))
+            .style(move |t, status| mode_part_style(t, status, is_open, radius))
+    };
+    container(row![
+        part(ListMode::Models, tr!(list_models), border::left(RADIUS)),
+        part(ListMode::Irs, tr!(list_irs), border::right(RADIUS)),
+    ])
+    .clip(true)
+    .into()
+}
+
+/// The open part: raised, title colour. The other: field, label, text colour under the pointer.
+fn mode_part_style(
+    theme: &Theme,
+    status: button::Status,
+    is_open: bool,
+    radius: border::Radius,
+) -> button::Style {
+    let p = Palette::of(theme);
+    let (background, text_color) = if is_open {
+        (p.raised, p.title)
+    } else {
+        match status {
+            button::Status::Hovered | button::Status::Pressed => (p.field, p.text),
+            button::Status::Active | button::Status::Disabled => (p.field, p.label),
+        }
+    };
+    button::Style {
+        background: Some(Background::Color(background)),
+        text_color,
+        border: Border {
+            radius,
+            ..Border::default()
+        },
+        ..button::Style::default()
     }
 }
 
@@ -235,39 +459,40 @@ fn list_footer<'a>(dir: Option<&str>, count: usize) -> Element<'a, Message> {
     .into()
 }
 
-fn list_row<'a>(
-    row_data: ListRow,
-    loaded: Option<&str>,
-    engine_rate: u32,
-    models_clickable: bool,
-) -> Element<'a, Message> {
-    match row_data {
-        ListRow::Folder {
-            depth,
-            label,
-            path,
-            open,
-        } => folder_row(depth, label, path, open),
-        ListRow::Model {
-            depth,
-            label,
-            key,
-            folder,
-            rate_hz,
-        } => {
-            let is_loaded = loaded == Some(key.as_str());
-            let on_press =
-                models_clickable.then_some(Message::Nam(NamTabMessage::ModelClicked(key)));
-            model_row(
-                depth,
-                label,
-                folder,
-                list_marker(rate_hz, engine_rate),
-                is_loaded,
-                on_press,
-            )
-        }
-    }
+/// `No IRs found.` at the list's top (LS-7).
+fn ir_empty_hint<'a>() -> Element<'a, Message> {
+    container(
+        text(tr!(ir_empty_hint))
+            .size(TYPE_BODY)
+            .style(theme::text_meta)
+            .wrapping(Wrapping::WordOrGlyph),
+    )
+    .padding(Padding {
+        left: RAIL_WIDTH + RAIL_GAP,
+        ..Padding::ZERO
+    })
+    .height(Length::Fill)
+    .into()
+}
+
+/// `82 IRs` (LS-6): the count alone, until the IR folder has actions (N-1).
+fn ir_count_text(count: usize, t: &Translations) -> String {
+    format!("{count} {}", t.ir_count)
+}
+
+fn ir_footer<'a>(count: usize) -> Element<'a, Message> {
+    container(
+        text(ir_count_text(count, translations()))
+            .size(TYPE_META)
+            .style(theme::text_meta)
+            .wrapping(Wrapping::WordOrGlyph)
+            .width(Length::Fill),
+    )
+    .padding(Padding {
+        left: RAIL_WIDTH + RAIL_GAP,
+        ..Padding::ZERO
+    })
+    .into()
 }
 
 /// ⌄ open, › closed, in Inter (not the icon font's ▾ ▸).
@@ -297,15 +522,16 @@ fn folder_row<'a>(depth: usize, label: String, path: String, open: bool) -> Elem
     .into()
 }
 
-/// `mismatch_rate` is the model's rate when it differs from the engine's (N-5).
-fn model_row<'a>(
-    depth: usize,
-    label: String,
-    folder: Option<String>,
-    mismatch_rate: Option<u32>,
-    is_loaded: bool,
-    on_press: Option<Message>,
-) -> Element<'a, Message> {
+/// A model or IR row. `marker` is a model's rate when it differs from the engine's (N-5).
+fn leaf_row<'a>(leaf: Leaf) -> Element<'a, Message> {
+    let Leaf {
+        depth,
+        label,
+        folder,
+        marker: mismatch_rate,
+        loaded: is_loaded,
+        on_press,
+    } = leaf;
     let mut label = text(label)
         .wrapping(Wrapping::WordOrGlyph)
         .width(Length::Fill);
@@ -468,6 +694,161 @@ mod tests {
         assert!(models_clickable(false, &PaneState::NoStage));
         // A click replaces the selected stage's model, which needs no room.
         assert!(models_clickable(true, &PaneState::Empty { idx: 0 }));
+    }
+
+    fn owned(names: &[&str]) -> Vec<String> {
+        names.iter().map(|&n| n.to_owned()).collect()
+    }
+
+    /// The IR names `SceneBackend` serves (`scenes/backend.rs` `SCENE_IRS`).
+    const IRS: [&str; 6] = [
+        "Jesterdyne/AX1500g/4x12-classic",
+        "Jesterdyne/AX1500g/4x12-vintage",
+        "Jesterdyne/Engl/e606-center-02",
+        "Misc/Small Room 2x12",
+        "Science Amplification/V30 Blend",
+        "Jesterdyne/Engl/sm57-right-01.wav",
+    ];
+
+    /// `src` with no model catalog, the chain full and no NAM stage: the worst case for a press.
+    fn full_chain_no_stage<'s>(irs: &'s [String], selected: Option<&'s str>) -> ListSource<'s> {
+        ListSource {
+            catalog: &[],
+            irs,
+            selected_ir: selected,
+            pane: &PaneState::NoStage,
+            chain_full: true,
+            engine_hz: 48_000,
+        }
+    }
+
+    fn irs_browser() -> NamBrowser {
+        let mut browser = NamBrowser::default();
+        browser.set_mode(ListMode::Irs);
+        browser
+    }
+
+    fn leaves(lines: &[Line]) -> Vec<&Leaf> {
+        lines
+            .iter()
+            .filter_map(|l| match l {
+                Line::Leaf(leaf) => Some(leaf),
+                Line::Folder { .. } => None,
+            })
+            .collect()
+    }
+
+    fn presses_ir(leaf: &Leaf, name: &str) -> bool {
+        matches!(&leaf.on_press, Some(Message::IrSelected(n)) if n == name)
+    }
+
+    #[test]
+    fn the_selected_ir_is_marked_its_folders_open_and_its_row_takes_no_press() {
+        let irs = owned(&IRS);
+        let selected = "Jesterdyne/Engl/sm57-right-01.wav";
+        let lines = irs_browser().lines(&full_chain_no_stage(&irs, Some(selected)));
+        let open: Vec<&str> = lines
+            .iter()
+            .filter_map(|l| match l {
+                Line::Folder {
+                    path, open: true, ..
+                } => Some(path.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(open, ["Jesterdyne", "Jesterdyne/Engl"]);
+
+        let leaves = leaves(&lines);
+        let labels: Vec<&str> = leaves.iter().map(|l| l.label.as_str()).collect();
+        assert_eq!(labels, ["e606-center-02", "sm57-right-01"]);
+        let (other, sel) = (leaves[0], leaves[1]);
+        assert!(sel.loaded && sel.on_press.is_none(), "the selected row");
+        assert!(!other.loaded);
+        assert!(
+            presses_ir(other, "Jesterdyne/Engl/e606-center-02"),
+            "pressable with the chain full and no NAM stage"
+        );
+        assert!(leaves.iter().all(|l| l.marker.is_none()), "no rate marker");
+    }
+
+    #[test]
+    fn an_ir_row_sends_its_stored_name_with_the_wav_and_shows_it_without() {
+        let irs = owned(&IRS);
+        let mut browser = irs_browser();
+        browser.set_filter("sm57".into());
+        let lines = browser.lines(&full_chain_no_stage(&irs, Some(IRS[0])));
+        let [leaf] = leaves(&lines)[..] else {
+            panic!("one match")
+        };
+        assert_eq!(leaf.label, "sm57-right-01");
+        assert_eq!(leaf.folder.as_deref(), Some("Jesterdyne/Engl"));
+        assert!(presses_ir(leaf, "Jesterdyne/Engl/sm57-right-01.wav"));
+    }
+
+    #[test]
+    fn a_selected_ir_not_in_the_folder_marks_no_row() {
+        let irs = owned(&IRS);
+        let mut browser = irs_browser();
+        browser.set_filter("e".into()); // Flat: every leaf is drawn.
+        let lines = browser.lines(&full_chain_no_stage(&irs, Some("Jesterdyne/Engl/gone")));
+        assert!(!leaves(&lines).is_empty());
+        assert!(
+            leaves(&lines)
+                .iter()
+                .all(|l| !l.loaded && l.on_press.is_some())
+        );
+    }
+
+    #[test]
+    fn model_rows_still_refuse_a_press_that_needs_room() {
+        // The same source in Models mode: the full chain blocks the add an IR pick never needs.
+        let catalog = vec![("Scene Amps/Plexi".to_owned(), 44_100)];
+        let src = ListSource {
+            catalog: &catalog,
+            ..full_chain_no_stage(&[], None)
+        };
+        let mut browser = NamBrowser::default();
+        browser.set_filter("plexi".into());
+        let lines = browser.lines(&src);
+        let [leaf] = leaves(&lines)[..] else {
+            panic!("one match")
+        };
+        assert!(leaf.on_press.is_none());
+        assert_eq!(leaf.marker, Some(44_100), "models keep their rate marker");
+    }
+
+    #[test]
+    fn the_irs_footer_counts_the_folder() {
+        use crate::i18n::Language::{English, ZhCn};
+        let (en, zh) = (
+            Translations::for_language(English),
+            Translations::for_language(ZhCn),
+        );
+        assert_eq!(ir_count_text(IRS.len(), en), "6 IRs");
+        assert_eq!(ir_count_text(0, en), "0 IRs");
+        assert_eq!(en.ir_empty_hint, "No IRs found.");
+        assert_eq!(ir_count_text(82, zh), "82 个 IR");
+    }
+
+    #[test]
+    fn the_open_switch_part_is_raised_and_the_other_is_the_field() {
+        use button::Status::{Active, Disabled, Hovered};
+        let r = border::left(RADIUS);
+        for (c, p) in [
+            (crate::theme::ColorTheme::Rail, RAIL),
+            (crate::theme::ColorTheme::TokyoNight, TOKYO_NIGHT),
+        ] {
+            let t = c.theme();
+            // The open part has no press, so it draws as Disabled.
+            let open = mode_part_style(&t, Disabled, true, r);
+            assert_eq!(open.background, Some(Background::Color(p.raised)));
+            assert_eq!(open.text_color, p.title);
+            let other = mode_part_style(&t, Active, false, r);
+            assert_eq!(other.background, Some(Background::Color(p.field)));
+            assert_eq!(other.text_color, p.label);
+            assert_eq!(mode_part_style(&t, Hovered, false, r).text_color, p.text);
+            assert_eq!(other.border.radius, r);
+        }
     }
 
     #[test]
