@@ -4,7 +4,9 @@ use anyhow::Result;
 use clap::Parser;
 use log::{error, info};
 use rustortion::gui::start;
-use rustortion::settings::Settings;
+use rustortion::i18n;
+use rustortion::settings::{Settings, resolve_language};
+use rustortion_ui::user_settings;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -27,7 +29,7 @@ pub fn main() -> Result<()> {
     dotenv::dotenv().ok();
 
     // The logger starts after `apply_to_environment`, so hold a load error until it can be logged.
-    let (settings, load_error) = match Settings::load() {
+    let (mut settings, load_error) = match Settings::load() {
         Ok(settings) => (settings, None),
         Err(e) => (Settings::default(), Some(e)),
     };
@@ -41,6 +43,25 @@ pub fn main() -> Result<()> {
         error!("Could not load settings, using defaults: {e:#}");
     }
 
+    // Before JACK, so a launch that then fails may still have moved the language to
+    // `user.json`; that write is non-destructive and idempotent.
+    let legacy = settings.language;
+    let language = match user_settings::user_file() {
+        Some(path) => {
+            let (language, kept) = resolve_language(legacy, &path);
+            settings.language = kept;
+            language
+        }
+        // No config folder: no file, so the legacy key stays the source.
+        None => legacy.unwrap_or_default(),
+    };
+    i18n::set_language(language);
+    if settings.language != legacy
+        && let Err(e) = settings.save()
+    {
+        error!("Failed to save settings: {e:#}");
+    }
+
     info!(
         r"
 __________                __                 __  .__
@@ -52,6 +73,7 @@ __________                __                 __  .__
     "
     );
     info!("v{}", env!("CARGO_PKG_VERSION"));
+    info!("Language: {language:?}");
     info!("{settings}");
 
     start(settings)
