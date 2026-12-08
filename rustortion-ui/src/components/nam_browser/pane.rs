@@ -125,7 +125,7 @@ fn stage_unit<'a>(ctx: &NamViewContext<'a>, pane: &PaneState) -> Option<Element<
     let edges = ChainEdges {
         input_filters_on: ctx.input_filters_on,
         pitch_semitones: ctx.pitch_semitones,
-        cab_ir_on: !ctx.ir_bypassed && ctx.ir_selected,
+        cab_ir_on: cab_plays(ctx.ir_bypassed, ctx.ir_selected),
     };
     groups.push(inset(
         text(neighbours_line(ctx.stages, idx, edges))
@@ -234,6 +234,11 @@ pub(super) struct ChainEdges {
     pub pitch_semitones: i32,
     /// The IR is on and one is chosen: the last stage feeds the cab.
     pub cab_ir_on: bool,
+}
+
+/// The last stage feeds the cab only while the IR is on and one is chosen (NU-4).
+pub(super) const fn cab_plays(ir_bypassed: bool, ir_selected: bool) -> bool {
+    !ir_bypassed && ir_selected
 }
 
 /// The stages before and after `idx` as `<stage name> <n>`, or the chain's edge (NU-4).
@@ -977,14 +982,24 @@ mod tests {
         };
         assert_eq!(neighbours(&chain, 1, on).1, "Cab IR");
         assert_eq!(neighbours(&chain, 1, EDGES_OFF).1, "Output");
-        // The IR state reaches the line as one fact: on and chosen.
-        let edges = |ir_bypassed: bool, ir_selected: bool| ChainEdges {
-            cab_ir_on: !ir_bypassed && ir_selected,
-            ..EDGES_OFF
+    }
+
+    #[test]
+    fn the_cab_plays_only_when_the_ir_is_on_and_one_is_chosen() {
+        // NU-4, through the fn `stage_unit` uses: all four (ir_bypassed, ir_selected) cases.
+        english();
+        let chain = [of(StageType::NoiseGate, false), nam_at("A/B", false)];
+        let after = |ir_bypassed, ir_selected| {
+            let edges = ChainEdges {
+                cab_ir_on: cab_plays(ir_bypassed, ir_selected),
+                ..EDGES_OFF
+            };
+            neighbours(&chain, 1, edges).1
         };
-        assert_eq!(neighbours(&chain, 1, edges(true, true)).1, "Output");
-        assert_eq!(neighbours(&chain, 1, edges(false, false)).1, "Output");
-        assert_eq!(neighbours(&chain, 1, edges(false, true)).1, "Cab IR");
+        assert_eq!(after(false, true), "Cab IR");
+        assert_eq!(after(false, false), "Output");
+        assert_eq!(after(true, true), "Output");
+        assert_eq!(after(true, false), "Output");
     }
 
     #[test]

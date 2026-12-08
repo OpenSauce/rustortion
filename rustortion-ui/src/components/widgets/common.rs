@@ -631,6 +631,16 @@ pub fn nam_pane_header<'a>(
                 .height(TARGET_CELL)
                 .align_y(Alignment::Center)
                 .into(),
+            // The tooltip sits on × only, not on the gap before it.
+            HeaderSlot::Remove => row![
+                Space::new().width(REMOVE_GAP),
+                tip(
+                    target_button("×", Some(Message::RemoveStage(idx)), theme::remove_button),
+                    tr!(nam_remove_stage_tip),
+                    tooltip::Position::Bottom,
+                ),
+            ]
+            .into(),
             _ => header_slot(slot, "", idx, &state),
         });
     container(row(cells).align_y(Alignment::Start))
@@ -1091,5 +1101,34 @@ mod tests {
             header_slots(HeaderKind::NamPane),
             [Bypass, Title, MoveUp, MoveDown, Remove]
         );
+    }
+
+    #[test]
+    #[cfg(feature = "render")]
+    fn the_nam_pane_remove_has_a_tooltip_and_its_gap_does_not() {
+        use crate::scenes::render::render_element_hovered;
+        use iced::{Point, Size};
+        // Rows of the tooltip panel (the field colour) below the one-line 24 px band.
+        let theme = ColorTheme::Rail;
+        let [r, g, b, _] = theme.palette().field.into_rgba8();
+        let size = Size::new(400.0, 120.0);
+        let panel_rows = |x: f32| {
+            let header = nam_pane_header(text("NAM 1"), 0, false, (true, true));
+            let img = render_element_hovered(header, size, &theme.theme(), Point::new(x, 12.0))
+                .expect("render");
+            (TARGET_CELL as u32 + 1..img.height)
+                .filter(|&y| {
+                    (0..img.width).any(|x| {
+                        let i = ((y * img.width + x) * 4) as usize;
+                        img.rgba[i..i + 3] == [r, g, b]
+                    })
+                })
+                .count()
+        };
+        // × is the last 24 px cell; the 8 px gap is just before it.
+        let remove = size.width - TARGET_CELL / 2.0;
+        let gap = REMOVE_GAP.mul_add(-0.5, size.width - TARGET_CELL);
+        assert!(panel_rows(remove) > 0, "no tooltip on the pane's ×");
+        assert_eq!(panel_rows(gap), 0, "the gap before × opened a tooltip");
     }
 }
