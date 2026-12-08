@@ -21,7 +21,12 @@ pub const SCENE_IRS: &[&str] = &[
     "Jesterdyne/Engl/e606-center-02",
     "Misc/Small Room 2x12",
     "Science Amplification/V30 Blend",
+    // Factory preset "Bitey"'s IR, which ships in `impulse_responses/`.
+    "Jesterdyne/Engl/sm57-right-01.wav",
 ];
+
+/// An IR a preset names that [`SCENE_IRS`] lacks, as after a rename in the IR folder.
+pub const SCENE_MISSING_IR: &str = "Jesterdyne/AX1500g/4x12-old-name";
 
 /// OUT peak reading the scenes show: −12.5 dBFS, not clipping.
 pub const SCENE_PEAK_DB: f32 = -12.5;

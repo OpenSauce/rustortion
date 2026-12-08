@@ -39,9 +39,19 @@ impl<B: ParamBackend> SharedApp<B> {
             active_tab: self.active_tab,
             focused_nam: self.nam_browser.focused_stage(&self.stages),
             nam_status: &|cfg| nam_status(cfg, engine_rate),
-            ir_loaded: self.ir_cabinet_control.get_selected_ir().is_some(),
+            ir_status: self.ir_cabinet_control.ir_status(),
             ir_bypassed: self.ir_cabinet_control.is_bypassed(),
         })
+    }
+
+    /// LB-5: a list fetched before the backend could give all of it is fetched again, once,
+    /// when it can. The selection stays: the engine is not told of a new one.
+    pub(super) fn refetch_irs_when_ready(&mut self) {
+        if self.ir_cabinet_control.is_list_complete() || !self.backend.ir_list_complete() {
+            return;
+        }
+        let irs = self.backend.get_available_irs();
+        self.ir_cabinet_control.replace_available_irs(irs, true);
     }
 
     /// A chain-word hint still up names the word now at its place, or goes with it: iced sends

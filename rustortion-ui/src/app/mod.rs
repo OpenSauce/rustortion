@@ -344,7 +344,10 @@ impl<B: ParamBackend> SharedApp<B> {
             Message::KeyPressed(key, modifiers) => {
                 return self.handle_key_pressed(&key, modifiers);
             }
-            Message::PeakMeterUpdate => self.poll_levels(),
+            Message::PeakMeterUpdate => {
+                self.poll_levels();
+                self.refetch_irs_when_ready();
+            }
             Message::Levels(msg) => self.update_levels(msg),
             Message::StageMeterPoll(now) => self.poll_stage_meters(now),
             Message::ThemeChanged(theme) => self.theme = theme,

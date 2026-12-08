@@ -82,7 +82,10 @@ it has bypassed stages and a NAM stage whose model is not in the registry (warni
 `standalone-chain-empty-800x600` has no stages (`IN › HP/LP › CAB › OUT`, SG-16). The two-NAM scene
 (`standalone-nam-two-stages-800x600`) shows only the focused NAM stage's word bright (SG-12).
 `standalone-bar-update-hint-rail-800x600` is a factory preset as loaded from the shared library: `Update` and
-`Revert` off, the pointer's hint on `Update` in the slot (TB-5). `zh_cn()` adds `standalone-amp-zh-800x600`
+`Revert` off, the pointer's hint on `Update` in the slot (TB-5). `standalone-cabinet-missing-800x600` is
+CABINET with the presets naming an IR the list lacks: the picker shows the name, the line under Level reads
+"IR not found · The previous cab may still be playing.", and the chain shows `CAB!` (CA-2, SG-14). `zh_cn()`
+adds `standalone-amp-zh-800x600`
 (`IN` / `OUT` as 输入 / 输出 in row 2 and the chain line).
 The tabs' content states (RL-3 TR-2, IN, AM-4), all in Rail. Every other scene starts on AMP, as a
 shell restoring a saved tab; `standalone-first-launch-rail-800x600` has no saved tab and opens on

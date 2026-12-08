@@ -7,6 +7,7 @@ use iced::widget::text::Span;
 use iced::widget::{Row, button, container, rich_text, row, span, text, tooltip};
 use iced::{Alignment, Color, Element, Font, Length};
 
+use crate::components::ir_cabinet_control::IrStatus;
 use crate::components::nam_browser::status::NamStatus;
 use crate::components::status_slot::HintKey;
 use crate::components::widgets::common::{hint, tip};
@@ -56,7 +57,8 @@ pub struct ChainFacts<'a> {
     pub focused_nam: Option<usize>,
     /// The shared NAM status (SG-13); the app asks the registry at the engine rate.
     pub nam_status: &'a dyn Fn(&NamConfig) -> NamStatus,
-    pub ir_loaded: bool,
+    /// CAB warns for no IR, or one missing from a complete list (SG-14).
+    pub ir_status: IrStatus,
     pub ir_bypassed: bool,
 }
 
@@ -210,7 +212,11 @@ pub fn blocks(facts: &ChainFacts<'_>) -> Vec<Block> {
     out.push(Block::new(
         "CAB",
         (on(Tab::Cabinet), facts.ir_bypassed),
-        (!facts.ir_loaded).then(|| tr!(no_ir_loaded)),
+        match facts.ir_status {
+            IrStatus::NoneSelected => Some(tr!(no_ir_loaded)),
+            IrStatus::Missing => Some(tr!(nam_ir_not_found)),
+            IrStatus::Present => None,
+        },
         tr!(cabinet_ir).to_owned(),
         Message::TabSelected(Tab::Cabinet),
     ));
@@ -405,7 +411,7 @@ mod tests {
         tab: Tab,
         pitch: i32,
         focused_nam: Option<usize>,
-        ir_loaded: bool,
+        ir_status: IrStatus,
         ir_bypassed: bool,
     }
 
@@ -416,7 +422,7 @@ mod tests {
                 tab,
                 pitch: 0,
                 focused_nam: None,
-                ir_loaded: true,
+                ir_status: IrStatus::Present,
                 ir_bypassed: false,
             }
         }
@@ -426,7 +432,7 @@ mod tests {
                 pitch_semitones: self.pitch,
                 active_tab: self.tab,
                 focused_nam: self.focused_nam,
-                ir_loaded: self.ir_loaded,
+                ir_status: self.ir_status,
                 ir_bypassed: self.ir_bypassed,
                 ..facts(self.stages)
             })
@@ -461,23 +467,39 @@ mod tests {
     }
 
     #[test]
-    fn cab_warns_with_no_ir_and_dims_when_the_ir_is_bypassed() {
-        let cab = |ir_loaded, ir_bypassed, tab| {
+    fn cab_warns_with_no_ir_or_a_missing_one_and_dims_when_the_ir_is_bypassed() {
+        use IrStatus::{Missing, NoneSelected, Present};
+        crate::i18n::set_language(crate::i18n::Language::English);
+        let cab = |ir_status, ir_bypassed, tab| {
             let rig = Rig {
-                ir_loaded,
+                ir_status,
                 ir_bypassed,
                 ..Rig::new(&[], tab)
             };
-            rig.blocks()
-                .into_iter()
-                .find(|b| b.label == "CAB")
-                .expect("CAB block")
-                .state
+            let b = rig.blocks().pop().expect("CAB block");
+            assert_eq!(b.label, "CAB");
+            (b.state, b.tooltip)
         };
-        assert_eq!(cab(true, false, Tab::Amp), BlockState::Other);
-        assert_eq!(cab(true, false, Tab::Cabinet), BlockState::Open);
-        assert_eq!(cab(false, false, Tab::Cabinet), BlockState::Warning);
-        assert_eq!(cab(true, true, Tab::Cabinet), BlockState::Bypassed);
+        assert_eq!(cab(Present, false, Tab::Amp), (BlockState::Other, None));
+        assert_eq!(cab(Present, false, Tab::Cabinet), (BlockState::Open, None));
+        assert_eq!(
+            cab(NoneSelected, false, Tab::Cabinet),
+            (BlockState::Warning, Some("No IR loaded"))
+        );
+        assert_eq!(
+            cab(Missing, false, Tab::Amp),
+            (BlockState::Warning, Some("IR not found"))
+        );
+        // C-4 warns only while the IR is on; bypassed, CAB is dim whatever the IR.
+        assert_eq!(cab(Present, true, Tab::Cabinet).0, BlockState::Bypassed);
+        assert_eq!(
+            cab(Missing, true, Tab::Cabinet),
+            (BlockState::Bypassed, None)
+        );
+        assert_eq!(
+            cab(NoneSelected, true, Tab::Amp),
+            (BlockState::Bypassed, None)
+        );
     }
 
     #[test]
@@ -522,7 +544,7 @@ mod tests {
             active_tab: Tab::Amp,
             focused_nam: None,
             nam_status: &at_48k,
-            ir_loaded: true,
+            ir_status: IrStatus::Present,
             ir_bypassed: false,
         }
     }
@@ -616,7 +638,7 @@ mod tests {
         ];
         let rig = Rig {
             pitch: 2,
-            ir_loaded: false,
+            ir_status: IrStatus::NoneSelected,
             ..Rig::new(&stages, Tab::Amp)
         };
         let b = rig.blocks();

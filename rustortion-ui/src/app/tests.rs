@@ -16,6 +16,7 @@ use crate::theme;
 
 mod chain;
 mod gate;
+mod ir_status;
 mod levels;
 mod tuner;
 mod undo;

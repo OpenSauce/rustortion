@@ -105,7 +105,9 @@ impl AmplifierApp {
 
         let ir_bypassed = startup_ir_bypassed(preset.ir_enabled, settings.ir_bypassed);
         let mut ir_cabinet_control = IrCabinetControl::new(ir_bypassed, preset.ir_gain);
-        ir_cabinet_control.set_available_irs(audio_manager.get_available_irs());
+        // `ParamBackend::ir_list_complete`'s default, read before the list (C-10).
+        let ir_list_complete = audio_manager.sample_rate() != 0;
+        ir_cabinet_control.set_available_irs(audio_manager.get_available_irs(), ir_list_complete);
 
         let pitch_shift_control = PitchShiftControl::new(preset.pitch_shift_semitones);
 
