@@ -1,24 +1,25 @@
 //! The plugin's own `Editor` wrapper, mapped from `SauceEQ` (SEQ below)
-//! `sauceeq-plugin/src/window_editor.rs` @ 62cd609: forwarding, `adjust_size` and `AtLeast`;
-//! no model, restore, floor or host ask.
+//! `sauceeq-plugin/src/window_editor.rs` @ 62cd609: forwarding, `adjust_size`, `AtLeast` and,
+//! in Ardour only, the host ask and the VST3 floor ask (SEQ module docs `:43-108`).
 //!
-//! [`ZoomEditor`] sits in front of nice-plug-iced's editor. It answers the live minimum
-//! (`EDITOR_SIZE` × zoom, at most 8192 native px) itself, reports `size()` with the zoom, and
-//! forwards every other call. The zoom stays 1 until RL-3k-b3, so this behaves as before.
-//! Baseview's static minimum is kept (`editor::create`, review R2). Threads: the host's GUI
-//! thread calls in here; only atomics are read, no mutex is taken (review R10).
+//! [`ZoomEditor`] answers the live minimum (`EDITOR_SIZE` × zoom, at most 8192 native px) and
+//! `size()` with the zoom itself, and forwards every other call. Threads: see [`HostRoute`].
 
+use std::cell::{Cell, RefCell};
 use std::error::Error;
-use std::sync::Arc;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use nice_plug::context::gui::GuiContext;
 use nice_plug::editor::dpi::{LogicalSize, NativeSize, Size as NativeOrLogical};
 use nice_plug::editor::{
-    Editor, EditorHandle, HostMethods, Modifiers, ParentWindowHandle, ResizeHint, SpawnedEditor,
-    VirtualKeyCode,
+    Editor, EditorHandle, HostCallbacks, HostMainThreadCaller, HostMethods, Modifiers,
+    ParentWindowHandle, ResizeHint, SpawnedEditor, VirtualKeyCode,
 };
 use nice_plug::plugin::TrackInfo;
+use nice_plug::prelude::PluginApi;
 // iced's `advanced` feature is off here; these are the same items, from iced_core directly.
 use nice_plug_iced::iced::core::layout::{self, Layout};
 use nice_plug_iced::iced::core::widget::{Operation, Tree, Widget};
@@ -135,20 +136,324 @@ fn at_least_px(px: f64) -> f64 {
     }
 }
 
+/// `layout` logical px × `zoom` in native px at `system`, whole px as [`Editor::size`] reports.
+#[must_use]
+pub fn native_px(layout: LogicalSize<f32>, zoom: f32, system: f64) -> NativeSize<u32> {
+    NativeSize::from_size(
+        LogicalSize::new(layout.width * zoom, layout.height * zoom).into(),
+        system,
+    )
+}
+
+/// How long a sent ask holds the echo guard, from the send or the host's last `set_size` at it
+/// (SEQ `CHOICE_WAIT`, `backend.rs:128-131`).
+const ECHO_WAIT: Duration = Duration::from_millis(250);
+
+/// Whether this process is Ardour or a sister build, by `/proc/self/exe`, read once. SEQ
+/// `editor.rs:316-340`.
+#[cfg(target_os = "linux")]
+fn ardour_process() -> bool {
+    static ARDOUR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ARDOUR.get_or_init(|| {
+        std::fs::read_link("/proc/self/exe")
+            .ok()
+            .and_then(|exe| exe.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .is_some_and(|name| is_ardour_exe(&name))
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn ardour_process() -> bool {
+    false
+}
+
+/// `ardour`, `mixbus`, `mixbusvbm` or `livetrax` (any case), `-`, then a version that starts
+/// with a digit: Ardour's GUI builds, not its scanners or `hardour`. SEQ `editor.rs:342-355`.
+#[cfg(any(test, target_os = "linux"))]
+fn is_ardour_exe(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["ardour", "mixbus", "mixbusvbm", "livetrax"]
+        .iter()
+        .any(|exe| {
+            name.strip_prefix(exe)
+                .and_then(|rest| rest.strip_prefix('-'))
+                .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+        })
+}
+
+fn unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    // Plain values, consistent after any panic.
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One ask to the host: native px and the system scale they go with. SEQ `:584-589`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Ask {
+    size: NativeSize<u32>,
+    scale: f64,
+}
+
+/// The window-thread half of one open's route: the host's caller (shared with baseview) and
+/// the latest ask not yet sent. SEQ `HostAsk`, `:591-620`.
+struct HostAsk {
+    caller: Mutex<Box<dyn HostMainThreadCaller>>,
+    slot: Mutex<Option<Ask>>,
+}
+
+impl HostAsk {
+    /// Wakes the host's main thread; the caller posts and never waits.
+    fn wake(&self) {
+        unpoisoned(&self.caller).call_main_thread();
+    }
+
+    fn take(&self) -> Option<Ask> {
+        unpoisoned(&self.slot).take()
+    }
+}
+
+/// The caller baseview gets: the host's, shared with our asks. SEQ `:622-629`.
+struct ForwardCaller(Arc<HostAsk>);
+
+impl HostMainThreadCaller for ForwardCaller {
+    fn call_main_thread(&mut self) {
+        self.0.wake();
+    }
+}
+
+/// One editor's route to the host (review R3). Ardour's `GtkSocket` answers baseview's own resize
+/// at the old size, so baseview never asks the host (BV `x11/sizing.rs:51-77`). In Ardour only,
+/// the window thread asks it itself ([`HostRoute::ask`]); the ask goes out from the next
+/// `host_main_thread_callback`. Every other host keeps baseview's route untouched. Its VST3 build
+/// also gets the floor ask (SEQ module docs `:56-108`). No lock here is held across a host call.
+pub struct HostRoute {
+    ardour: bool,
+    /// The open window's half (SEQ `Model::host`).
+    open: Mutex<Option<Arc<HostAsk>>>,
+    /// The floor ask in flight, `width << 32 | height`; 0 = none. Host GUI thread only.
+    floor: AtomicU64,
+}
+
+impl HostRoute {
+    #[must_use]
+    pub const fn new(ardour: bool) -> Self {
+        Self {
+            ardour,
+            open: Mutex::new(None),
+            floor: AtomicU64::new(0),
+        }
+    }
+
+    #[must_use]
+    pub fn for_this_process() -> Self {
+        Self::new(ardour_process())
+    }
+
+    /// The window thread asks for `size` native px at `scale`: latest only. No open route (any
+    /// host but Ardour, or no window): nothing. SEQ `WindowModel::ask_host`, `:293-313`.
+    pub fn ask(&self, size: NativeSize<u32>, scale: f64) {
+        let Some(open) = unpoisoned(&self.open).clone() else {
+            return;
+        };
+        *unpoisoned(&open.slot) = Some(Ask { size, scale });
+        open.wake();
+    }
+
+    /// [`HostRoute::ask`] for a `layout` in logical px; `total` is iced's window scale (system ×
+    /// `zoom`).
+    pub fn ask_layout(&self, layout: LogicalSize<f32>, total: f64, zoom: f32) {
+        let system = f64::from(system_scale(total, zoom));
+        self.ask(native_px(layout, zoom, system), system);
+    }
+
+    fn set_open(&self, open: Option<Arc<HostAsk>>) {
+        *unpoisoned(&self.open) = open;
+    }
+
+    /// The window `mine` closed: no more asks reach its host, and its floor flight ends.
+    fn close(&self, mine: &Arc<HostAsk>) {
+        let mut open = unpoisoned(&self.open);
+        if open.as_ref().is_some_and(|now| Arc::ptr_eq(now, mine)) {
+            *open = None;
+            drop(open);
+            self.floor.store(0, Ordering::Release);
+        }
+    }
+
+    fn floor_flying(&self) -> bool {
+        self.floor.load(Ordering::Acquire) != 0
+    }
+
+    /// The host sized the window to `size`: whether that is the floor ask's echo, which ends the
+    /// flight. SEQ `floor_echo`, `:428-440`.
+    fn floor_echo(&self, size: NativeSize<u32>) -> bool {
+        self.floor
+            .compare_exchange(packed(size), 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Posts `floor` through `link` with the flight set first (`resize_hint` answers not
+    /// resizable while it flies); a refused post ends it. SEQ `:919-928`, `:1047-1053`.
+    fn post_floor(&self, link: &HostLink, floor: Ask) {
+        self.floor.store(packed(floor.size), Ordering::Release);
+        if !link.post_floor(floor) {
+            self.floor.store(0, Ordering::Release);
+        }
+    }
+}
+
+fn packed(size: NativeSize<u32>) -> u64 {
+    u64::from(size.width) << 32 | u64::from(size.height)
+}
+
+/// The floor ask: the drag floor at the live zoom and system scale, as `adjust_size` answers it.
+fn floor_ask(state: &IcedEditorState, scale: &WindowScale) -> Ask {
+    let scale = scale.get();
+    Ask {
+        size: adjusted(NativeSize::new(1, 1), state.user_scale_factor(), scale),
+        scale,
+    }
+}
+
+/// The host-thread half of one open's route: the host's callbacks (shared with baseview) and the
+/// ask in flight. Lives in [`HostedWindow`], on the thread that spawned it. SEQ `HostLink`,
+/// `:631-719`.
+struct HostLink {
+    callbacks: RefCell<Box<dyn HostCallbacks>>,
+    /// The ask in flight and when the echo guard was last armed.
+    in_flight: Cell<Option<(NativeSize<u32>, Instant)>>,
+    /// Ardour's VST3 build: baseview's own requests are never forwarded, and a floor ask follows
+    /// every ask the host sizes the window to.
+    floor_host: bool,
+    floor_due: Cell<bool>,
+}
+
+impl HostLink {
+    fn new(callbacks: Box<dyn HostCallbacks>, floor_host: bool) -> Self {
+        Self {
+            callbacks: RefCell::new(callbacks),
+            in_flight: Cell::new(None),
+            floor_host,
+            floor_due: Cell::new(false),
+        }
+    }
+
+    /// Arms the echo guard for `size` (before baseview's queue is drained, so a request of its
+    /// own in the same drain is not a second ask).
+    fn arm(&self, size: NativeSize<u32>, now: Instant) {
+        self.in_flight.set(Some((size, now)));
+    }
+
+    /// Sends `ask`. Busy callbacks (re-entry only) or a refusal drop it: no retry. SEQ `:666-682`.
+    fn send(&self, ask: Ask, now: Instant) {
+        let Ok(mut callbacks) = self.callbacks.try_borrow_mut() else {
+            self.in_flight.set(None);
+            return;
+        };
+        // Armed before the call: a host that answers inside it (CLAP) finds it.
+        self.arm(ask.size, now);
+        self.floor_due.set(self.floor_host);
+        if callbacks
+            .request_resize(ask.size.into(), ask.scale)
+            .is_err()
+        {
+            self.in_flight.set(None);
+            self.floor_due.set(false);
+        }
+    }
+
+    /// Posts the floor ask; not an ask, so the echo guard stays as it is. SEQ `:684-692`.
+    fn post_floor(&self, floor: Ask) -> bool {
+        self.callbacks.try_borrow_mut().is_ok_and(|mut callbacks| {
+            callbacks
+                .request_resize(floor.size.into(), floor.scale)
+                .is_ok()
+        })
+    }
+
+    /// The host sized the window to `size`: at the ask in flight the guard is re-armed (the echo
+    /// follows this `set_size`). Whether a floor ask follows now. SEQ `:694-705`.
+    fn host_sized(&self, size: NativeSize<u32>, now: Instant) -> bool {
+        if let Some((ask, _)) = self.in_flight.get()
+            && ask == size
+        {
+            self.arm(ask, now);
+            return self.floor_due.replace(false);
+        }
+        false
+    }
+
+    /// Whether a baseview request goes to the host: not while an ask flies. SEQ `:707-718`
+    /// drops only other sizes; one at the ask would be the same request twice.
+    fn admits(&self, now: Instant) -> bool {
+        match self.in_flight.get() {
+            Some((_, armed)) if now.saturating_duration_since(armed) < ECHO_WAIT => false,
+            Some(_) => {
+                self.in_flight.set(None);
+                true
+            }
+            None => true,
+        }
+    }
+}
+
+/// The callbacks baseview gets: the host's behind the echo guard, never in a floor host. SEQ
+/// `ForwardCallbacks`, `:721-755`.
+struct ForwardCallbacks(Rc<HostLink>);
+
+impl HostCallbacks for ForwardCallbacks {
+    fn request_resize(
+        &mut self,
+        new_size: NativeOrLogical,
+        scale_factor: f64,
+    ) -> Result<(), Box<dyn Error>> {
+        // Not forwarded, and not an error: an error makes baseview resize back.
+        if self.0.floor_host || !self.0.admits(Instant::now()) {
+            return Ok(());
+        }
+        // Busy: a host calling back inside our own ask; dropped.
+        self.0
+            .callbacks
+            .try_borrow_mut()
+            .map_or(Ok(()), |mut callbacks| {
+                callbacks.request_resize(new_size, scale_factor)
+            })
+    }
+
+    fn destroyed(&mut self) {
+        if let Ok(mut callbacks) = self.0.callbacks.try_borrow_mut() {
+            callbacks.destroyed();
+        }
+    }
+}
+
+/// The window of one open: the inner editor's, and in Ardour the host-thread half of its route.
+/// SEQ `HostedWindow`, `:757-762`.
+pub struct HostedWindow<W> {
+    inner: W,
+    link: Option<Rc<HostLink>>,
+}
+
 /// The plugin's editor (module docs). SEQ `WindowEditor`, `window_editor.rs:807-972`, with one
 /// inner editor for the instance's life.
 pub struct ZoomEditor<E = IcedEditor> {
     inner: E,
     state: Arc<IcedEditorState>,
     scale: Arc<WindowScale>,
+    route: Arc<HostRoute>,
 }
 
 impl<E> ZoomEditor<E> {
-    pub const fn new(inner: E, state: Arc<IcedEditorState>, scale: Arc<WindowScale>) -> Self {
+    pub const fn new(
+        inner: E,
+        state: Arc<IcedEditorState>,
+        scale: Arc<WindowScale>,
+        route: Arc<HostRoute>,
+    ) -> Self {
         Self {
             inner,
             state,
             scale,
+            route,
         }
     }
 }
@@ -169,35 +474,83 @@ impl<E: Editor> Editor for ZoomEditor<E> {
         if let Some(suggested) = fallback_scale_factor {
             self.scale.seed(suggested);
         }
-        let spawned = self.inner.spawn(
+        // Forwarding adapters for baseview in Ardour only; elsewhere the host's own. SEQ `:888-908`.
+        let floor_host = gui_context.plugin_api() == PluginApi::Vst3;
+        let (host, open, link) = match host {
+            Some(HostMethods {
+                callbacks,
+                main_thread_caller,
+            }) if self.route.ardour => {
+                let open = Arc::new(HostAsk {
+                    caller: Mutex::new(main_thread_caller),
+                    slot: Mutex::new(None),
+                });
+                let link = Rc::new(HostLink::new(callbacks, floor_host));
+                let forward = HostMethods {
+                    callbacks: Box::new(ForwardCallbacks(Rc::clone(&link))),
+                    main_thread_caller: Box::new(ForwardCaller(Arc::clone(&open))),
+                };
+                (Some(forward), Some(open), Some(link))
+            }
+            host => (host, None, None),
+        };
+        // Open before the build: the open restore asks from inside it.
+        self.route.set_open(open.clone());
+        let spawned = match self.inner.spawn(
             parent,
             wait_for_parent,
             fallback_scale_factor,
             gui_context,
             host,
-        )?;
+        ) {
+            Ok(spawned) => spawned,
+            Err(error) => {
+                if let Some(open) = &open {
+                    self.route.close(open);
+                }
+                return Err(error);
+            }
+        };
+        // Ardour realizes the frame with `size()` as its minimum: lower it (SEQ `:919-928`). The
+        // post only queues a task, so the host cannot call back inside `spawn`.
+        if let Some(link) = link.as_deref().filter(|link| link.floor_host) {
+            let floor = floor_ask(&self.state, &self.scale);
+            if self.size() != floor.size {
+                self.route.post_floor(link, floor);
+            }
+        }
         Ok(SpawnedEditor {
             handle: ZoomHandle {
                 inner: spawned.handle,
                 state: Arc::clone(&self.state),
                 scale: Arc::clone(&self.scale),
+                route: Arc::clone(&self.route),
+                open,
             },
-            window: spawned.window,
+            window: HostedWindow {
+                inner: spawned.window,
+                link,
+            },
         })
     }
 
     /// The last synced layout × the live zoom, in native px at the system scale.
     fn size(&self) -> NativeSize<u32> {
-        let layout = self.state.logical_size();
-        let zoom = self.state.user_scale_factor();
-        NativeSize::from_size(
-            LogicalSize::new(layout.width * zoom, layout.height * zoom).into(),
+        native_px(
+            self.state.logical_size(),
+            self.state.user_scale_factor(),
             self.scale.get(),
         )
     }
 
+    /// The inner hint, except not resizable while a floor ask flies (SEQ `:952-961`).
     fn resize_hint(&self) -> ResizeHint {
-        self.inner.resize_hint()
+        let hint = self.inner.resize_hint();
+        if self.route.floor_flying() {
+            ResizeHint::NON_RESIZABLE
+        } else {
+            hint
+        }
     }
 
     fn track_info_updated(&self, info: TrackInfo) {
@@ -216,14 +569,26 @@ pub struct ZoomHandle<H> {
     inner: H,
     state: Arc<IcedEditorState>,
     scale: Arc<WindowScale>,
+    route: Arc<HostRoute>,
+    /// This open's window-thread half, in Ardour.
+    open: Option<Arc<HostAsk>>,
+}
+
+impl<H> Drop for ZoomHandle<H> {
+    /// The window closed: nothing more is asked of its host. SEQ `:981-999`.
+    fn drop(&mut self) {
+        if let Some(open) = &self.open {
+            self.route.close(open);
+        }
+    }
 }
 
 impl<H: EditorHandle> EditorHandle for ZoomHandle<H> {
-    type Window = H::Window;
+    type Window = HostedWindow<H::Window>;
     type Error = H::Error;
 
     fn run_until_closed(window: Self::Window) -> Result<(), Self::Error> {
-        H::run_until_closed(window)
+        H::run_until_closed(window.inner)
     }
 
     fn set_parent(
@@ -231,27 +596,56 @@ impl<H: EditorHandle> EditorHandle for ZoomHandle<H> {
         parent: ParentWindowHandle,
         window: &Self::Window,
     ) -> Result<(), Self::Error> {
-        self.inner.set_parent(parent, window)
+        self.inner.set_parent(parent, &window.inner)
     }
 
     fn show(&self, window: &Self::Window) -> Result<(), Self::Error> {
-        self.inner.show(window)
+        self.inner.show(&window.inner)
     }
 
     fn hide(&self, window: &Self::Window) -> Result<(), Self::Error> {
-        self.inner.hide(window)
+        self.inner.hide(&window.inner)
     }
 
+    /// The floor ask's echo goes nowhere; any other size goes to the window, and a floor ask
+    /// follows an ask the host sized the window to. SEQ `:1026-1055`.
     fn set_size(
         &self,
         new_size: NativeSize<u32>,
         window: &Self::Window,
     ) -> Result<(), Self::Error> {
-        self.inner.set_size(new_size, window)
+        if self.route.floor_echo(new_size) {
+            return Ok(());
+        }
+        let follow = window
+            .link
+            .as_ref()
+            .is_some_and(|link| link.host_sized(new_size, Instant::now()));
+        let result = self.inner.set_size(new_size, &window.inner);
+        if follow
+            && let Some(link) = &window.link
+            && !self.route.floor_flying()
+        {
+            let floor = floor_ask(&self.state, &self.scale);
+            if floor.size != new_size {
+                self.route.post_floor(link, floor);
+            }
+        }
+        result
     }
 
+    /// The inner handle drains baseview's queue first, then our ask goes out, once. SEQ
+    /// `:1057-1068`; the guard is armed before the drain.
     fn host_main_thread_callback(&self, window: &Self::Window) {
-        self.inner.host_main_thread_callback(window);
+        let pending = self.open.as_ref().and_then(|open| open.take());
+        let now = Instant::now();
+        if let (Some(ask), Some(link)) = (pending, &window.link) {
+            link.arm(ask.size, now);
+        }
+        self.inner.host_main_thread_callback(&window.inner);
+        if let (Some(ask), Some(link)) = (pending, &window.link) {
+            link.send(ask, now);
+        }
     }
 
     /// The live minimum, read from atomics only (CLAP `gui_adjust_size`, VST3
@@ -273,7 +667,9 @@ impl<H: EditorHandle> EditorHandle for ZoomHandle<H> {
         scale_factor: f64,
         window: &Self::Window,
     ) -> Result<(), Self::Error> {
-        let forwarded = self.inner.set_fallback_scale_factor(scale_factor, window);
+        let forwarded = self
+            .inner
+            .set_fallback_scale_factor(scale_factor, &window.inner);
         self.scale.seed(scale_factor);
         forwarded
     }
@@ -471,7 +867,8 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicUsize;
 
     use nice_plug::params::internals::ParamPtr;
     use nice_plug::prelude::{GuiContextInner, PluginApi, PluginState};
@@ -485,6 +882,8 @@ mod tests {
         calls: Mutex<Vec<&'static str>>,
         fallback: Mutex<Vec<Option<f64>>>,
         set_size: Mutex<Option<NativeSize<u32>>>,
+        /// Runs inside `spawn`, as the window's build (and its open restore) does.
+        build: Mutex<Option<Box<dyn Fn() + Send>>>,
     }
 
     impl Seen {
@@ -507,7 +906,12 @@ mod tests {
 
     struct FakeEditor(Arc<Seen>);
     struct FakeHandle(Arc<Seen>);
-    struct FakeWindow(Arc<Seen>);
+    /// Keeps the host methods baseview was given, and baseview's own requests not yet drained.
+    struct FakeWindow {
+        seen: Arc<Seen>,
+        host: RefCell<Option<HostMethods>>,
+        queued: RefCell<Vec<NativeSize<u32>>>,
+    }
 
     impl Editor for FakeEditor {
         type Handle = FakeHandle;
@@ -517,13 +921,20 @@ mod tests {
             _: bool,
             fallback_scale_factor: Option<f64>,
             _: GuiContext,
-            _: Option<HostMethods>,
+            host: Option<HostMethods>,
         ) -> Result<SpawnedEditor<FakeHandle>, Box<dyn Error>> {
             self.0.push("spawn");
             self.0.fallback.lock().unwrap().push(fallback_scale_factor);
+            if let Some(build) = &*self.0.build.lock().unwrap() {
+                build();
+            }
             Ok(SpawnedEditor {
                 handle: FakeHandle(Arc::clone(&self.0)),
-                window: FakeWindow(Arc::clone(&self.0)),
+                window: FakeWindow {
+                    seen: Arc::clone(&self.0),
+                    host: RefCell::new(host),
+                    queued: RefCell::new(Vec::new()),
+                },
             })
         }
         fn size(&self) -> NativeSize<u32> {
@@ -546,7 +957,7 @@ mod tests {
         type Window = FakeWindow;
         type Error = std::fmt::Error;
         fn run_until_closed(window: FakeWindow) -> Result<(), Self::Error> {
-            window.0.push("run_until_closed");
+            window.seen.push("run_until_closed");
             Ok(())
         }
         fn set_parent(&self, _: ParentWindowHandle, _: &FakeWindow) -> Result<(), Self::Error> {
@@ -566,8 +977,15 @@ mod tests {
             *self.0.set_size.lock().unwrap() = Some(size);
             Ok(())
         }
-        fn host_main_thread_callback(&self, _: &FakeWindow) {
+        /// Drains baseview's queue through the callbacks it was given, as baseview does.
+        fn host_main_thread_callback(&self, window: &FakeWindow) {
             self.0.push("host_main_thread_callback");
+            let queued = std::mem::take(&mut *window.queued.borrow_mut());
+            if let Some(host) = &mut *window.host.borrow_mut() {
+                for size in queued {
+                    let _ = host.callbacks.request_resize(size.into(), 1.0);
+                }
+            }
         }
         fn adjust_size(&self, _: NativeSize<u32>, _: &FakeWindow) -> Option<NativeSize<u32>> {
             self.0.push("adjust_size");
@@ -614,12 +1032,18 @@ mod tests {
     }
 
     fn fake(width: f32, height: f32) -> (ZoomEditor<FakeEditor>, Arc<Seen>) {
+        fake_in(width, height, false)
+    }
+
+    /// A fake editor whose state holds `width` × `height`, in Ardour or not.
+    fn fake_in(width: f32, height: f32, ardour: bool) -> (ZoomEditor<FakeEditor>, Arc<Seen>) {
         let seen = Arc::new(Seen::default());
         let state = IcedEditorState::from_size(LogicalSize::new(width, height), 1.0);
         let editor = ZoomEditor::new(
             FakeEditor(Arc::clone(&seen)),
             state,
             Arc::new(WindowScale::default()),
+            Arc::new(HostRoute::new(ardour)),
         );
         (editor, seen)
     }
@@ -887,5 +1311,669 @@ mod tests {
             assert_eq!(size, Size::new(w, h));
             assert_eq!(child, Rectangle::new(Point::ORIGIN, size));
         }
+    }
+
+    // --- The host link (review R3) -------------------------------------------------------
+
+    /// A size the open restore asks for.
+    const SAVED: NativeSize<u32> = NativeSize {
+        width: 1200,
+        height: 900,
+    };
+    /// The drag floor at 100 %, system 1: `EDITOR_SIZE`.
+    const FLOOR: NativeSize<u32> = NativeSize {
+        width: 900,
+        height: 700,
+    };
+    /// The window's size at the default state.
+    const MIN: (f32, f32) = (900.0, 700.0);
+
+    /// A host that records each size asked of it; `refuse` answers each with an error (CLAP
+    /// `request_resize` → false).
+    struct Recorder {
+        asked: Arc<Mutex<Vec<NativeSize<u32>>>>,
+        refuse: bool,
+    }
+
+    impl HostCallbacks for Recorder {
+        fn request_resize(
+            &mut self,
+            new_size: NativeOrLogical,
+            scale_factor: f64,
+        ) -> Result<(), Box<dyn Error>> {
+            let size = NativeSize::from_size(new_size, scale_factor);
+            self.asked.lock().unwrap().push(size);
+            if self.refuse {
+                return Err("refused".into());
+            }
+            Ok(())
+        }
+        fn destroyed(&mut self) {}
+    }
+
+    /// Counts the host main-thread wakes.
+    struct Poke(Arc<AtomicUsize>);
+
+    impl HostMainThreadCaller for Poke {
+        fn call_main_thread(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A GUI context for plug-in API `0`.
+    struct ApiHost(PluginApi);
+
+    impl GuiContextInner for ApiHost {
+        fn plugin_api(&self) -> PluginApi {
+            self.0
+        }
+        unsafe fn raw_begin_set_parameter(&self, _: ParamPtr) {}
+        unsafe fn raw_set_parameter_normalized(&self, _: ParamPtr, _: f32) {}
+        unsafe fn raw_end_set_parameter(&self, _: ParamPtr) {}
+        fn get_state(&self) -> PluginState {
+            unreachable!("no test reads the state")
+        }
+        fn set_state(&self, _: PluginState) {}
+        fn request_restart(&self) {}
+    }
+
+    /// One open window with host methods whose `request_resize` answers at once (CLAP-like).
+    /// SEQ test `Hosted`, `window_editor.rs:2074-2159`.
+    struct Hosted {
+        editor: ZoomEditor<FakeEditor>,
+        spawned: Option<SpawnedEditor<ZoomHandle<FakeHandle>>>,
+        asked: Arc<Mutex<Vec<NativeSize<u32>>>>,
+        pokes: Arc<AtomicUsize>,
+    }
+
+    impl Hosted {
+        fn new(ardour: bool, api: PluginApi, refuse: bool, opens_at: (f32, f32)) -> Self {
+            let (editor, _) = fake_in(opens_at.0, opens_at.1, ardour);
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let pokes = Arc::new(AtomicUsize::new(0));
+            let host = HostMethods {
+                callbacks: Box::new(Recorder {
+                    asked: Arc::clone(&asked),
+                    refuse,
+                }),
+                main_thread_caller: Box::new(Poke(Arc::clone(&pokes))),
+            };
+            let gui = GuiContext::new(Arc::new(ApiHost(api)));
+            let spawned = editor.spawn(None, false, None, gui, Some(host)).unwrap();
+            Self {
+                editor,
+                spawned: Some(spawned),
+                asked,
+                pokes,
+            }
+        }
+
+        fn ardour_clap() -> Self {
+            Self::new(true, PluginApi::Clap, false, MIN)
+        }
+
+        fn route(&self) -> &HostRoute {
+            &self.editor.route
+        }
+
+        fn handle(&self) -> &ZoomHandle<FakeHandle> {
+            &self.spawned.as_ref().unwrap().handle
+        }
+
+        fn window(&self) -> &HostedWindow<FakeWindow> {
+            &self.spawned.as_ref().unwrap().window
+        }
+
+        fn link(&self) -> &HostLink {
+            self.window().link.as_deref().unwrap()
+        }
+
+        /// The host's main thread runs the callback a wake asked for.
+        fn callback(&self) {
+            self.handle().host_main_thread_callback(self.window());
+        }
+
+        fn asked(&self) -> Vec<NativeSize<u32>> {
+            self.asked.lock().unwrap().clone()
+        }
+
+        fn pokes(&self) -> usize {
+            self.pokes.load(Ordering::Relaxed)
+        }
+
+        /// baseview's own request, drained on the host's thread, through the callbacks it got.
+        fn baseview_asks(&self, size: NativeSize<u32>) -> Result<(), Box<dyn Error>> {
+            let mut host = self.window().inner.host.borrow_mut();
+            host.as_mut()
+                .unwrap()
+                .callbacks
+                .request_resize(size.into(), 1.0)
+        }
+    }
+
+    /// Review C5 (SEQ `editor.rs:774-815`): Ardour's GUI builds, not its tools or other hosts.
+    #[test]
+    fn ardour_is_known_by_the_executable_name() {
+        for name in [
+            "ardour-9.10.0",
+            "ardour-8.12",
+            "Ardour-9.10.0",
+            "mixbus-11.0.1",
+            "mixbusvbm-11.0.1",
+            "LiveTrax-1.2",
+        ] {
+            assert!(is_ardour_exe(name), "{name}");
+        }
+        for name in [
+            "hardour-9.10.0",
+            "ardour-vst3-scanner",
+            "ardour-avahi",
+            "ardour9-lua",
+            "ardour-",
+            "ardour",
+            "reaper",
+            "bitwig-studio",
+            "carla",
+        ] {
+            assert!(!is_ardour_exe(name), "{name}");
+        }
+    }
+
+    /// Review R3: one wake and one ask per request, sent from the host's next callback; two
+    /// requests before it give one ask, for the latest.
+    #[test]
+    fn one_ask_per_request() {
+        let h = Hosted::ardour_clap();
+        h.route().ask(SAVED, 1.0);
+        assert_eq!(h.pokes(), 1);
+        assert!(h.asked().is_empty(), "nothing before the host's callback");
+        h.callback();
+        h.callback();
+        assert_eq!(h.asked(), [SAVED]);
+        h.route().ask(px(1000, 800), 1.0);
+        h.route().ask(px(1300, 1000), 1.0);
+        h.callback();
+        h.callback();
+        assert_eq!(h.asked(), [SAVED, px(1300, 1000)]);
+        assert_eq!(h.pokes(), 3);
+    }
+
+    /// Review R3: a refused ask is dropped: no second ask, no new wake, nothing in flight, so
+    /// baseview's own requests reach the host again. SEQ test `:2203-2217`.
+    #[test]
+    fn a_refused_ask_is_not_retried() {
+        let h = Hosted::new(true, PluginApi::Clap, true, MIN);
+        h.route().ask(SAVED, 1.0);
+        h.callback();
+        h.callback();
+        h.callback();
+        assert_eq!(h.asked(), [SAVED], "asked once, refused");
+        assert_eq!(h.pokes(), 1, "no re-wake");
+        assert_eq!(h.link().in_flight.get(), None);
+        assert!(h.baseview_asks(FLOOR).is_err(), "forwarded, refused");
+        assert_eq!(h.asked(), [SAVED, FLOOR]);
+    }
+
+    /// Busy host callbacks (re-entry only) drop the ask; it is not kept for later.
+    #[test]
+    fn an_ask_meeting_busy_callbacks_is_dropped() {
+        let h = Hosted::ardour_clap();
+        h.route().ask(SAVED, 1.0);
+        {
+            let _busy = h.link().callbacks.borrow_mut();
+            h.callback();
+        }
+        h.callback();
+        assert!(h.asked().is_empty());
+        assert_eq!(h.link().in_flight.get(), None, "never sent: not in flight");
+    }
+
+    /// Review R3's echo guard: while the ask flies, baseview's own request is dropped, and not as
+    /// an error (that makes baseview resize back): the socket's old size and the asked size alike.
+    /// After `ECHO_WAIT` it passes again.
+    #[test]
+    fn the_echo_is_suppressed_while_an_ask_flies() {
+        let h = Hosted::ardour_clap();
+        h.route().ask(SAVED, 1.0);
+        h.callback();
+        h.baseview_asks(FLOOR).expect("dropped, Ok");
+        h.baseview_asks(SAVED).expect("dropped, Ok");
+        assert_eq!(h.asked(), [SAVED]);
+        let expired = Instant::now().checked_sub(ECHO_WAIT).unwrap();
+        h.link().in_flight.set(Some((SAVED, expired)));
+        h.baseview_asks(FLOOR).unwrap();
+        assert_eq!(h.asked(), [SAVED, FLOOR]);
+        assert_eq!(h.link().in_flight.get(), None, "expired: cleared");
+    }
+
+    /// The host's `set_size` at the ask re-arms the guard (the echo follows it); another size
+    /// does not. SEQ test `:2332-2358`.
+    #[test]
+    fn the_hosts_size_at_the_ask_re_arms_the_guard() {
+        let h = Hosted::ardour_clap();
+        h.route().ask(SAVED, 1.0);
+        h.callback();
+        let expired = Instant::now().checked_sub(ECHO_WAIT).unwrap();
+        h.link().in_flight.set(Some((SAVED, expired)));
+        h.handle().set_size(SAVED, h.window()).unwrap();
+        h.baseview_asks(FLOOR).expect("dropped, Ok");
+        assert_eq!(h.asked(), [SAVED]);
+        h.link().in_flight.set(Some((SAVED, expired)));
+        h.handle().set_size(px(1100, 800), h.window()).unwrap();
+        h.baseview_asks(FLOOR).unwrap();
+        assert_eq!(h.asked(), [SAVED, FLOOR]);
+    }
+
+    /// The guard holds for 250 ms exactly (SEQ `CHOICE_WAIT`, test `:2360-2373`).
+    #[test]
+    fn the_echo_guard_holds_250_ms() {
+        let link = HostLink::new(
+            Box::new(Recorder {
+                asked: Arc::default(),
+                refuse: false,
+            }),
+            false,
+        );
+        let t0 = Instant::now();
+        link.arm(SAVED, t0);
+        let inside = t0 + Duration::from_nanos(249_999_999);
+        assert!(!link.admits(inside));
+        assert!(link.admits(t0 + Duration::from_millis(250)));
+        assert_eq!(link.in_flight.get(), None);
+    }
+
+    /// baseview's own request already queued when the host's callback runs (its drain comes
+    /// first): one ask, not two.
+    #[test]
+    fn baseviews_request_in_the_same_drain_is_not_a_second_ask() {
+        let h = Hosted::ardour_clap();
+        h.window().inner.queued.borrow_mut().push(SAVED);
+        h.route().ask(SAVED, 1.0);
+        h.callback();
+        assert_eq!(h.asked(), [SAVED]);
+        assert_eq!(h.pokes(), 1);
+    }
+
+    /// Review R3's scoping: any host but Ardour (REAPER) keeps baseview's route untouched: the
+    /// restore wakes and asks nothing, baseview's own request is the one ask, no floor ask even
+    /// opening above the floor in VST3, and `canResize` is the inner hint.
+    #[test]
+    fn a_reaper_like_host_gets_no_double_ask() {
+        for api in [PluginApi::Clap, PluginApi::Vst3] {
+            let h = Hosted::new(false, api, false, (1200.0, 900.0));
+            assert!(h.window().link.is_none());
+            assert!(h.asked().is_empty(), "{api:?}: no floor ask");
+            h.window().inner.queued.borrow_mut().push(SAVED);
+            h.route().ask(SAVED, 1.0);
+            assert_eq!(h.pokes(), 0, "{api:?}");
+            h.callback();
+            assert_eq!(h.asked(), [SAVED], "{api:?}: baseview's own, once");
+            h.baseview_asks(SAVED).unwrap();
+            assert_eq!(h.asked(), [SAVED, SAVED], "{api:?}: never guarded");
+            assert_eq!(h.editor.resize_hint(), FAKE_HINT);
+        }
+    }
+
+    /// Once the window closes nothing is asked; a reopen without host methods asks nothing.
+    #[test]
+    fn nothing_is_asked_after_the_window_closes() {
+        let mut h = Hosted::ardour_clap();
+        drop(h.spawned.take());
+        h.route().ask(SAVED, 1.0);
+        assert_eq!(h.pokes(), 0);
+        let reopened = spawn(&h.editor, None);
+        h.route().ask(SAVED, 1.0);
+        reopened.handle.host_main_thread_callback(&reopened.window);
+        assert!(reopened.window.link.is_none());
+        assert!(reopened.window.inner.host.borrow().is_none());
+        assert_eq!(h.pokes(), 0);
+        assert!(h.asked().is_empty());
+    }
+
+    /// The open restore asks from inside the window's build, before `spawn` returns: the route
+    /// is open by then.
+    #[test]
+    fn the_open_restore_inside_the_build_reaches_the_host() {
+        let (editor, seen) = fake_in(MIN.0, MIN.1, true);
+        restore_in_build(&editor, &seen, SAVED);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let pokes = Arc::new(AtomicUsize::new(0));
+        let host = HostMethods {
+            callbacks: Box::new(Recorder {
+                asked: Arc::clone(&asked),
+                refuse: false,
+            }),
+            main_thread_caller: Box::new(Poke(Arc::clone(&pokes))),
+        };
+        let gui = GuiContext::new(Arc::new(ApiHost(PluginApi::Clap)));
+        let spawned = editor.spawn(None, false, None, gui, Some(host)).unwrap();
+        assert_eq!(pokes.load(Ordering::Relaxed), 1);
+        spawned.handle.host_main_thread_callback(&spawned.window);
+        assert_eq!(*asked.lock().unwrap(), [SAVED]);
+    }
+
+    /// The restore asks its layout in native px, as `size()` reports them.
+    #[test]
+    fn the_restore_asks_its_layout_in_native_px() {
+        let h = Hosted::ardour_clap();
+        h.route()
+            .ask_layout(LogicalSize::new(1200.0, 900.0), 1.0, 1.0);
+        h.callback();
+        assert_eq!(h.asked(), [SAVED]);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_restore_asks_physical_px_at_the_system_scale() {
+        let h = Hosted::ardour_clap();
+        h.route()
+            .ask_layout(LogicalSize::new(1000.0, 800.0), 1.5, 1.0);
+        h.callback();
+        // 125 % at system 2: 1000 × 1.25 × 2.
+        h.route()
+            .ask_layout(LogicalSize::new(1000.0, 800.0), 2.5, 1.25);
+        h.callback();
+        assert_eq!(h.asked(), [px(1500, 1200), px(2500, 2000)]);
+    }
+
+    /// Ardour's CLAP build gets the ask but no floor ask: `canResize` stays the inner hint and
+    /// the host's size at the ask posts nothing more.
+    #[test]
+    fn ardour_clap_gets_the_ask_without_the_floor() {
+        let h = Hosted::new(true, PluginApi::Clap, false, (1200.0, 900.0));
+        assert!(h.asked().is_empty());
+        assert_eq!(h.editor.resize_hint(), FAKE_HINT);
+        h.route().ask(SAVED, 1.0);
+        h.callback();
+        h.handle().set_size(SAVED, h.window()).unwrap();
+        assert_eq!(h.asked(), [SAVED]);
+        assert_eq!(h.editor.resize_hint(), FAKE_HINT);
+    }
+
+    /// The fake's build asks the host for `size`, as the open restore does.
+    fn restore_in_build(editor: &ZoomEditor<FakeEditor>, seen: &Seen, size: NativeSize<u32>) {
+        let route = Arc::clone(&editor.route);
+        *seen.build.lock().unwrap() = Some(Box::new(move || route.ask(size, 1.0)));
+    }
+
+    // --- Ardour's VST3 floor ---------------------------------------------------------------
+
+    /// One task on nice-plug's `IRunLoop` queue, FIFO (SEQ test `:2394-2401`).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Task {
+        Resize(NativeSize<u32>),
+        CallMainThread,
+    }
+
+    #[derive(Default)]
+    struct RunLoop {
+        tasks: VecDeque<Task>,
+        asked: Vec<NativeSize<u32>>,
+        /// Posting fails (nice-plug `ResizeError::FailedToPostTask`).
+        refuse: bool,
+    }
+
+    /// nice-plug's VST3 callbacks: `request_resize` posts a task and returns (`view.rs:500-522`).
+    struct PostingCallbacks(Arc<Mutex<RunLoop>>);
+
+    impl HostCallbacks for PostingCallbacks {
+        fn request_resize(
+            &mut self,
+            new_size: NativeOrLogical,
+            scale_factor: f64,
+        ) -> Result<(), Box<dyn Error>> {
+            let size = NativeSize::from_size(new_size, scale_factor);
+            let mut run_loop = self.0.lock().unwrap();
+            run_loop.asked.push(size);
+            if run_loop.refuse {
+                return Err("failed to post the task".into());
+            }
+            run_loop.tasks.push_back(Task::Resize(size));
+            drop(run_loop);
+            Ok(())
+        }
+        fn destroyed(&mut self) {}
+    }
+
+    /// nice-plug's VST3 main-thread caller: posts `Task::CallMainThread` (`view.rs:538-552`).
+    struct PostingCaller(Arc<Mutex<RunLoop>>);
+
+    impl HostMainThreadCaller for PostingCaller {
+        fn call_main_thread(&mut self) {
+            self.0.lock().unwrap().tasks.push_back(Task::CallMainThread);
+        }
+    }
+
+    /// Which `resize_callback` the fake runs (SEQ test `:2444-2454`).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Requisition {
+        /// Before Ardour 9.10: `_req_ = n` only when `canResize` is false.
+        OnRefusal,
+        /// Ardour 9.10+: `_req_ = n` first, always: every `resizeView` becomes the minimum.
+        Always,
+    }
+
+    const BOTH: [Requisition; 2] = [Requisition::OnRefusal, Requisition::Always];
+
+    /// Ardour's VST3 X11 window cut down to its requisition `_req_` (the frame's minimum), after
+    /// SEQ's `Ardour` fake (test `:2464-2698`). Realize stores `getSize`; `resizeView(n)` is
+    /// `resize_callback(n)`, then `onSize(n)`.
+    struct Ardour<'a> {
+        editor: &'a ZoomEditor<FakeEditor>,
+        requisition: Requisition,
+        run_loop: Arc<Mutex<RunLoop>>,
+        spawned: Option<SpawnedEditor<ZoomHandle<FakeHandle>>>,
+        /// Every `resize_callback`: its size and what `canResize` answered.
+        resizes: Vec<(NativeSize<u32>, bool)>,
+        req: NativeSize<u32>,
+    }
+
+    impl<'a> Ardour<'a> {
+        fn open(editor: &'a ZoomEditor<FakeEditor>, requisition: Requisition) -> Self {
+            Self::open_on(editor, requisition, Arc::default())
+        }
+
+        fn open_on(
+            editor: &'a ZoomEditor<FakeEditor>,
+            requisition: Requisition,
+            run_loop: Arc<Mutex<RunLoop>>,
+        ) -> Self {
+            let methods = HostMethods {
+                callbacks: Box::new(PostingCallbacks(Arc::clone(&run_loop))),
+                main_thread_caller: Box::new(PostingCaller(Arc::clone(&run_loop))),
+            };
+            let gui = GuiContext::new(Arc::new(ApiHost(PluginApi::Vst3)));
+            let spawned = editor.spawn(None, false, None, gui, Some(methods)).unwrap();
+            Self {
+                editor,
+                requisition,
+                run_loop,
+                spawned: Some(spawned),
+                resizes: Vec::new(),
+                // Realize → `attached` → `getSize` → `_req_` (x11ui:63-86).
+                req: editor.size(),
+            }
+        }
+
+        fn can_resize(&self) -> bool {
+            self.editor.resize_hint().can_resize
+        }
+
+        /// Every task, those posted during the pass too. Bounded: a loop fails the test.
+        fn pump(&mut self) {
+            for _ in 0..64 {
+                let task = self.run_loop.lock().unwrap().tasks.pop_front();
+                let Some(task) = task else { return };
+                if self.spawned.is_none() {
+                    // A closed editor skips every task (`inner.rs:735-760`).
+                    continue;
+                }
+                if let Task::Resize(n) = task {
+                    let can_resize = self.can_resize();
+                    self.resizes.push((n, can_resize));
+                    if self.requisition == Requisition::Always || !can_resize {
+                        self.req = n;
+                    }
+                }
+                let s = self.spawned.as_ref().unwrap();
+                match task {
+                    Task::Resize(n) => s.handle.set_size(n, &s.window).unwrap(),
+                    Task::CallMainThread => s.handle.host_main_thread_callback(&s.window),
+                }
+            }
+            panic!("the run loop never empties: a resize loop");
+        }
+
+        fn asked(&self) -> Vec<NativeSize<u32>> {
+            self.run_loop.lock().unwrap().asked.clone()
+        }
+
+        fn baseview_asks(&self, size: NativeSize<u32>) {
+            let s = self.spawned.as_ref().unwrap();
+            let mut host = s.window.inner.host.borrow_mut();
+            let host = host.as_mut().unwrap();
+            host.callbacks.request_resize(size.into(), 1.0).unwrap();
+        }
+    }
+
+    /// A window opening above the floor (state 1200 × 900 from an earlier open): realize makes
+    /// 1200 × 900 the minimum; the floor ask lowers it to 900 × 700 while `canResize` answers
+    /// false, and its echo reaches neither the window nor `size()`.
+    #[test]
+    fn ardour_floor_ask_lowers_the_minimum_at_open() {
+        for kind in BOTH {
+            let (editor, seen) = fake_in(1200.0, 900.0, true);
+            let mut ardour = Ardour::open(&editor, kind);
+            assert_eq!(ardour.req, SAVED, "{kind:?}");
+            assert_eq!(ardour.asked(), [FLOOR], "{kind:?}: one floor ask, posted");
+            assert!(
+                !ardour.can_resize(),
+                "{kind:?}: not resizable while it flies"
+            );
+            ardour.pump();
+            assert_eq!(ardour.req, FLOOR, "{kind:?}");
+            assert_eq!(ardour.resizes, [(FLOOR, false)], "{kind:?}");
+            assert!(ardour.can_resize(), "{kind:?}: the echo ended the flight");
+            assert_eq!(seen.count("set_size"), 0, "{kind:?}: the echo is swallowed");
+            assert_eq!(editor.size(), SAVED, "{kind:?}");
+            assert_eq!(ardour.asked(), [FLOOR], "{kind:?}: nothing else asked");
+        }
+    }
+
+    /// The open restore at a first open after a project load (the window opens at the floor, the
+    /// project saved 1200 × 900): the ask meets `canResize` true and reaches the window, then the
+    /// floor ask follows, so 9.10+ keeps 900 × 700 as the minimum, not 1200 × 900.
+    #[test]
+    fn ardour_restore_is_asked_and_the_floor_follows() {
+        for kind in BOTH {
+            let (editor, seen) = fake_in(MIN.0, MIN.1, true);
+            restore_in_build(&editor, &seen, SAVED);
+            let mut ardour = Ardour::open(&editor, kind);
+            assert!(ardour.asked().is_empty(), "{kind:?}: opens at the floor");
+            ardour.pump();
+            assert_eq!(ardour.asked(), [SAVED, FLOOR], "{kind:?}");
+            assert_eq!(ardour.resizes, [(SAVED, true), (FLOOR, false)], "{kind:?}");
+            assert_eq!(ardour.req, FLOOR, "{kind:?}");
+            assert_eq!(seen.count("set_size"), 1, "{kind:?}");
+            assert_eq!(*seen.set_size.lock().unwrap(), Some(SAVED), "{kind:?}");
+            assert!(ardour.can_resize(), "{kind:?}");
+        }
+    }
+
+    /// Both at one open (opens at 1200 × 900, restores 1000 × 800): the open's floor ask runs
+    /// first, the restore meets `canResize` true, and a floor ask follows it.
+    #[test]
+    fn ardour_floor_then_restore_then_floor() {
+        let restored = px(1000, 800);
+        for kind in BOTH {
+            let (editor, seen) = fake_in(1200.0, 900.0, true);
+            restore_in_build(&editor, &seen, restored);
+            let mut ardour = Ardour::open(&editor, kind);
+            ardour.pump();
+            assert_eq!(ardour.asked(), [FLOOR, restored, FLOOR], "{kind:?}");
+            assert_eq!(
+                ardour.resizes,
+                [(FLOOR, false), (restored, true), (FLOOR, false)],
+                "{kind:?}"
+            );
+            assert_eq!(ardour.req, FLOOR, "{kind:?}");
+            assert_eq!(*seen.set_size.lock().unwrap(), Some(restored), "{kind:?}");
+            assert_eq!(seen.count("set_size"), 1, "{kind:?}");
+        }
+    }
+
+    /// A restore to exactly the floor posts no floor ask after it.
+    #[test]
+    fn ardour_restore_at_the_floor_posts_no_floor_after_it() {
+        let (editor, seen) = fake_in(1200.0, 900.0, true);
+        restore_in_build(&editor, &seen, FLOOR);
+        let mut ardour = Ardour::open(&editor, Requisition::Always);
+        ardour.pump();
+        assert_eq!(ardour.asked(), [FLOOR, FLOOR]);
+        assert_eq!(ardour.req, FLOOR);
+        assert!(ardour.can_resize());
+    }
+
+    /// "× zoom later": at 125 % the floor asked is 1125 × 875.
+    #[test]
+    fn the_floor_ask_follows_the_zoom() {
+        let (editor, _) = fake_in(1200.0, 900.0, true);
+        editor.state.set_user_scale_factor(1.25);
+        let ardour = Ardour::open(&editor, Requisition::Always);
+        assert_eq!(ardour.asked(), [px(1125, 875)]);
+    }
+
+    /// Only `set_size` at the floor ends the flight, once, and reaches nothing; another size goes
+    /// the normal way and the flight goes on. SEQ test `:2884-2910`.
+    #[test]
+    fn the_floor_echo_is_swallowed_once() {
+        let (editor, seen) = fake_in(1200.0, 900.0, true);
+        let ardour = Ardour::open(&editor, Requisition::Always);
+        let s = ardour.spawned.as_ref().unwrap();
+        s.handle.set_size(px(1000, 800), &s.window).unwrap();
+        assert_eq!(seen.count("set_size"), 1, "another size: the normal way");
+        assert!(!ardour.can_resize(), "the flight goes on");
+        s.handle.set_size(FLOOR, &s.window).unwrap();
+        assert_eq!(seen.count("set_size"), 1, "the echo: not forwarded");
+        assert!(ardour.can_resize(), "the flight ended");
+        s.handle.set_size(FLOOR, &s.window).unwrap();
+        assert_eq!(seen.count("set_size"), 2, "once only");
+    }
+
+    /// A host that never runs the floor ask: `canResize` stays false until the window closes.
+    #[test]
+    fn a_floor_ask_never_run_holds_until_the_close() {
+        let (editor, _) = fake_in(1200.0, 900.0, true);
+        let mut ardour = Ardour::open(&editor, Requisition::Always);
+        ardour.run_loop.lock().unwrap().tasks.clear();
+        assert!(!ardour.can_resize());
+        ardour.spawned = None;
+        assert!(ardour.can_resize(), "the close ends the flight");
+    }
+
+    /// A refused post ends the flight at once.
+    #[test]
+    fn a_refused_floor_post_ends_the_flight() {
+        let (editor, _) = fake_in(1200.0, 900.0, true);
+        let run_loop = Arc::new(Mutex::new(RunLoop {
+            refuse: true,
+            ..RunLoop::default()
+        }));
+        let ardour = Ardour::open_on(&editor, Requisition::Always, run_loop);
+        assert_eq!(ardour.asked(), [FLOOR]);
+        assert!(ardour.can_resize());
+    }
+
+    /// In Ardour's VST3 build baseview's own requests are never forwarded (each would raise the
+    /// minimum in 9.10+): not while the floor flies, not after.
+    #[test]
+    fn ardour_vst3_never_forwards_baseviews_requests() {
+        let (editor, _) = fake_in(1200.0, 900.0, true);
+        let mut ardour = Ardour::open(&editor, Requisition::Always);
+        ardour.baseview_asks(px(1500, 900));
+        assert_eq!(ardour.asked(), [FLOOR]);
+        ardour.pump();
+        ardour.baseview_asks(px(1500, 900));
+        assert_eq!(ardour.asked(), [FLOOR]);
     }
 }

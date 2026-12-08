@@ -19,7 +19,7 @@ use crate::SharedState;
 use crate::backend::{PluginBackend, gains_match};
 use crate::host_state::shown_ref;
 use crate::params::RustortionParams;
-use crate::window_editor::{AtLeast, WindowScale, ZoomEditor};
+use crate::window_editor::{AtLeast, HostRoute, WindowScale, ZoomEditor};
 
 use rustortion_core::preset::{
     FACTORY_MANIFEST, InputFilterConfig, MigrationReport, Preset, PresetLibrary, PresetList,
@@ -153,6 +153,8 @@ pub fn create(
         .with_resize_hint(ResizeHint::resizable().with_min_logical_size(EDITOR_SIZE));
     let scale = Arc::new(WindowScale::default());
     let window_scale = Arc::clone(&scale);
+    let route = Arc::new(HostRoute::for_this_process());
+    let window_route = Arc::clone(&route);
 
     let inner = create_iced_editor(
         Arc::clone(&editor_state),
@@ -175,14 +177,34 @@ pub fn create(
                 }
                 task
             };
-            Ok(application(flags, ctx, boot, update_and_report, view)
-                .settings(iced_settings())
-                .theme(theme)
-                .subscription(subscription)
-                .run())
+            let route = Arc::clone(&window_route);
+            let boot_and_ask = move |flags: PersistentState<EditorFlags>, ctx: IcedNiceContext| {
+                let (app, task) = boot(flags, ctx);
+                ask_restore(&route, &app);
+                (app, task)
+            };
+            Ok(
+                application(flags, ctx, boot_and_ask, update_and_report, view)
+                    .settings(iced_settings())
+                    .theme(theme)
+                    .subscription(subscription)
+                    .run(),
+            )
         },
     )?;
-    Some(ZoomEditor::new(inner, editor_state, scale))
+    Some(ZoomEditor::new(inner, editor_state, scale, route))
+}
+
+/// Ardour's socket swallows the window's own restore resize, so the host is asked too (RL-3k-b
+/// review R3); a no-op in every other host.
+fn ask_restore(route: &HostRoute, app: &PluginApp) {
+    if let Some((width, height)) = app.restore.and_then(|phase| phase.requested) {
+        route.ask_layout(
+            LogicalSize::new(width, height),
+            app.ctx.window_size().scale_factor,
+            app.ctx.user_scale_factor(),
+        );
+    }
 }
 
 /// The system scale baseview draws at, for the host thread's `size` and `adjust_size`.
