@@ -100,6 +100,8 @@ pub struct Scene {
     pub scrolled_to_end: Option<&'static str>,
     /// The process-wide language `app` sets: English except the [`zh_cn`] scenes.
     pub language: Language,
+    /// The pointer rests here past the tooltip delay, so an open tooltip is drawn.
+    pub hover: Option<iced::Point>,
 }
 
 impl Scene {
@@ -120,7 +122,14 @@ impl Scene {
             overlay: None,
             scrolled_to_end: None,
             language: Language::English,
+            hover: None,
         }
+    }
+
+    /// The pointer resting at (`x`, `y`) in logical px, its tooltip open.
+    const fn hovered_at(mut self, x: f32, y: f32) -> Self {
+        self.hover = Some(iced::Point::new(x, y));
+        self
     }
 
     const fn in_zh_cn(mut self) -> Self {
@@ -966,8 +975,18 @@ fn gate_scenes() -> Vec<Scene> {
         status("plugin-gate-open-rail-900x700", Plugin, |app| {
             gate_reads(app, GATE_OPEN);
         }),
+        // TT-2a: the pointer on Key from input, its tooltip open.
+        status("standalone-gate-key-tip-rail-800x600", Standalone, |app| {
+            gate_reads(app, GATE_CLOSED);
+        })
+        .hovered_at(GATE_KEY_AT.0, GATE_KEY_AT.1),
     ]
 }
+
+/// The first gate's Key from input box in the 800×600 standalone AMP tab.
+const GATE_KEY_AT: (f32, f32) = (230.0, 216.0);
+/// Preamp's Gain label in the same tab.
+const PREAMP_GAIN_AT: (f32, f32) = (42.0, 391.0);
 
 const GATE_OPEN: &[Option<StageMeter>] = &[Some(StageMeter {
     gain: 1.0,
@@ -1265,6 +1284,9 @@ pub fn zh_cn() -> Vec<Scene> {
             point_at_dot(app);
             gate_reads(app, GATE_CLOSED);
         }),
+        // TT-2a: the pointer on Preamp's Gain label, its tooltip open in ZH.
+        zh("standalone-preamp-gain-tip-zh-rail-800x600", |_| {})
+            .hovered_at(PREAMP_GAIN_AT.0, PREAMP_GAIN_AT.1),
         Scene::new(
             "plugin-amp-zh-900x700",
             Shell::Plugin,

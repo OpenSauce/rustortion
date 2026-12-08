@@ -82,6 +82,9 @@ other scene has no stage meters, so no dot): closed at rest (grey ring), open (g
 with the pointer's hint and in Tokyo Night), closing (green ring), collapsed and open, bypassed
 (`BYPASSED`, no dot), and the plugin with no reading (dash, its hint) and open. `zh_cn()` adds
 `standalone-gate-zh-rail-800x600`, closed with its hint.
+`standalone-gate-key-tip-rail-800x600` is the closed gate with the pointer resting on Key from input
+past the tooltip delay, its explanation open above the box (TT-2a; `Scene::hovered_at`). `zh_cn()` adds
+`standalone-preamp-gain-tip-zh-rail-800x600`, the pointer on Preamp's Gain label, its tooltip in ZH.
 Layout C (user 2026-12-08): row 2 is the levels row, in both hosts (RL-3 SG-2…SG-6, RL-3i): the IN
 block from the column's left edge, the OUT block with its last ink on the right edge, in line with
 `CPU 18%` and the ⚙. Each block is its word, then the peak bar (−6 dB tick, clip mark) and value over

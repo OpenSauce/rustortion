@@ -1786,3 +1786,24 @@ fn the_switcher_line_lands_where_the_mockups_draw_it() {
         .collect();
     assert_eq!(under, [148, 149], "NAM 4! underlined over the hairline");
 }
+
+#[test]
+fn the_key_tip_scene_is_the_rest_scene_plus_a_panel_above_the_box() {
+    // TT-2a: the tooltip is layout-neutral. Without the pointer the scene draws exactly as the
+    // closed gate at rest; with it, a panel opens above the Key from input box (y 216).
+    let tip = by_id("standalone-gate-key-tip-rail-800x600").expect("scene");
+    let rest = by_id("standalone-gate-rest-rail-800x600").expect("scene");
+    let unhovered = super::Scene { hover: None, ..tip };
+    let plain = render(&unhovered).expect("render");
+    assert!(
+        plain.rgba == render(&rest).expect("render").rgba,
+        "layout moved"
+    );
+    let shown = render(&tip).expect("render");
+    let field = rgb(tip.theme.palette().field);
+    let panel = (120..208)
+        .flat_map(|y| (0..shown.width).map(move |x| (x, y)))
+        .filter(|&(x, y)| pixel(&shown, x, y) == field && pixel(&plain, x, y) != field)
+        .count();
+    assert!(panel > 2000, "no tooltip panel above the box: {panel} px");
+}
