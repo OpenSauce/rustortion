@@ -818,6 +818,7 @@ impl<B: ParamBackend> SharedApp<B> {
             let sheet = settings_sheet::SheetView::of(
                 &self.stages,
                 self.theme,
+                self.zoom.chosen,
                 self.oversampling_factor,
                 self.backend.sample_rate(),
             );

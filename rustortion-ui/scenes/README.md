@@ -25,7 +25,7 @@ line, one bypassed and two that cannot run, S11; `plugin-nam-nine-rail-900x700` 
 `full` (64 stages: `+ NAM` off, its hint in the slot, SW-8). `zh_cn()` adds
 `standalone-nam-empty-zh-rail-800x600`, the `empty` state with `+ NAM`'s hint in ZH.
 `plugin-settings-900x700` is the plugin's NAM tab with the ⚙ settings sheet open (RL-3 §PL: 480 px,
-General with Language and Theme, Engine with Oversampling and the NAM note); `plugin-settings-mismatch-900x700`
+General with Language, Theme and Zoom, Engine with Oversampling and the NAM note); `plugin-settings-mismatch-900x700`
 has the 44.1 kHz model in the NAM stage, so the note warns. `zh_cn()` adds `plugin-settings-zh-900x700`.
 `plugin-tuner-900x700` is the plugin's AMP tab with the Tuner sheet open (TUNER-P), D-8's reading.
 `standalone-{settings,midi,hotkeys,tuner}-*-rail-800x600` are the standalone's dialogs as sheets over
@@ -69,7 +69,9 @@ The `-zoom-` scenes are drawn at a UI zoom step (RL-3 §ZM): the layout at `size
 `standalone-amp-rail-800x600`'s state at 150 % (ZM-3's minimum window at that zoom);
 `standalone-settings-zoom-small-rail-1200x900` is Settings scrolled to General with 200 % chosen and
 150 % shown, the Zoom row's `⚠ Window too small` note at its right (ZM-4). `zh_cn()` adds
-`standalone-settings-zoom-small-zh-rail-1200x900`.
+`standalone-settings-zoom-small-zh-rail-1200x900`. `plugin-settings-zoom-150-1350x1050` is
+`plugin-settings-900x700`'s state at 150 % (ZM-3's 1350 × 1050 minimum), the Zoom row reading
+`150 %`; the plugin never shows a step below the chosen one, so it has no note (RL-3k C8b).
 `standalone-amp-1700x800` shows the content column stopping at 1040 px and centring (330–1370).
 `standalone-amp-nam-tags-800x600` is the AMP tab with five NAM link rows, one per tag state (RL-3
 AM-5): loaded (no tag), model missing, empty (`NAM 3` alone), at another rate, and missing but
