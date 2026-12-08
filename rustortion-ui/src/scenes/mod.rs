@@ -2329,6 +2329,18 @@ mod tests {
 
     /// LS-2 through `update`: each mode keeps its own filter and folders; only the switch and
     /// `+ NAM` move the mode, and neither is an undo step.
+    /// LS-4: the cabinet's IR reaches the IRs list through the app's view context.
+    #[test]
+    fn the_apps_selected_ir_marks_its_row_in_the_irs_list() {
+        let app = by_id("standalone-nam-irs-rail-800x600")
+            .expect("scene")
+            .app();
+        assert_eq!(app.nam_browser.mode(), ListMode::Irs);
+        let ctx = app.nam_view_context();
+        // The scene picks `Jesterdyne/Engl/sm57-right-01.wav`; its row drops the `.wav`.
+        assert_eq!(app.nam_browser.marked_ir_rows(&ctx), ["sm57-right-01"]);
+    }
+
     #[test]
     fn the_list_mode_moves_only_by_the_switch_and_plus_nam() {
         let mut app = by_id("standalone-nam-800x600").expect("scene").app();

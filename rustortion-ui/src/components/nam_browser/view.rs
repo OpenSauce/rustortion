@@ -156,6 +156,19 @@ impl NamBrowser {
             .into()
     }
 
+    /// The labels of the IRs rows `ctx` marks, as `view` builds them (the scene tests' check).
+    #[cfg(all(test, feature = "render"))]
+    pub(crate) fn marked_ir_rows(&self, ctx: &NamViewContext<'_>) -> Vec<String> {
+        let pane = pane_state(ctx.stages, self.focus, |k| registry::get(k).is_some());
+        self.lines(&ListSource::of(ctx, &pane, &[]))
+            .into_iter()
+            .filter_map(|line| match line {
+                Line::Leaf(leaf) if leaf.loaded => Some(leaf.label),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The open mode's rows as data: what each says and sends.
     fn lines(&self, src: &ListSource<'_>) -> Vec<Line> {
         let list = self.list();
@@ -327,7 +340,7 @@ fn mode_switch<'a>(open: ListMode) -> Element<'a, Message> {
     .into()
 }
 
-/// The open part: raised, title colour. The other: field, meta, text colour under the pointer.
+/// The open part: raised, title colour. The other: field, label, text colour under the pointer.
 fn mode_part_style(
     theme: &Theme,
     status: button::Status,
@@ -340,7 +353,7 @@ fn mode_part_style(
     } else {
         match status {
             button::Status::Hovered | button::Status::Pressed => (p.field, p.text),
-            button::Status::Active | button::Status::Disabled => (p.field, p.meta),
+            button::Status::Active | button::Status::Disabled => (p.field, p.label),
         }
     };
     button::Style {
@@ -834,7 +847,7 @@ mod tests {
             assert_eq!(open.text_color, p.title);
             let other = mode_part_style(&t, Active, false, r);
             assert_eq!(other.background, Some(Background::Color(p.field)));
-            assert_eq!(other.text_color, p.meta);
+            assert_eq!(other.text_color, p.label);
             assert_eq!(mode_part_style(&t, Hovered, false, r).text_color, p.text);
             assert_eq!(other.border.radius, r);
         }

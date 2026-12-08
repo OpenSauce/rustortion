@@ -251,7 +251,14 @@ impl<B: ParamBackend> SharedApp<B> {
     }
 
     pub(super) fn view_nam_tab(&self) -> Element<'_, Message> {
-        let ctx = NamViewContext {
+        view_tab_panel(on_list_edge(
+            self.nam_browser.view(&self.nam_view_context()),
+        ))
+    }
+
+    /// What the NAM tab draws from beyond the browser's own state.
+    pub(crate) fn nam_view_context(&self) -> NamViewContext<'_> {
+        NamViewContext {
             stages: &self.stages,
             device_sample_rate: self.backend.sample_rate(),
             oversampling: self.backend.oversampling_factor(),
@@ -266,8 +273,7 @@ impl<B: ParamBackend> SharedApp<B> {
             host_owns_rate: !self.backend.capabilities().has_settings_dialog,
             irs: self.ir_cabinet_control.available_irs(),
             selected_ir: self.ir_cabinet_control.get_selected_ir(),
-        };
-        view_tab_panel(on_list_edge(self.nam_browser.view(&ctx)))
+        }
     }
 
     pub(super) fn view_cabinet_tab(&self) -> Element<'_, Message> {
