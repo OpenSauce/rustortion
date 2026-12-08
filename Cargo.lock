@@ -1958,8 +1958,7 @@ dependencies = [
 [[package]]
 name = "iced_baseview"
 version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dabaf341974217bc4c244fa3110125e9fa5c7ef60fd0a406ee57299eb28d0ab8"
+source = "git+https://github.com/OpenSauce/iced_baseview?rev=fd244d4b5d9ed0a039f6f8b5414bc9b550ec228e#fd244d4b5d9ed0a039f6f8b5414bc9b550ec228e"
 dependencies = [
  "baseview",
  "crossbeam-utils",

@@ -8,7 +8,7 @@
 use std::cell::{Cell, RefCell};
 use std::error::Error;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -28,7 +28,10 @@ use nice_plug_iced::iced::core::{
 };
 use nice_plug_iced::{IcedEditor, IcedEditorState};
 
-use crate::editor::EDITOR_SIZE;
+use rustortion_ui::zoom::UiZoom;
+
+use crate::editor::{EDITOR_SIZE, saved_editor_size};
+use crate::params::RustortionParams;
 
 /// Largest native side `adjust_size` answers (SEQ's `CEILING_PX`).
 pub const MAX_NATIVE_SIDE: u32 = 8192;
@@ -258,10 +261,9 @@ impl HostRoute {
         open.wake();
     }
 
-    /// [`HostRoute::ask`] for a `layout` in logical px; `total` is iced's window scale (system ×
-    /// `zoom`).
-    pub fn ask_layout(&self, layout: LogicalSize<f32>, total: f64, zoom: f32) {
-        let system = f64::from(system_scale(total, zoom));
+    /// [`HostRoute::ask`] for `layout` logical px × `zoom` at the `system` scale (the zoom left
+    /// out: a pick changes it before the window's scale follows; b2 review m1).
+    pub fn ask_layout(&self, layout: LogicalSize<f32>, zoom: f32, system: f64) {
         self.ask(native_px(layout, zoom, system), system);
     }
 
@@ -442,24 +444,41 @@ pub struct HostedWindow<W> {
 pub struct ZoomEditor<E = IcedEditor> {
     inner: E,
     state: Arc<IcedEditorState>,
+    /// The saved editor size and zoom, which `size()` reports while no window is open (b1 review N1).
+    params: Arc<RustortionParams>,
     scale: Arc<WindowScale>,
     route: Arc<HostRoute>,
+    /// A window is open: `size()` follows it.
+    open: Arc<AtomicBool>,
 }
 
 impl<E> ZoomEditor<E> {
-    pub const fn new(
+    pub fn new(
         inner: E,
         state: Arc<IcedEditorState>,
+        params: Arc<RustortionParams>,
         scale: Arc<WindowScale>,
         route: Arc<HostRoute>,
     ) -> Self {
         Self {
             inner,
             state,
+            params,
             scale,
             route,
+            open: Arc::new(AtomicBool::new(false)),
         }
     }
+
+    fn saved_zoom(&self) -> UiZoom {
+        *unpoisoned(&self.params.ui_zoom)
+    }
+}
+
+/// The window opens at `zoom`, so the program's first `scale_factor` (the same saved zoom) finds
+/// nothing to change and asks for no resize (RL-3k-b approach C10).
+fn spawn_zoom(state: &IcedEditorState, zoom: UiZoom) {
+    state.set_user_scale_factor(zoom.factor());
 }
 
 impl<E: Editor> Editor for ZoomEditor<E> {
@@ -473,6 +492,7 @@ impl<E: Editor> Editor for ZoomEditor<E> {
         gui_context: GuiContext,
         host: Option<HostMethods>,
     ) -> Result<SpawnedEditor<Self::Handle>, Box<dyn Error>> {
+        spawn_zoom(&self.state, self.saved_zoom());
         // Seeded before the window builds, so its own report (on its thread) wins.
         self.scale.opening();
         if let Some(suggested) = fallback_scale_factor {
@@ -507,7 +527,10 @@ impl<E: Editor> Editor for ZoomEditor<E> {
             gui_context,
             host,
         ) {
-            Ok(spawned) => spawned,
+            Ok(spawned) => {
+                self.open.store(true, Ordering::Release);
+                spawned
+            }
             Err(error) => {
                 if let Some(open) = &open {
                     self.route.close(open);
@@ -530,6 +553,7 @@ impl<E: Editor> Editor for ZoomEditor<E> {
                 scale: Arc::clone(&self.scale),
                 route: Arc::clone(&self.route),
                 open,
+                window_open: Arc::clone(&self.open),
             },
             window: HostedWindow {
                 inner: spawned.window,
@@ -538,13 +562,20 @@ impl<E: Editor> Editor for ZoomEditor<E> {
         })
     }
 
-    /// The last synced layout × the live zoom, in native px at the system scale.
+    /// Layout × zoom in native px at the system scale: the open window's last synced layout and
+    /// live zoom, else the saved size and zoom, so the host's first frame is the window's.
     fn size(&self) -> NativeSize<u32> {
-        native_px(
-            self.state.logical_size(),
-            self.state.user_scale_factor(),
-            self.scale.get(),
-        )
+        if self.open.load(Ordering::Acquire) {
+            return native_px(
+                self.state.logical_size(),
+                self.state.user_scale_factor(),
+                self.scale.get(),
+            );
+        }
+        // One lock at a time, never nested (review R10).
+        let (width, height) = saved_editor_size(&self.params);
+        let zoom = self.saved_zoom().factor();
+        native_px(LogicalSize::new(width, height), zoom, self.scale.get())
     }
 
     /// The inner hint, except not resizable while a floor ask flies (SEQ `:952-961`).
@@ -576,11 +607,14 @@ pub struct ZoomHandle<H> {
     route: Arc<HostRoute>,
     /// This open's window-thread half, in Ardour.
     open: Option<Arc<HostAsk>>,
+    window_open: Arc<AtomicBool>,
 }
 
 impl<H> Drop for ZoomHandle<H> {
-    /// The window closed: nothing more is asked of its host. SEQ `:981-999`.
+    /// The window closed: nothing more is asked of its host, and `size()` reads the saved size
+    /// again. SEQ `:981-999`.
     fn drop(&mut self) {
+        self.window_open.store(false, Ordering::Release);
         if let Some(open) = &self.open {
             self.route.close(open);
         }
@@ -1046,6 +1080,7 @@ mod tests {
         let editor = ZoomEditor::new(
             FakeEditor(Arc::clone(&seen)),
             state,
+            Arc::new(RustortionParams::default()),
             Arc::new(WindowScale::default()),
             Arc::new(HostRoute::new(ardour)),
         );
@@ -1210,26 +1245,82 @@ mod tests {
         assert_eq!(adjusted(px(1, 1), 1.0, 1.333), px(1200, 934));
     }
 
-    /// `size()` = layout × zoom at the system scale (approach note §7 `size` rows).
+    /// The saved size and zoom of a closed editor (b1 review N1).
+    fn save(editor: &ZoomEditor<FakeEditor>, size: Option<(f32, f32)>, zoom: UiZoom) {
+        *editor.params.editor_size.lock().unwrap() = size;
+        *editor.params.ui_zoom.lock().unwrap() = zoom;
+    }
+
+    /// b1 review N1, approach note §7 `size` rows: while closed, `size()` is the saved size × the
+    /// saved zoom, whatever the iced state holds from the last open (here 1200 × 900 at 100 %).
     #[test]
-    fn size_is_the_layout_times_the_zoom() {
-        let (editor, seen) = fake(900.0, 700.0);
-        assert_eq!(editor.size(), px(900, 700));
-        editor.state.set_user_scale_factor(1.25);
+    fn a_closed_editor_reports_the_saved_size_times_the_saved_zoom() {
+        let (editor, seen) = fake(1200.0, 900.0);
+        assert_eq!(
+            editor.size(),
+            px(900, 700),
+            "nothing saved: 900 × 700 at 100 %"
+        );
+        save(&editor, None, UiZoom::P125);
         assert_eq!(editor.size(), px(1125, 875));
-        assert_eq!(seen.count("size"), 0);
-        let (editor, _) = fake(1000.0, 800.0);
-        editor.state.set_user_scale_factor(1.5);
+        save(&editor, Some((1000.0, 800.0)), UiZoom::P150);
         assert_eq!(editor.size(), px(1500, 1200));
+        save(&editor, Some((1000.0, 800.0)), UiZoom::P200);
+        assert_eq!(editor.size(), px(2000, 1600));
+        assert_eq!(seen.count("size"), 0);
     }
 
     #[cfg(not(target_os = "macos"))]
     #[test]
-    fn size_is_in_physical_px_at_the_system_scale() {
-        let (editor, _) = fake(900.0, 700.0);
-        editor.state.set_user_scale_factor(2.0);
+    fn a_closed_editor_reports_physical_px_at_the_system_scale() {
+        let (editor, _) = fake(1200.0, 900.0);
+        save(&editor, None, UiZoom::P200);
         editor.scale.seed(1.5);
         assert_eq!(editor.size(), px(2700, 2100));
+    }
+
+    /// An open editor reports its window: the last synced layout × the live zoom; closing it
+    /// goes back to the saved size.
+    #[test]
+    fn an_open_editor_reports_its_window_and_a_closed_one_the_saved_size() {
+        let (editor, _) = fake(1200.0, 900.0);
+        save(&editor, Some((1000.0, 800.0)), UiZoom::P125);
+        let spawned = spawn(&editor, None);
+        assert_eq!(editor.size(), px(1500, 1125), "1200 × 900 at 125 %");
+        editor.state.set_user_scale_factor(1.5);
+        assert_eq!(editor.size(), px(1800, 1350), "a pick's live zoom");
+        drop(spawned);
+        assert_eq!(
+            editor.size(),
+            px(1250, 1000),
+            "1000 × 800 at the saved 125 %"
+        );
+    }
+
+    /// C10: the window opens at the saved zoom, so the program's first `scale_factor` matches it.
+    #[test]
+    fn the_window_opens_at_the_saved_zoom() {
+        let state = IcedEditorState::from_size(LogicalSize::new(900.0, 700.0), 1.0);
+        spawn_zoom(&state, UiZoom::P150);
+        assert!(same(f64::from(state.user_scale_factor()), 1.5));
+
+        let (editor, _) = fake(900.0, 700.0);
+        save(&editor, None, UiZoom::P200);
+        let _spawned = spawn(&editor, None);
+        assert!(same(f64::from(editor.state.user_scale_factor()), 2.0));
+        assert_eq!(
+            spawned_adjust(&editor),
+            px(1800, 1400),
+            "the live minimum at 200 % (ZM-3)"
+        );
+    }
+
+    fn spawned_adjust(editor: &ZoomEditor<FakeEditor>) -> NativeSize<u32> {
+        adjusted(
+            px(1, 1),
+            editor.state.user_scale_factor(),
+            editor.scale.get(),
+        )
     }
 
     /// The real editor at 100 %: review R2's baseview minimum is kept, and the host sees the
@@ -1683,11 +1774,11 @@ mod tests {
     fn the_restore_asks_physical_px_at_the_system_scale() {
         let h = Hosted::ardour_clap();
         h.route()
-            .ask_layout(LogicalSize::new(1000.0, 800.0), 1.5, 1.0);
+            .ask_layout(LogicalSize::new(1000.0, 800.0), 1.0, 1.5);
         h.callback();
         // 125 % at system 2: 1000 × 1.25 × 2.
         h.route()
-            .ask_layout(LogicalSize::new(1000.0, 800.0), 2.5, 1.25);
+            .ask_layout(LogicalSize::new(1000.0, 800.0), 1.25, 2.0);
         h.callback();
         assert_eq!(h.asked(), [px(1500, 1200), px(2500, 2000)]);
     }
@@ -1930,11 +2021,11 @@ mod tests {
         assert!(ardour.can_resize());
     }
 
-    /// "× zoom later": at 125 % the floor asked is 1125 × 875.
+    /// "× zoom later": at a saved 125 % the floor asked is 1125 × 875.
     #[test]
     fn the_floor_ask_follows_the_zoom() {
         let (editor, _) = fake_in(1200.0, 900.0, true);
-        editor.state.set_user_scale_factor(1.25);
+        save(&editor, None, UiZoom::P125);
         let ardour = Ardour::open(&editor, Requisition::Always);
         assert_eq!(ardour.asked(), [px(1125, 875)]);
     }

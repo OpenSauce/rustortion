@@ -257,12 +257,12 @@ fn the_plugin_settings_scrim_takes_every_click_and_closes_it() {
     assert!(!app.show_settings, "the scrim click closed the sheet");
 }
 
-/// PL-5 without the Zoom row (RL-3k adds its 22 px row and 2 px gap): 254 − 24.
-const PLUGIN_SHEET_HEIGHT: u32 = 254 - 24;
+/// PL-5, the Zoom row included.
+const PLUGIN_SHEET_HEIGHT: u32 = 254;
 
 #[test]
 fn the_plugin_settings_sheet_is_480_wide_centred_with_fields_after_a_144_column() {
-    // PL-1: 480 px, centred on 900×700; PL-5's height less the Zoom row, whichever NAM note.
+    // PL-1: 480 px, centred on 900×700; PL-5's height, whichever NAM note.
     // Fields start at the sheet's 20 px padding + 10 px row inset + the 144 px label column.
     for id in [
         "plugin-settings-900x700",

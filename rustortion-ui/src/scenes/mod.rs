@@ -252,6 +252,18 @@ pub fn all() -> Vec<Scene> {
                 ]
             },
         ),
+        // ZM-1 … ZM-3, PL-2: the ⚙ sheet at 150 % in its 1350 × 1050 minimum, the row reading 150 %.
+        Scene::new(
+            "plugin-settings-zoom-150-1350x1050",
+            Plugin,
+            (900.0, 700.0),
+            || {
+                let mut messages = vec![Message::ZoomChanged(UiZoom::P150)];
+                messages.extend(plugin_settings());
+                messages
+            },
+        )
+        .zoomed(UiZoom::P150),
         // TUNER-P: the Tuner sheet over the AMP tab, D-8's reading.
         Scene::new("plugin-tuner-900x700", Plugin, (900.0, 700.0), || {
             dialogs::tuner_open(tab(Tab::Amp))
@@ -1710,9 +1722,10 @@ mod tests {
 
     #[test]
     fn only_the_settings_scenes_have_the_sheet_open() {
-        const OPEN: [&str; 2] = [
+        const OPEN: [&str; 3] = [
             "plugin-settings-900x700",
             "plugin-settings-mismatch-900x700",
+            "plugin-settings-zoom-150-1350x1050",
         ];
         for s in all() {
             let open = s.app().show_settings;
@@ -1740,7 +1753,8 @@ mod tests {
         let note = |id: &str| {
             let app = by_id(id).expect("scene").app();
             let rate = app.backend.sample_rate();
-            SheetView::of(&app.stages, app.theme, app.oversampling_factor, rate).nam_note
+            let zoom = app.zoom.chosen;
+            SheetView::of(&app.stages, app.theme, zoom, app.oversampling_factor, rate).nam_note
         };
         assert_eq!(note("plugin-settings-900x700"), Some(NamNote::Info));
         assert_eq!(

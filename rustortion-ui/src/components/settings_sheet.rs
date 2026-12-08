@@ -1,6 +1,6 @@
 //! The plugin's ⚙ settings sheet (RL-3 §PL); the standalone's ⚙ opens its Settings dialog.
 //!
-//! 480 px: General (Language, Theme), then Engine (oversampling and its NAM note).
+//! 480 px: General (Language, Theme, Zoom), then Engine (oversampling and its NAM note).
 
 use iced::widget::{Space, button, row, text, tooltip};
 use iced::{Alignment, Element, Length};
@@ -8,7 +8,7 @@ use iced::{Alignment, Element, Length};
 use crate::components::dialogs::common::{self, SECTION_GAP, Sheet, field_pick_list};
 use crate::components::dialogs::settings::{
     FACTOR_PICK_WIDTH, NOTE_HEIGHT, NamNote, OVERSAMPLING_FACTORS, nam_note, nam_note_row,
-    rate_meta,
+    rate_meta, zoom_field,
 };
 use crate::components::nam_browser::status::registry_rate;
 use crate::components::widgets::common::tip;
@@ -18,6 +18,7 @@ use crate::messages::Message;
 use crate::stages::StageConfig;
 use crate::theme::{self, ColorTheme, ICON_CELL, LABEL_COLUMN, ROW_GAP, SPACE_M};
 use crate::tr;
+use crate::zoom::{UiZoom, ZoomState};
 
 /// The plugin sheet's width (PL-1; H-13: sheets are 640 / 480 / 360).
 pub const SHEET_WIDTH: f32 = 480.0;
@@ -47,6 +48,8 @@ pub fn glyph<'a>(message: Message) -> Element<'a, Message> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SheetView {
     pub theme: ColorTheme,
+    /// The chosen zoom; the plugin never draws a smaller one, so the row has no note (C8b).
+    pub zoom: UiZoom,
     pub oversampling_factor: u32,
     /// The host's rate; 0 before the host activates the plugin.
     pub sample_rate: u32,
@@ -58,12 +61,14 @@ impl SheetView {
     pub fn of(
         stages: &[StageConfig],
         theme: ColorTheme,
+        zoom: UiZoom,
         oversampling_factor: u32,
         sample_rate: u32,
     ) -> Self {
         let engine_rate = sample_rate.saturating_mul(oversampling_factor);
         Self {
             theme,
+            zoom,
             oversampling_factor,
             sample_rate,
             nam_note: nam_note(stages, engine_rate, &registry_rate),
@@ -71,7 +76,7 @@ impl SheetView {
     }
 }
 
-/// The sheet: title and `close`, General (Language, Theme), then Engine (PL-1 … PL-3).
+/// The sheet: title and `close`, General (Language, Theme, Zoom), then Engine (PL-1 … PL-3).
 pub fn sheet<'a>(view: SheetView, close: Message) -> Element<'a, Message> {
     let factor = view.oversampling_factor;
     let oversampling = row![
@@ -106,6 +111,8 @@ pub fn sheet<'a>(view: SheetView, close: Message) -> Element<'a, Message> {
                 Message::ThemeChanged,
             ),
         )
+        .gap(ROW_GAP)
+        .row(tr!(ui_zoom), zoom_field(ZoomState::new(view.zoom)))
         .gap(SECTION_GAP)
         .band(tr!(engine_section), None)
         .row(tr!(oversampling_factor), oversampling);

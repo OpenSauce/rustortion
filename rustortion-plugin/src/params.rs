@@ -4,6 +4,7 @@ use rustortion_core::ir::cabinet::{DEFAULT_IR_GAIN, IR_GAIN_MAX_DB, IR_GAIN_MIN_
 use rustortion_core::preset::InputFilterConfig;
 use rustortion_ui::tabs::Tab;
 use rustortion_ui::theme::ColorTheme;
+use rustortion_ui::zoom::UiZoom;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU32;
@@ -72,13 +73,18 @@ pub struct RustortionParams {
     #[persist = "active_tab"]
     pub active_tab: Arc<Mutex<Tab>>,
 
-    /// Logical editor size (width, height) the user resized to; `None` = the 900×700 default.
+    /// Editor size (width, height) the user resized to, in layout px (before the zoom); `None` =
+    /// the 900×700 default.
     #[persist = "editor_size"]
     pub editor_size: Arc<Mutex<Option<(f32, f32)>>>,
 
     /// The editor's palette, per instance; an unknown stored name loads as the default.
     #[persist = "color_theme"]
     pub color_theme: Arc<Mutex<ColorTheme>>,
+
+    /// The editor's zoom, per instance; an unknown stored value loads as 100 %.
+    #[persist = "ui_zoom"]
+    pub ui_zoom: Arc<Mutex<UiZoom>>,
 }
 
 impl RustortionParams {
@@ -185,6 +191,7 @@ impl Default for RustortionParams {
             active_tab: Arc::new(Mutex::new(Tab::default())),
             editor_size: Arc::new(Mutex::new(None)),
             color_theme: Arc::new(Mutex::new(ColorTheme::DEFAULT)),
+            ui_zoom: Arc::new(Mutex::new(UiZoom::default())),
         }
     }
 }
@@ -331,13 +338,15 @@ mod tests {
                 "editor_size",
                 "fresh_insert",
                 "ir_name",
-                "oversampling_factor"
+                "oversampling_factor",
+                "ui_zoom"
             ]
         );
         assert_eq!(fields["fresh_insert"], "true");
         assert_eq!(fields["chain_state"], "null");
         assert_eq!(fields["editor_size"], "null");
         assert_eq!(fields["color_theme"], r#""tokyo_night""#);
+        assert_eq!(fields["ui_zoom"], "100");
 
         let revision = params.chain_state.revision();
         assert!(params.chain_state.store_from_editor(
@@ -369,7 +378,8 @@ mod tests {
                 "current_preset",
                 "editor_size",
                 "ir_name",
-                "oversampling_factor"
+                "oversampling_factor",
+                "ui_zoom"
             ]
         );
         let current: serde_json::Value = serde_json::from_str(&fields["current_preset"]).unwrap();
@@ -542,5 +552,70 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed),
             4
         );
+    }
+
+    #[test]
+    fn ui_zoom_round_trips_through_persisted_state() {
+        let saved = RustortionParams::default();
+        *saved.ui_zoom.lock().unwrap() = UiZoom::P150;
+        let fields = saved.serialize_fields();
+        assert_eq!(fields["ui_zoom"], "150");
+
+        let restored = RustortionParams::default();
+        restored.deserialize_fields(&fields);
+        assert_eq!(*restored.ui_zoom.lock().unwrap(), UiZoom::P150);
+    }
+
+    /// M1 (accepted drift): nice-plug visits only the keys present, so an old state keeps the zoom.
+    #[test]
+    fn a_state_without_ui_zoom_leaves_the_current_zoom() {
+        let params = RustortionParams::default();
+        *params.ui_zoom.lock().unwrap() = UiZoom::P150;
+        let old_state: BTreeMap<String, String> = [
+            ("active_tab".to_owned(), r#""Cabinet""#.to_owned()),
+            ("ir_name".to_owned(), "null".to_owned()),
+        ]
+        .into();
+        params.deserialize_fields(&old_state);
+        assert_eq!(*params.active_tab.lock().unwrap(), Tab::Cabinet);
+        assert_eq!(*params.ui_zoom.lock().unwrap(), UiZoom::P150);
+        assert_eq!(
+            *RustortionParams::default().ui_zoom.lock().unwrap(),
+            UiZoom::P100
+        );
+    }
+
+    /// An unknown zoom must not fail the load (nice-plug asserts on a failed field in tests).
+    #[test]
+    fn an_unknown_stored_zoom_loads_as_100_and_the_rest_still_loads() {
+        for bad in ["175", r#""big""#, "125.0", "null"] {
+            let params = RustortionParams::default();
+            *params.ui_zoom.lock().unwrap() = UiZoom::P200;
+            let state: BTreeMap<String, String> = [
+                ("ui_zoom".to_owned(), bad.to_owned()),
+                (
+                    "chain_state".to_owned(),
+                    r#"[{"Level":{"gain":0.25}}]"#.to_owned(),
+                ),
+                ("ir_name".to_owned(), r#""Loaded Cab""#.to_owned()),
+                ("oversampling_factor".to_owned(), "4".to_owned()),
+            ]
+            .into();
+            params.deserialize_fields(&state);
+            assert_eq!(*params.ui_zoom.lock().unwrap(), UiZoom::P100, "{bad}");
+            assert_eq!(params.chain_state.get().map(|s| s.len()), Some(1), "{bad}");
+            assert_eq!(
+                params.saved_ir_or(None).as_deref(),
+                Some("Loaded Cab"),
+                "{bad}"
+            );
+            assert_eq!(
+                params
+                    .oversampling_factor
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                4,
+                "{bad}"
+            );
+        }
     }
 }
