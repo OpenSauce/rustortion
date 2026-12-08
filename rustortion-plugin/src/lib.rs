@@ -7855,7 +7855,9 @@ mod tests {
         assert!(!fields.contains_key(host_state::FRESH_INSERT_KEY));
         plugin.deactivate();
 
-        // The user picked another preset since: the project still reopens on its own.
+        // Since then the user edited the file and picked another preset: the project still
+        // reopens on its own snapshot.
+        dir.write("My_Lead", &level_preset("My Lead", 0.9));
         let later = UserJson::naming("def1-reopen-later", "Crunch");
         let mut reopened = fresh_folder_instance(&dir, &later);
         reopened.params.deserialize_fields(&fields);
@@ -7866,7 +7868,11 @@ mod tests {
         );
         assert!(
             (engine_gain(&mut reopened) - 0.2).abs() < 1e-6,
-            "not My Lead"
+            "not the saved My Lead"
+        );
+        assert_eq!(
+            reopened.params.serialize_fields()[host_state::CURRENT_PRESET_KEY],
+            fields[host_state::CURRENT_PRESET_KEY]
         );
 
         let gui = Arc::new(TestHost::default());
