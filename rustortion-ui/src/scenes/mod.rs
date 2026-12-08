@@ -1482,11 +1482,7 @@ mod tests {
     fn only_the_missing_ir_scenes_show_a_missing_ir() {
         use crate::components::ir_cabinet_control::IrStatus;
         assert!(!backend::SCENE_IRS.contains(&backend::SCENE_MISSING_IR));
-        // The update-hint scene loads a real factory preset, whose IR the scene list lacks.
-        let expected = [
-            "standalone-cabinet-missing-800x600",
-            "standalone-bar-update-hint-rail-800x600",
-        ];
+        let expected = ["standalone-cabinet-missing-800x600"];
         for s in all() {
             let missing = s.app().ir_cabinet_control.ir_status() == IrStatus::Missing;
             assert_eq!(missing, expected.contains(&s.id), "{}", s.id);

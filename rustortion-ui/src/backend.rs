@@ -98,7 +98,7 @@ pub trait ParamBackend: Send + Sync + 'static {
 
     fn get_available_irs(&self) -> Vec<String>;
     /// Whether `get_available_irs` now lists every IR the engine can load (C-10); read it
-    /// before the list. The plugin's user IRs arrive with the loader, after the rate.
+    /// before the list. The plugin overrides it: its user IRs arrive with the IR loader.
     fn ir_list_complete(&self) -> bool {
         self.sample_rate() != 0
     }

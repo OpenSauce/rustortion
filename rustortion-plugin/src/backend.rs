@@ -661,7 +661,7 @@ impl ParamBackend for PluginBackend {
         names
     }
 
-    /// `activate()` stores the rate before it installs the loader, so the rate is too early.
+    /// The loader is what lists user IRs, so it (not the rate) says the list is complete.
     fn ir_list_complete(&self) -> bool {
         self.ir_loader().is_some()
     }
@@ -798,12 +798,11 @@ pub fn gains_match(a: f32, b: f32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use nice_plug::context::gui::GuiContextInner;
     use nice_plug::prelude::{ParamPtr, PluginApi, PluginState};
 
     use super::*;
+    use crate::factory::scratch::ScratchDir;
 
     /// A host the IR-list check never calls into.
     struct IdleHost;
@@ -824,7 +823,7 @@ mod tests {
 
     #[test]
     fn the_ir_list_is_complete_once_the_loader_is_in_not_once_the_rate_is() {
-        // `activate()` stores the rate, then installs the loader (C-10, RL-3h).
+        // Activation installs the loader, then stores the rate; only the loader counts (C-10).
         let shared = Arc::new(SharedState::default());
         shared
             .sample_rate
@@ -837,9 +836,8 @@ mod tests {
         assert_eq!(backend.sample_rate(), 48_000);
         assert!(!backend.ir_list_complete());
 
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/rl3h-tests/empty-irs");
-        std::fs::create_dir_all(&dir).unwrap();
-        let loader = IrLoader::new(&dir, 48_000).unwrap();
+        let dir = ScratchDir::new("rl3h-empty-irs");
+        let loader = IrLoader::new(dir.path(), 48_000).unwrap();
         *shared.ir_loader.lock().unwrap() = Some(Arc::new(loader));
         assert!(backend.ir_list_complete());
     }

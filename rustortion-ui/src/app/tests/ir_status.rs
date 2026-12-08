@@ -63,7 +63,7 @@ impl ParamBackend for IrBackend {
     fn set_pitch_shift(&self, _semitones: i32) {}
     fn set_oversampling(&self, _factor: u32) {}
     fn sample_rate(&self) -> u32 {
-        // The rate is known before the list is complete (the plugin stores it first).
+        // Known while the list is incomplete: the flag, not the rate, decides here.
         48_000
     }
     fn oversampling_factor(&self) -> u32 {
