@@ -17,8 +17,8 @@ use crate::midi::start_midi_manager;
 use crate::settings::{AudioSettings, Settings, TrimDebounce};
 use rustortion_core::audio::engine::{newly_rejected, rejected_messages_warning};
 use rustortion_core::preset::{
-    FACTORY_MANIFEST, MigrationReport, PresetLibrary, SeedReport, default_sources, migrate, seed,
-    user_preset_dir,
+    FACTORY_MANIFEST, MigrationReport, PresetLibrary, PresetRef, SeedReport, default_sources,
+    migrate, seed, user_preset_dir,
 };
 use rustortion_ui::app::{SharedApp, UpdateResult};
 use rustortion_ui::backend::ParamBackend;
@@ -39,6 +39,7 @@ use rustortion_ui::messages::{
 };
 use rustortion_ui::theme::ColorTheme;
 use rustortion_ui::tr;
+use rustortion_ui::user_settings;
 
 const MIDI_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -52,6 +53,8 @@ pub struct AmplifierApp {
     /// Holds trim saves back until a drag settles (not serialised, so not in `Settings`).
     trim_debounce: TrimDebounce,
     return_to_settings: ReturnToSettings,
+    /// `user.json`, where a pick is remembered for both hosts' next fresh start (DEF-1).
+    user_file: Option<PathBuf>,
 }
 
 impl AmplifierApp {
@@ -86,11 +89,18 @@ impl AmplifierApp {
             seed,
             ..
         } = opened;
-        // The last opened preset by name, a user preset first.
-        let selected = settings
-            .selected_preset
-            .as_deref()
-            .and_then(|name| library.resolve_name(name));
+        let user_file = user_settings::user_file();
+        let shared_last = user_file.as_deref().and_then(|path| {
+            user_settings::load_last_preset_from(path)
+                .inspect_err(|e| warn!("Ignoring the last preset: {e}"))
+                .ok()
+                .flatten()
+        });
+        let selected = startup_selection(
+            settings.selected_preset.as_deref(),
+            shared_last.as_deref(),
+            &library,
+        );
         let list = library.list();
         let mut preset_ir_names: Vec<String> = list
             .entries()
@@ -123,12 +133,9 @@ impl AmplifierApp {
 
         // `ir_name: None` (an old preset, or one saved with no IR) names no IR, so nothing
         // changes; at start-up nothing is loaded yet, so the first IR plays. Never `set_ir("")`.
-        if let Some(ir_name) = preset.ir_name {
+        if let Some(ir_name) = startup_ir(preset.ir_name, ir_cabinet_control.get_selected_ir()) {
             ir_cabinet_control.set_selected_ir(Some(ir_name.clone()));
             audio_manager.request_ir_load(&ir_name);
-        } else if let Some(first_ir) = ir_cabinet_control.get_selected_ir() {
-            ir_cabinet_control.set_selected_ir(Some(first_ir.clone()));
-            audio_manager.request_ir_load(&first_ir);
         }
 
         // Preload the IRs the listed presets name.
@@ -217,6 +224,7 @@ impl AmplifierApp {
             rejected_seen: 0,
             trim_debounce: TrimDebounce::default(),
             return_to_settings: ReturnToSettings::default(),
+            user_file,
         })
     }
 
@@ -373,6 +381,7 @@ impl AmplifierApp {
             &mut self.settings,
             &self.shared.preset_handler,
             deleted_preset.as_deref(),
+            self.user_file.as_deref(),
         ) {
             self.save_settings();
         }
@@ -694,6 +703,25 @@ const fn startup_ir_bypassed(preset_ir_enabled: Option<bool>, persisted_bypassed
     }
 }
 
+/// The IR start-up loads: the preset's, else (`ir_name: None`) the first listed, as nothing
+/// is loaded yet. Never `set_ir("")`.
+fn startup_ir(preset_ir: Option<String>, first_listed: Option<String>) -> Option<String> {
+    preset_ir.or(first_listed)
+}
+
+/// DEF-1: the remembered preset if it still resolves, else the last one picked in either host,
+/// else NAM Starter, each by name (a user preset first). `None` leaves the handler's first.
+fn startup_selection(
+    remembered: Option<&str>,
+    shared_last: Option<&str>,
+    library: &PresetLibrary,
+) -> Option<PresetRef> {
+    [remembered, shared_last, Some(user_settings::DEFAULT_PRESET)]
+        .into_iter()
+        .flatten()
+        .find_map(|name| library.resolve_name(name))
+}
+
 /// The warning to log when the engine has refused more messages since `last_seen`; advances it.
 fn rejected_warning(last_seen: &mut u32, now: u32) -> Option<String> {
     let count = newly_rejected(*last_seen, now)?;
@@ -896,7 +924,15 @@ fn deleted_by(message: &Message) -> Option<String> {
 /// After every message: settings follow the selection wherever it moved (a pick, a save or
 /// delete reply, a rescan), and a deleted preset's collapse state goes unless a preset of
 /// that name is still listed. Returns whether `settings` changed.
-fn settle_presets(settings: &mut Settings, presets: &PresetHandler, deleted: Option<&str>) -> bool {
+///
+/// A selection that moved to a preset is also written to `user_file` as `last_preset` (DEF-1);
+/// a failure is only logged, as the pick itself worked.
+fn settle_presets(
+    settings: &mut Settings,
+    presets: &PresetHandler,
+    deleted: Option<&str>,
+    user_file: Option<&Path>,
+) -> bool {
     let mut changed = false;
     if let Some(name) = deleted
         && presets.get_preset_by_name(name).is_none()
@@ -907,6 +943,11 @@ fn settle_presets(settings: &mut Settings, presets: &PresetHandler, deleted: Opt
     if settings.selected_preset.as_deref() != selected {
         settings.selected_preset = selected.map(str::to_owned);
         changed = true;
+        if let (Some(path), Some(name)) = (user_file, selected)
+            && let Err(e) = user_settings::save_last_preset_to(path, name)
+        {
+            warn!("Could not remember the last preset: {e}");
+        }
     }
     changed
 }
@@ -1945,7 +1986,8 @@ mod tests {
         assert!(settle_presets(
             &mut settings,
             &app.preset_handler,
-            deleted.as_deref()
+            deleted.as_deref(),
+            None
         ));
         assert_eq!(settings.selected_preset.as_deref(), Some("Zone C"));
         assert!(!settings.collapsed_stages.contains_key("Zone B"));
@@ -1969,7 +2011,8 @@ mod tests {
         assert!(!settle_presets(
             &mut settings,
             &app.preset_handler,
-            deleted.as_deref()
+            deleted.as_deref(),
+            None
         ));
         assert_eq!(
             (settings.selected_preset, settings.collapsed_stages),
@@ -1985,14 +2028,251 @@ mod tests {
         let (mut app, mut settings) = deleting_setup(dir.path());
         let _ = app.update(Message::Preset(PresetMessage::Save("Zone A".to_owned())));
         assert!(app.preset_handler.is_prompt_visible());
-        assert!(!settle_presets(&mut settings, &app.preset_handler, None));
+        assert!(!settle_presets(
+            &mut settings,
+            &app.preset_handler,
+            None,
+            None
+        ));
         assert_eq!(settings.selected_preset.as_deref(), Some("Zone B"));
 
         let no = PresetGuiMessage::PromptNo;
         let _ = app.update(Message::Preset(PresetMessage::Gui(no)));
         let pick = PresetMessage::Pick(PresetRef::user("Zone A"));
         let _ = app.update(Message::Preset(pick));
-        assert!(settle_presets(&mut settings, &app.preset_handler, None));
+        assert!(settle_presets(
+            &mut settings,
+            &app.preset_handler,
+            None,
+            None
+        ));
         assert_eq!(settings.selected_preset.as_deref(), Some("Zone A"));
+    }
+
+    // -- First launch and the shared last preset (DEF-1) -----------------------------------
+
+    /// The name `startup_selection` picks on `opened` for `(remembered, shared_last)`.
+    fn picked(
+        opened: &OpenedPresets,
+        remembered: Option<&str>,
+        last: Option<&str>,
+    ) -> Option<String> {
+        startup_selection(remembered, last, &opened.library).map(|r| r.name)
+    }
+
+    /// A resolvable remembered preset wins; then the shared last preset; then NAM Starter.
+    #[test]
+    fn startup_selection_falls_through_remembered_last_then_nam_starter() {
+        let launch = Launch::new();
+        let opened = launch.open(&[]);
+        let pick = |remembered, last| picked(&opened, remembered, last);
+        let named = |n: &str| Some(n.to_owned());
+
+        assert_eq!(pick(Some("Crunch"), Some("Bitey")), named("Crunch"));
+        assert_eq!(pick(Some("Crunch"), None), named("Crunch"));
+        assert_eq!(pick(Some("Gone"), Some("Bitey")), named("Bitey"), "Q1");
+        assert_eq!(pick(None, Some("Bitey")), named("Bitey"));
+        assert_eq!(pick(None, None), named("NAM Starter"));
+        assert_eq!(pick(None, Some("Gone")), named("NAM Starter"));
+        assert_eq!(pick(Some("Gone"), Some("Gone")), named("NAM Starter"));
+    }
+
+    /// A user-only preset named in `user.json` opens as that user preset.
+    #[test]
+    fn startup_selection_resolves_a_user_preset_by_name() {
+        let launch = Launch::new();
+        write_preset(&launch.user(), "Mine", 2);
+        let opened = launch.open(&[]);
+        assert_eq!(
+            startup_selection(None, Some("Mine"), &opened.library),
+            Some(PresetRef::user("Mine"))
+        );
+    }
+
+    /// An imported preset that sorts before every shipped name does not take the first launch:
+    /// NAM Starter is found by name, not by list position.
+    #[test]
+    fn an_imported_preset_sorting_first_does_not_change_the_first_launch() {
+        let launch = Launch::new();
+        write_preset(&launch.old(), "Aardvark", 0);
+        let opened = launch.open(&[]);
+        assert_eq!(
+            listed_names(&opened)[0],
+            "Aardvark",
+            "the import sorts first"
+        );
+
+        let selected = startup_selection(None, None, &opened.library);
+        let list = opened.library.list();
+        let handler = PresetHandler::shared(PresetIo::spawn(opened.library), list, selected);
+        assert_eq!(handler.selected_preset_name(), Some("NAM Starter"));
+    }
+
+    /// A user who deleted NAM Starter (and set no last preset) gets the handler's first, as
+    /// before DEF-1; the embedded copy is not reached.
+    #[test]
+    fn a_deleted_nam_starter_falls_back_to_the_first_listed() {
+        let launch = Launch::new();
+        let _ = launch.open(&[]);
+        std::fs::remove_file(file_of(&launch.user(), "NAM Starter")).unwrap();
+        let opened = launch.open(&[]);
+
+        let selected = startup_selection(None, None, &opened.library);
+        assert_eq!(selected, None);
+        let list = opened.library.list();
+        let handler = PresetHandler::shared(PresetIo::spawn(opened.library), list, selected);
+        assert_eq!(handler.selected_preset_name(), Some("Bitey"));
+    }
+
+    /// A first launch plays NAM Starter with the cab off, whatever the last IR switch was; the
+    /// first IR still loads, bypassed.
+    #[test]
+    fn the_first_launch_plays_nam_starter_without_a_cabinet() {
+        let launch = Launch::new();
+        let opened = launch.open(&[]);
+        let selected = startup_selection(None, None, &opened.library).unwrap();
+        let preset = opened.library.get(&selected).unwrap().clone();
+        assert_eq!(preset.name, "NAM Starter");
+        for persisted in [false, true] {
+            assert!(
+                startup_ir_bypassed(preset.ir_enabled, persisted),
+                "{persisted}"
+            );
+        }
+        assert_eq!(
+            startup_ir(preset.ir_name, Some("first.wav".to_owned())).as_deref(),
+            Some("first.wav")
+        );
+    }
+
+    /// Crunch names no IR: it still starts on the first IR, switched on.
+    #[test]
+    fn crunch_starts_on_the_first_ir_switched_on() {
+        let launch = Launch::new();
+        let opened = launch.open(&[]);
+        let selected = startup_selection(Some("Crunch"), None, &opened.library).unwrap();
+        let crunch = opened.library.get(&selected).unwrap().clone();
+        assert!(!startup_ir_bypassed(crunch.ir_enabled, false));
+        assert_eq!(
+            startup_ir(crunch.ir_name, Some("first.wav".to_owned())).as_deref(),
+            Some("first.wav")
+        );
+        assert_eq!(
+            startup_ir(Some("own.wav".to_owned()), Some("first.wav".to_owned())).as_deref(),
+            Some("own.wav")
+        );
+    }
+
+    fn last_preset_in(user_json: &Path) -> Option<String> {
+        rustortion_ui::user_settings::load_last_preset_from(user_json).unwrap()
+    }
+
+    /// A pick records `last_preset`, keeping the language beside it; a delete records the
+    /// preset the bar moved to.
+    #[test]
+    fn a_pick_or_a_delete_records_the_last_preset() {
+        let dir = tempfile::tempdir().unwrap();
+        let presets = dir.path().join("presets");
+        let user_json = dir.path().join("user.json");
+        std::fs::write(&user_json, br#"{"language":"zh-CN"}"#).unwrap();
+        let (mut app, mut settings) = deleting_setup(&presets);
+
+        let pick = PresetMessage::Pick(PresetRef::user("Zone A"));
+        let _ = app.update(Message::Preset(pick));
+        assert!(settle_presets(
+            &mut settings,
+            &app.preset_handler,
+            None,
+            Some(&user_json)
+        ));
+        assert_eq!(last_preset_in(&user_json).as_deref(), Some("Zone A"));
+        assert_eq!(
+            rustortion_ui::user_settings::load_language_from(&user_json).unwrap(),
+            Some(i18n::Language::ZhCn)
+        );
+
+        let pick = PresetMessage::Pick(PresetRef::user("Zone B"));
+        let _ = app.update(Message::Preset(pick));
+        settle_presets(&mut settings, &app.preset_handler, None, Some(&user_json));
+        std::fs::remove_file(file_of(&presets, "Zone B")).unwrap();
+        let reply = delete_reply(&presets, Ok(()));
+        let deleted = deleted_by(&reply);
+        let _ = app.update(reply);
+        assert!(settle_presets(
+            &mut settings,
+            &app.preset_handler,
+            deleted.as_deref(),
+            Some(&user_json)
+        ));
+        assert_eq!(last_preset_in(&user_json).as_deref(), Some("Zone C"));
+    }
+
+    /// Nothing is recorded when the selection does not move: a Save that only raised the
+    /// prompt, or the start-up sync (settings already hold the start-up choice).
+    #[test]
+    fn an_unmoved_selection_records_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let presets = dir.path().join("presets");
+        let user_json = dir.path().join("user.json");
+        let (mut app, mut settings) = deleting_setup(&presets);
+
+        // Start-up: `settings.selected_preset` was synced to the handler's choice.
+        assert!(!settle_presets(
+            &mut settings,
+            &app.preset_handler,
+            None,
+            Some(&user_json)
+        ));
+        let _ = app.update(Message::Preset(PresetMessage::Save("Zone A".to_owned())));
+        assert!(app.preset_handler.is_prompt_visible());
+        assert!(!settle_presets(
+            &mut settings,
+            &app.preset_handler,
+            None,
+            Some(&user_json)
+        ));
+        assert!(!user_json.exists(), "nothing written");
+    }
+
+    /// A selection that goes to no preset records nothing.
+    #[test]
+    fn a_selection_going_to_none_records_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let user_json = dir.path().join("user.json");
+        let presets = PresetHandler::new_from_presets(Vec::new());
+        assert_eq!(presets.selected_preset_name(), None);
+        let mut settings = Settings {
+            selected_preset: Some("Zone B".to_owned()),
+            ..Settings::default()
+        };
+        assert!(settle_presets(
+            &mut settings,
+            &presets,
+            None,
+            Some(&user_json)
+        ));
+        assert_eq!(settings.selected_preset, None);
+        assert!(!user_json.exists());
+    }
+
+    /// An unwritable `user.json` is only logged: the pick and the settings still move.
+    #[test]
+    fn a_failed_last_preset_write_still_settles() {
+        let dir = tempfile::tempdir().unwrap();
+        let presets = dir.path().join("presets");
+        let user_json = dir.path().join("user.json");
+        std::fs::create_dir(&user_json).unwrap();
+        let (mut app, mut settings) = deleting_setup(&presets);
+
+        let pick = PresetMessage::Pick(PresetRef::user("Zone A"));
+        let _ = app.update(Message::Preset(pick));
+        assert!(settle_presets(
+            &mut settings,
+            &app.preset_handler,
+            None,
+            Some(&user_json)
+        ));
+        assert_eq!(settings.selected_preset.as_deref(), Some("Zone A"));
+        assert!(user_json.is_dir());
     }
 }
