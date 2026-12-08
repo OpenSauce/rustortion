@@ -74,29 +74,19 @@ impl<B: ParamBackend> SharedApp<B> {
         }
     }
 
-    /// A stage word's click: its tab opens, then its header goes to the top of the list (F-13).
+    /// A stage word's click: its tab opens and its header goes to the top of the list (F-13).
+    /// Nothing for a NAM stage (its word sends `NamTabMessage::OpenStage`) or a removed index.
     pub(super) fn open_stage(&mut self, idx: usize) -> Task<Message> {
-        match self.open_stage_step(idx) {
-            Some(StageOpen::Scroll) => operate(ScrollToStage::new(idx)).discard(),
-            // The new tab is laid out by the time the message comes back.
-            Some(StageOpen::AfterLayout) => Task::done(Message::OpenStage(idx)),
-            None => Task::none(),
-        }
-    }
-
-    /// Opens stage `idx`'s tab and says when to scroll; `None` for a NAM stage (its word sends
-    /// `NamTabMessage::OpenStage`) or an index removed since the click.
-    pub(super) fn open_stage_step(&mut self, idx: usize) -> Option<StageOpen> {
-        let stage = self.stages.get(idx)?;
+        let Some(stage) = self.stages.get(idx) else {
+            return Task::none();
+        };
         if matches!(stage, StageConfig::Nam(_)) {
-            return None;
+            return Task::none();
         }
-        let tab = tab_for_stage(stage);
-        if self.active_tab == tab {
-            return Some(StageOpen::Scroll);
-        }
-        self.active_tab = tab;
-        Some(StageOpen::AfterLayout)
+        self.active_tab = tab_for_stage(stage);
+        // Both hosts run returned actions on the rebuilt, laid-out view (iced_winit 0.14
+        // `lib.rs:1222-1240`, iced_baseview 0.6 `shell/mod.rs:549-571`): a new tab is ready.
+        operate(ScrollToStage::new(idx)).discard()
     }
 
     /// The chain line, the window's last row: `IN › … › CAB › OUT`, wrapping upward (SG-15).
@@ -117,15 +107,6 @@ impl<B: ParamBackend> SharedApp<B> {
 /// `IN` / `OUT`: plain 12 px words in the meta colour, inline in the chain; never pressable.
 fn end_word(label: &'static str) -> iced::widget::Text<'static> {
     minimap::word(label).style(theme::text_meta)
-}
-
-/// When a stage word's scroll runs (F-13).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum StageOpen {
-    /// The stage's tab is the one shown: scroll now.
-    Scroll,
-    /// The click switched tab: scroll once the new tab is laid out.
-    AfterLayout,
 }
 
 /// The id of stage `idx`'s card in its tab's list. Word and card both take the chain index

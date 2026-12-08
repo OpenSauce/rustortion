@@ -1,7 +1,7 @@
 //! RL-3m: a stage word brings that stage's header to the top of the list (SG-17, F-13).
 
 use super::*;
-use crate::app::chain::{StageOpen, header_offset};
+use crate::app::chain::header_offset;
 
 #[test]
 fn the_header_goes_to_the_list_top_as_far_as_the_content_allows() {
@@ -49,24 +49,25 @@ fn a_stage_word_returns_the_scroll_and_a_nam_word_does_not() {
 }
 
 #[test]
-fn a_word_of_another_tab_switches_first_and_scrolls_after_the_layout() {
+fn a_stage_on_another_tab_opens_that_tab_and_scrolls_in_the_same_update() {
+    let open = |app: &mut SharedApp<MockBackend>, idx| match app.update(Message::OpenStage(idx)) {
+        UpdateResult::Handled(task) => task.units(),
+        UpdateResult::Unhandled(msg) => panic!("{msg:?} unhandled"),
+    };
     let mut app = app(vec![
         stage(StageType::Preamp),
         nam(None),
         stage(StageType::Reverb),
     ]);
     app.active_tab = Tab::Amp;
-    // F-13: the new tab is not laid out yet, so the scroll waits a frame.
-    assert_eq!(app.open_stage_step(2), Some(StageOpen::AfterLayout));
+    // F-13: the hosts run the returned scroll after laying out the new tab.
+    assert_eq!(open(&mut app, 2), 1);
     assert_eq!(app.active_tab, Tab::Effects);
-    // The message comes back once the tab is drawn, and now scrolls.
-    assert_eq!(app.open_stage_step(2), Some(StageOpen::Scroll));
-    assert_eq!(app.open_stage_step(0), Some(StageOpen::AfterLayout));
+    assert_eq!(open(&mut app, 0), 1);
     assert_eq!(app.active_tab, Tab::Amp);
-    assert_eq!(app.open_stage_step(0), Some(StageOpen::Scroll));
     // A NAM stage, or one removed since the click, changes nothing.
-    assert_eq!(app.open_stage_step(1), None);
-    assert_eq!(app.open_stage_step(3), None);
+    assert_eq!(open(&mut app, 1), 0);
+    assert_eq!(open(&mut app, 3), 0);
     assert_eq!(app.active_tab, Tab::Amp);
 }
 
@@ -208,6 +209,28 @@ mod layout {
         assert!(want > 0.0, "stage 3 is below the list top");
         assert_eq!(before.1, 0.0, "the list starts at the top");
         assert_eq!(after.1, want.round(), "the list scrolled to the header");
+    }
+
+    #[test]
+    fn on_a_mixed_chain_each_word_scrolls_to_its_own_card() {
+        crate::i18n::set_language(crate::i18n::Language::English);
+        // Chain index != place on the tab: Preamp 3 is the AMP list's second card.
+        let mut chain = vec![stage(StageType::Preamp), stage(StageType::Reverb)];
+        chain.extend(std::iter::repeat_n(stage(StageType::Preamp), 7));
+        let mut amp = app(chain);
+        amp.active_tab = Tab::Amp;
+        let mut op = ScrollToStage::new(2);
+        operate(amp.view(), &mut op);
+        let want = top_of(amp.view(), "Preamp 3") - top_of(amp.view(), "Preamp 1");
+        assert!(want > 0.0);
+        assert_eq!(op.offset(), Some(want));
+
+        // The Reverb word (chain index 1) finds the EFFECTS list's only card.
+        let mut effects = app(vec![stage(StageType::Preamp), stage(StageType::Reverb)]);
+        effects.active_tab = Tab::Effects;
+        let mut op = ScrollToStage::new(1);
+        operate(effects.view(), &mut op);
+        assert_eq!(op.offset(), Some(0.0));
     }
 
     #[test]
