@@ -103,14 +103,16 @@ where
         .menu_style(theme::menu)
 }
 
-/// `label` on the label column, then `field` (D-3). Labels lose their trailing colon (§L).
+/// `label` on a `column` wide label column, then `field` (D-3). Labels lose their trailing
+/// colon (§L).
 fn label_row<'a, M: 'a>(
     label: &'a str,
+    column: f32,
     field: impl Into<Element<'a, M>>,
 ) -> iced::widget::Row<'a, M> {
     row![
         text(column_label(label))
-            .width(DIALOG_LABEL_COLUMN)
+            .width(column)
             .wrapping(text::Wrapping::None)
             .style(theme::text_label),
         field.into(),
@@ -123,6 +125,7 @@ fn label_row<'a, M: 'a>(
 /// height; lists take what is left of the window and so shrink first (D-1).
 pub struct Sheet<'a, M> {
     width: f32,
+    label_column: f32,
     parts: Vec<Element<'a, M>>,
     natural: f32,
     has_list: bool,
@@ -141,6 +144,7 @@ impl<'a, M: Clone + 'a> Sheet<'a, M> {
     pub fn new(width: f32, title: &'a str, close: M) -> Self {
         let sheet = Self {
             width,
+            label_column: DIALOG_LABEL_COLUMN,
             parts: Vec::new(),
             natural: 0.0,
             has_list: false,
@@ -151,6 +155,12 @@ impl<'a, M: Clone + 'a> Sheet<'a, M> {
         sheet
             .push(dialog_title_row(title, close), TITLE_ROW_HEIGHT, 0.0)
             .gap(SPACE_M)
+    }
+
+    /// Labels on a `width` column instead of [`DIALOG_LABEL_COLUMN`] (the plugin sheet's 144, PL-1).
+    pub const fn label_column(mut self, width: f32) -> Self {
+        self.label_column = width;
+        self
     }
 
     fn push(mut self, part: impl Into<Element<'a, M>>, height: f32, right: f32) -> Self {
@@ -225,13 +235,13 @@ impl<'a, M: Clone + 'a> Sheet<'a, M> {
 
     /// `label` | `field`, the field ending on the right inset.
     pub fn row(self, label: &'a str, field: impl Into<Element<'a, M>>) -> Self {
-        let row = label_row(label, field).padding([0.0, ROW_INSET]);
+        let row = label_row(label, self.label_column, field).padding([0.0, ROW_INSET]);
         self.part(row, FIELD_HEIGHT)
     }
 
     /// `label` | a value without a field, on a 20 px body row (the JACK status rows).
     pub fn text_row(self, label: &'a str, value: impl Into<Element<'a, M>>) -> Self {
-        let row = label_row(label, value).padding([0.0, ROW_INSET]);
+        let row = label_row(label, self.label_column, value).padding([0.0, ROW_INSET]);
         self.part(row, ROW_HEIGHT)
     }
 
@@ -242,13 +252,12 @@ impl<'a, M: Clone + 'a> Sheet<'a, M> {
         field: impl Into<Element<'a, M>>,
         action: impl Into<Element<'a, M>>,
     ) -> Self {
-        let row = label_row(label, row![field.into(), action.into()].spacing(SPACE_XS)).padding(
-            Padding {
-                left: ROW_INSET,
-                right: ROW_INSET - WORD_PAD,
-                ..Padding::ZERO
-            },
-        );
+        let field = row![field.into(), action.into()].spacing(SPACE_XS);
+        let row = label_row(label, self.label_column, field).padding(Padding {
+            left: ROW_INSET,
+            right: ROW_INSET - WORD_PAD,
+            ..Padding::ZERO
+        });
         self.part(row, FIELD_HEIGHT)
     }
 
@@ -356,13 +365,14 @@ impl<'a, M: Clone + 'a> Sheet<'a, M> {
             return self.line(text(tr!(no_mappings_configured)).style(theme::text_meta));
         }
         let natural = mappings.len() as f32 * ROW_PITCH;
+        let label_column = self.label_column;
         let rows = mappings
             .into_iter()
             .enumerate()
             .map(|(idx, (input, preset))| {
                 row![
                     text(input)
-                        .width(DIALOG_LABEL_COLUMN)
+                        .width(label_column)
                         .wrapping(text::Wrapping::None)
                         .style(theme::text_label),
                     text(preset)

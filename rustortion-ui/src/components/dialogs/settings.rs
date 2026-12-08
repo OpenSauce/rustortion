@@ -5,6 +5,7 @@ use iced::widget::{Space, container, row, space, text, text_input};
 use iced::{Alignment, Element, Length, Padding};
 
 use super::common::{FIELD_PAD_Y, ROW_INSET, SECTION_GAP, Sheet, field_pick_list, word};
+use crate::components::nam_browser::status::{NamStatus, model_status};
 use crate::i18n::{self, LANGUAGES};
 use crate::messages::{HotkeyMessage, Message, MidiMessage, SettingsMessage};
 use crate::stages::StageConfig;
@@ -16,13 +17,13 @@ use crate::tr;
 
 const BUFFER_SIZES: [u32; 7] = [64, 128, 256, 512, 1024, 2048, 4096];
 const SAMPLE_RATES: [u32; 6] = [44100, 48000, 88200, 96000, 176_400, 192_000];
-const OVERSAMPLING_FACTORS: [u32; 5] = [1, 2, 4, 8, 16];
+pub const OVERSAMPLING_FACTORS: [u32; 5] = [1, 2, 4, 8, 16];
 /// The JACK warning: two 11 px lines on a 15 px pitch, cut after the second (SE-3).
 const WARNING_LINE: f32 = 15.0;
 const WARNING_HEIGHT: f32 = 2.0 * WARNING_LINE;
 /// The NAM note under the oversampling row (SE-6).
-const NOTE_HEIGHT: f32 = 15.0;
-const FACTOR_PICK_WIDTH: f32 = 96.0;
+pub const NOTE_HEIGHT: f32 = 15.0;
+pub const FACTOR_PICK_WIDTH: f32 = 96.0;
 
 /// The scrolling body's id, for putting the scroll position back (SE-8).
 pub const BODY_ID: &str = "settings-body";
@@ -37,7 +38,7 @@ pub enum NamNote {
 }
 
 /// `None` without a NAM stage; `Bypassed` when a loaded model's rate is not `engine_rate`
-/// (device rate × factor), with the NAM tab's 1 Hz tolerance.
+/// (device rate × factor) by the NAM tab's rule, so an unknown rate (0) never warns.
 pub fn nam_note(
     stages: &[StageConfig],
     engine_rate: u32,
@@ -51,10 +52,12 @@ pub fn nam_note(
         })
         .peekable();
     models.peek()?;
-    let bypassed = models
-        .flatten()
-        .filter_map(model_rate)
-        .any(|rate| rate.abs_diff(engine_rate) > 1);
+    let bypassed = models.flatten().any(|key| {
+        matches!(
+            model_status(model_rate(key), engine_rate),
+            NamStatus::RateMismatch { .. }
+        )
+    });
     Some(if bypassed {
         NamNote::Bypassed
     } else {
@@ -69,6 +72,35 @@ fn khz(hz: u32) -> String {
     } else {
         format!("{:.1}", f64::from(hz) / 1000.0)
     }
+}
+
+/// `(2x · 96 kHz)` beside the factor pick; `(2x)` alone while the device rate is 0 (unknown).
+pub fn rate_meta(factor: u32, device_rate: u32) -> String {
+    if device_rate == 0 {
+        format!("({factor}x)")
+    } else {
+        let engine = device_rate.saturating_mul(factor);
+        format!("({factor}x \u{b7} {} kHz)", khz(engine))
+    }
+}
+
+/// The NAM note under the oversampling row, from the field's left edge (SE-6, PL-3).
+pub fn nam_note_row<'a, M: 'a>(note: NamNote, label_column: f32) -> Element<'a, M> {
+    let note = match note {
+        NamNote::Info => meta(tr!(nam_rate_note)),
+        NamNote::Bypassed => text(format!("\u{26a0} {}", tr!(nam_rate_bypassed)))
+            .size(TYPE_META)
+            .wrapping(text::Wrapping::None)
+            .style(theme::text_warning),
+    };
+    container(note)
+        .padding(Padding {
+            left: ROW_INSET + label_column,
+            ..Padding::ZERO
+        })
+        .height(Length::Fill)
+        .align_y(Alignment::Center)
+        .into()
 }
 
 /// What the Settings sheet shows: JACK's actual values beside the requested ones.
@@ -299,7 +331,6 @@ impl SettingsView {
     /// SE-6: the live oversampling row, and the NAM note while the chain holds a NAM stage.
     fn engine_section<'a>(&self, sheet: Sheet<'a, Message>) -> Sheet<'a, Message> {
         let factor = self.oversampling_factor;
-        let engine_rate = (self.jack_sample_rate as u32).saturating_mul(factor);
         let field = row![
             field_pick_list(
                 OVERSAMPLING_FACTORS.to_vec(),
@@ -308,7 +339,7 @@ impl SettingsView {
             )
             .width(FACTOR_PICK_WIDTH),
             Space::new().width(SPACE_M),
-            text(format!("({factor}x \u{b7} {} kHz)", khz(engine_rate))).style(theme::text_meta),
+            text(rate_meta(factor, self.jack_sample_rate as u32)).style(theme::text_meta),
             space::horizontal(),
             meta(tr!(applies_immediately)),
         ]
@@ -319,21 +350,9 @@ impl SettingsView {
         let Some(note) = self.nam_note else {
             return sheet;
         };
-        let note = match note {
-            NamNote::Info => meta(tr!(nam_rate_note)),
-            NamNote::Bypassed => text(format!("\u{26a0} {}", tr!(nam_rate_bypassed)))
-                .size(TYPE_META)
-                .wrapping(text::Wrapping::None)
-                .style(theme::text_warning),
-        };
-        let note = container(note)
-            .padding(Padding {
-                left: ROW_INSET + DIALOG_LABEL_COLUMN,
-                ..Padding::ZERO
-            })
-            .height(Length::Fill)
-            .align_y(Alignment::Center);
-        sheet.gap(ROW_GAP).part(note, NOTE_HEIGHT)
+        sheet
+            .gap(ROW_GAP)
+            .part(nam_note_row(note, DIALOG_LABEL_COLUMN), NOTE_HEIGHT)
     }
 
     /// SE-7: Hotkeys... and MIDI... from the row inset, the hint at the right inset.
@@ -478,6 +497,25 @@ mod tests {
             nam_note(&[nam(Some("a"))], 44_100, &rate),
             Some(NamNote::Bypassed)
         );
+    }
+
+    #[test]
+    fn an_unknown_engine_rate_never_warns() {
+        // The plugin before the host activates it reports rate 0 (SG-13's rule).
+        let chain = [nam(Some("a")), nam(Some("b"))];
+        assert_eq!(nam_note(&chain, 0, &rate), Some(NamNote::Info));
+        assert_eq!(
+            nam_note(&[StageConfig::from(StageType::Preamp)], 0, &rate),
+            None
+        );
+    }
+
+    #[test]
+    fn the_factor_meta_gives_the_engine_rate_once_it_is_known() {
+        // PL-3 and the approach review's C9: `(Nx)` alone until the host gives a rate.
+        assert_eq!(rate_meta(2, 0), "(2x)");
+        assert_eq!(rate_meta(2, 48_000), "(2x \u{b7} 96 kHz)");
+        assert_eq!(rate_meta(1, 44_100), "(1x \u{b7} 44.1 kHz)");
     }
 
     #[test]
