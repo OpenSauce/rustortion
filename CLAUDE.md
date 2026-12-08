@@ -91,8 +91,10 @@ Nothing to add in `rustortion-plugin/src/params.rs` — stage parameters are not
   is async, off the RT thread. Keep convolver type configurable — FIR beat FFT on the Pi in real
   testing, and the TwoStage tail math is numerically wrong until REV-2 lands.
 - **The plugin editor** runs on `nice-plug-iced` from crates.io (→ `iced_baseview` 0.6 → baseview
-  0.4), released in lockstep with `nice-plug`; there are no git dependencies — keep it that way.
-- **The plugin exposes 9 global params only** (`params.rs`, ~117 lines): output level, IR gain/bypass,
+  0.4), released in lockstep with `nice-plug`. Prefer crates.io releases; a git fork or `[patch]` is
+  fine when it is the only way to get the functionality (pin it to a rev, say why in `Cargo.toml`).
+  SauceEQ patches nice-plug, iced_baseview and baseview this way.
+- **The plugin exposes 10 global params only** (`params.rs`): input level, output level, IR gain/bypass,
   pitch shift, HP/LP enable+cutoff, preset index. The nested per-slot param arrays were deleted in
   REV-4 — they were never read by `process()`. Stage settings travel through `chain_state` (preset
   JSON in the host's state blob), so they persist and recall correctly but are **not host-automatable**.
