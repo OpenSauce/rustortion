@@ -480,6 +480,14 @@ pub fn all() -> Vec<Scene> {
         )
         .with_theme(ColorTheme::Rail)
         .with_prepare(|app| app.ir_cabinet_control.set_selected_ir(None)),
+        // RL-3h CA-2: the preset's IR is not in the complete list; `CAB!` in the chain.
+        Scene::new(
+            "standalone-cabinet-missing-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || tab(Tab::Cabinet),
+        )
+        .with_prepare(preset_names_a_missing_ir),
         // RL-2 S-8 (`effects-800x600.png`): Graphic EQ, Delay, then Reverb bypassed and collapsed.
         Scene::new(
             "standalone-effects-rail-800x600",
@@ -1356,6 +1364,22 @@ fn scene_presets() -> Vec<Preset> {
         .collect()
 }
 
+/// The scene presets naming [`backend::SCENE_MISSING_IR`], loaded as at start-up: the IR is
+/// missing and the preset is not edited.
+fn preset_names_a_missing_ir(app: &mut SharedApp<SceneBackend>) {
+    let presets = scene_presets()
+        .into_iter()
+        .map(|p| Preset {
+            ir_name: Some(backend::SCENE_MISSING_IR.to_owned()),
+            ..p
+        })
+        .collect();
+    app.preset_handler = PresetHandler::new_from_presets(presets);
+    app.preset_handler.load_preset_by_name(SCENE_PRESET);
+    app.ir_cabinet_control
+        .set_selected_ir(Some(backend::SCENE_MISSING_IR.to_owned()));
+}
+
 /// Fills the process-global NAM registry from `src/scenes/nam/` once, and reports how many
 /// models it holds (the directory is baked in at compile time).
 pub fn install_nam_models() -> Result<usize, String> {
@@ -1374,7 +1398,8 @@ fn scene_app(backend: SceneBackend) -> SharedApp<SceneBackend> {
     let stages = scene_chain();
 
     let mut ir_cabinet_control = IrCabinetControl::new(false, DEFAULT_IR_GAIN);
-    ir_cabinet_control.set_available_irs(backend.get_available_irs());
+    let ir_list_complete = backend.ir_list_complete();
+    ir_cabinet_control.set_available_irs(backend.get_available_irs(), ir_list_complete);
 
     let mut preset_handler = PresetHandler::new_from_presets(scene_presets());
     preset_handler.load_preset_by_name(SCENE_PRESET);
@@ -1451,6 +1476,21 @@ mod tests {
             standalone.preset_handler.selected_preset_name(),
             Some(SCENE_PRESET)
         );
+    }
+
+    #[test]
+    fn only_the_missing_ir_scenes_show_a_missing_ir() {
+        use crate::components::ir_cabinet_control::IrStatus;
+        assert!(!backend::SCENE_IRS.contains(&backend::SCENE_MISSING_IR));
+        // The update-hint scene loads a real factory preset, whose IR the scene list lacks.
+        let expected = [
+            "standalone-cabinet-missing-800x600",
+            "standalone-bar-update-hint-rail-800x600",
+        ];
+        for s in all() {
+            let missing = s.app().ir_cabinet_control.ir_status() == IrStatus::Missing;
+            assert_eq!(missing, expected.contains(&s.id), "{}", s.id);
+        }
     }
 
     #[test]

@@ -97,6 +97,11 @@ pub trait ParamBackend: Send + Sync + 'static {
     fn capabilities(&self) -> &Capabilities;
 
     fn get_available_irs(&self) -> Vec<String>;
+    /// Whether `get_available_irs` now lists every IR the engine can load (C-10); read it
+    /// before the list. The plugin's user IRs arrive with the loader, after the rate.
+    fn ir_list_complete(&self) -> bool {
+        self.sample_rate() != 0
+    }
     fn get_peak_meter_info(&self) -> Option<ExternalEvent>;
 
     /// Directory the NAM stage loads `.nam` models from (for display), if any.

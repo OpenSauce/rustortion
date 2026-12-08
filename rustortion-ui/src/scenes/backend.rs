@@ -23,6 +23,9 @@ pub const SCENE_IRS: &[&str] = &[
     "Science Amplification/V30 Blend",
 ];
 
+/// An IR a preset names that [`SCENE_IRS`] lacks, as after a rename in the IR folder.
+pub const SCENE_MISSING_IR: &str = "Jesterdyne/AX1500g/4x12-old-name";
+
 /// OUT peak reading the scenes show: −12.5 dBFS, not clipping.
 pub const SCENE_PEAK_DB: f32 = -12.5;
 /// IN peak reading the scenes show (SG-2's example).

@@ -661,6 +661,11 @@ impl ParamBackend for PluginBackend {
         names
     }
 
+    /// `activate()` stores the rate before it installs the loader, so the rate is too early.
+    fn ir_list_complete(&self) -> bool {
+        self.ir_loader().is_some()
+    }
+
     /// The OUT meter (after Output Level); silence while deactivated.
     fn get_peak_meter_info(&self) -> Option<ExternalEvent> {
         let info = self
@@ -789,4 +794,53 @@ fn build_chain(stages: &[StageConfig], sample_rate: f32) -> AmplifierChain {
 /// IR gains equal after the normalised round trip through the host.
 pub fn gains_match(a: f32, b: f32) -> bool {
     (a - b).abs() <= 1e-4 * a.abs().max(b.abs()).max(1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use nice_plug::context::gui::GuiContextInner;
+    use nice_plug::prelude::{ParamPtr, PluginApi, PluginState};
+
+    use super::*;
+
+    /// A host the IR-list check never calls into.
+    struct IdleHost;
+
+    impl GuiContextInner for IdleHost {
+        fn plugin_api(&self) -> PluginApi {
+            PluginApi::Clap
+        }
+        unsafe fn raw_begin_set_parameter(&self, _param: ParamPtr) {}
+        unsafe fn raw_set_parameter_normalized(&self, _param: ParamPtr, _normalized: f32) {}
+        unsafe fn raw_end_set_parameter(&self, _param: ParamPtr) {}
+        fn get_state(&self) -> PluginState {
+            unreachable!("no test reads the state")
+        }
+        fn set_state(&self, _state: PluginState) {}
+        fn request_restart(&self) {}
+    }
+
+    #[test]
+    fn the_ir_list_is_complete_once_the_loader_is_in_not_once_the_rate_is() {
+        // `activate()` stores the rate, then installs the loader (C-10, RL-3h).
+        let shared = Arc::new(SharedState::default());
+        shared
+            .sample_rate
+            .store(48_000.0_f32.to_bits(), Ordering::Relaxed);
+        let backend = PluginBackend::new(
+            Arc::new(RustortionParams::default()),
+            GuiContext::new(Arc::new(IdleHost)),
+            shared.clone(),
+        );
+        assert_eq!(backend.sample_rate(), 48_000);
+        assert!(!backend.ir_list_complete());
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/rl3h-tests/empty-irs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let loader = IrLoader::new(&dir, 48_000).unwrap();
+        *shared.ir_loader.lock().unwrap() = Some(Arc::new(loader));
+        assert!(backend.ir_list_complete());
+    }
 }

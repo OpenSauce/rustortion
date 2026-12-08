@@ -665,6 +665,8 @@ pub fn startup(
 
     let backend = PluginBackend::new(params.clone(), gui_context, shared_state.clone());
 
+    // Before the list, so a list taken after "complete" is at least as full (C-10).
+    let ir_list_complete = backend.ir_list_complete();
     let available_irs = backend.get_available_irs();
 
     let presets = shared_state.embedded();
@@ -675,7 +677,7 @@ pub fn startup(
     // audio contradicts — and the button offered to fix it would write the value
     // the parameter already held.
     let mut ir_cabinet = IrCabinetControl::new(ir_bypassed, ir_gain);
-    ir_cabinet.set_available_irs(available_irs);
+    ir_cabinet.set_available_irs(available_irs, ir_list_complete);
 
     // The preset the restore rules say plays (chainless) or was picked (chained). With
     // none, the handler keeps its first entry selected.
