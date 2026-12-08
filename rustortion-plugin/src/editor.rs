@@ -11,7 +11,7 @@ use nice_plug::editor::dpi::LogicalSize;
 use nice_plug_iced::iced::futures::channel::oneshot;
 use nice_plug_iced::iced::{self, PollSubNotifier, Subscription, Task, Theme};
 use nice_plug_iced::{
-    IcedEditor, IcedEditorState, IcedNiceContext, IcedNiceSettings, PersistentState, application,
+    IcedEditorState, IcedNiceContext, IcedNiceSettings, PersistentState, application,
     create_iced_editor,
 };
 
@@ -19,6 +19,7 @@ use crate::SharedState;
 use crate::backend::{PluginBackend, gains_match};
 use crate::host_state::shown_ref;
 use crate::params::RustortionParams;
+use crate::window_editor::{AtLeast, WindowScale, ZoomEditor};
 
 use rustortion_core::preset::{
     FACTORY_MANIFEST, InputFilterConfig, MigrationReport, Preset, PresetLibrary, PresetList,
@@ -42,7 +43,7 @@ use rustortion_ui::tabs::Tab;
 use rustortion_ui::theme::ColorTheme;
 
 /// Initial and minimum editor size in logical pixels; the host may resize larger.
-const EDITOR_SIZE: LogicalSize<f32> = LogicalSize::new(900.0, 700.0);
+pub const EDITOR_SIZE: LogicalSize<f32> = LogicalSize::new(900.0, 700.0);
 
 /// Sizes closer than this (logical px) count as the same size.
 const SIZE_TOLERANCE: f32 = 0.5;
@@ -143,29 +144,50 @@ pub fn create(
     shared_state: Arc<SharedState>,
     editor_state: Arc<IcedEditorState>,
     notifier: PollSubNotifier,
-) -> Option<IcedEditor> {
+) -> Option<ZoomEditor> {
     // The derived default poll interval is zero, not the documented 1/64 s.
+    // The baseview minimum stays beside the wrapper's live one (RL-3k-b review R2).
     let settings = IcedNiceSettings::new()
         .with_tile("Rustortion")
         .with_poll_interval(Duration::from_secs_f64(1.0 / 64.0))
         .with_resize_hint(ResizeHint::resizable().with_min_logical_size(EDITOR_SIZE));
+    let scale = Arc::new(WindowScale::default());
+    let window_scale = Arc::clone(&scale);
 
-    create_iced_editor(
-        editor_state,
+    let inner = create_iced_editor(
+        Arc::clone(&editor_state),
         EditorFlags {
             params,
             shared_state,
         },
         notifier,
         settings,
-        |flags, ctx| {
-            Ok(application(flags, ctx, boot, update, view)
+        move |flags, ctx| {
+            // The window thread reports its scale where nice-plug-iced syncs its own: at
+            // open and after each resize.
+            report_scale(&window_scale, &ctx);
+            let scale = Arc::clone(&window_scale);
+            let update_and_report = move |app: &mut PluginApp, message: EditorMessage| {
+                let resized = matches!(message, EditorMessage::WindowResized);
+                let task = update(app, message);
+                if resized {
+                    report_scale(&scale, &app.ctx);
+                }
+                task
+            };
+            Ok(application(flags, ctx, boot, update_and_report, view)
                 .settings(iced_settings())
                 .theme(theme)
                 .subscription(subscription)
                 .run())
         },
-    )
+    )?;
+    Some(ZoomEditor::new(inner, editor_state, scale))
+}
+
+/// The system scale baseview draws at, for the host thread's `size` and `adjust_size`.
+fn report_scale(scale: &WindowScale, ctx: &IcedNiceContext) {
+    scale.report(ctx.window_size().scale_factor, ctx.user_scale_factor());
 }
 
 #[derive(Debug, Clone)]
@@ -905,8 +927,9 @@ fn logical_window_size(ctx: &IcedNiceContext) -> (f32, f32) {
     (logical.width as f32, logical.height as f32)
 }
 
+/// Laid out at least 900 × 700; a smaller frame clips the right and bottom edges.
 fn view(app: &PluginApp) -> iced::Element<'_, EditorMessage> {
-    app.shared.view().map(EditorMessage::Ui)
+    AtLeast::new(app.shared.view().map(EditorMessage::Ui)).into()
 }
 
 fn theme(app: &PluginApp) -> Theme {
