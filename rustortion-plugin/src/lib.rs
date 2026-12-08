@@ -236,6 +236,8 @@ pub(crate) struct SharedState {
     tuner_enabled: AtomicBool,
     /// Bumped by each editor window, so a late drop of an old one leaves the new one's tuner alone.
     editor_generation: AtomicU64,
+    /// Set by the instance's first editor window (DEF-1: the fresh cab-off write happens once).
+    editor_opened: AtomicBool,
 }
 
 impl Default for SharedState {
@@ -266,6 +268,7 @@ impl Default for SharedState {
             stage_meters: StageMetersHandle::new(),
             tuner_enabled: AtomicBool::new(false),
             editor_generation: AtomicU64::new(0),
+            editor_opened: AtomicBool::new(false),
         }
     }
 }
@@ -487,6 +490,11 @@ impl SharedState {
         self.editor_generation
             .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1)
+    }
+
+    /// True for this instance's first editor window only.
+    pub(crate) fn first_editor_window(&self) -> bool {
+        !self.editor_opened.swap(true, Ordering::AcqRel)
     }
 
     /// The window of `generation` is gone: turn the tuner off unless a newer window owns it.
@@ -1110,7 +1118,9 @@ fn restore_state(
             .takes_fresh_pick(preset_idx)
             .then(|| shared.fresh_pick(preset_idx))
             .flatten();
-        let ir_source = if fresh.is_some() {
+        // Also every replay of an adopted pick (reactivation, editor first): a fresh slot
+        // never persists the pick's cabinet, so a later legacy load cannot inherit it (B8).
+        let ir_source = if fresh.is_some() || view.fresh {
             IrSource::Fresh
         } else {
             IrSource::Saved
@@ -1219,8 +1229,6 @@ fn load_preset_task(
     if !params.chain_state.clear_for_preset(generation, current) {
         return;
     }
-    // A host pick is a user pick (DEF-1 Q2); this task already runs off the audio thread.
-    shared.save_last_preset(&name);
     let sample_rate = f32::from_bits(shared.sample_rate.load(Ordering::Relaxed));
     let os_factor = shared.active_oversampling.load(Ordering::Relaxed);
     do_load_preset(
@@ -1239,6 +1247,8 @@ fn load_preset_task(
     // Its cabinet name is written now, so an open editor re-reads it too.
     params.chain_state.mark_changed();
     shared.notify_editor();
+    // A host pick is a user pick (DEF-1 Q2). Last, so the preset is heard before the fsync.
+    shared.save_last_preset(&name);
 }
 
 /// The `ApplyPitch` task. Drops a task queued for a replaced engine and skips a value
@@ -7779,11 +7789,41 @@ mod tests {
     /// B11, M2: activate first, then a pre-`ir_name` legacy state: rule 4 and its cabinet.
     #[test]
     fn a_legacy_state_after_a_fresh_activation_plays_the_legacy_mapping() {
-        let high_gain = factory_file("High Gain");
-        assert_ne!(high_gain.ir_name, factory_file("Bitey").ir_name);
         let file = UserJson::naming("def1-b11-legacy", "High Gain");
         let mut plugin = fresh_instance(&file);
         activate_at(&mut plugin, 512);
+        assert_legacy_blob_plays_bitey_and_its_cabinet(&mut plugin, &file);
+    }
+
+    /// rev1 B1: a second activation replays the pick (rule 2) without persisting its cabinet.
+    #[test]
+    fn a_legacy_state_after_a_second_fresh_activation_plays_its_own_cabinet() {
+        let file = UserJson::naming("def1-rev1-reactivate", "High Gain");
+        let mut plugin = fresh_instance(&file);
+        activate_at(&mut plugin, 512);
+        plugin.deactivate();
+        activate_at(&mut plugin, 512);
+        assert_legacy_blob_plays_bitey_and_its_cabinet(&mut plugin, &file);
+    }
+
+    /// rev1 B1: the editor opened first adopts the pick, so even the first activation is rule 2.
+    #[test]
+    fn a_legacy_state_after_an_editor_first_fresh_insert_plays_its_own_cabinet() {
+        let file = UserJson::naming("def1-rev1-editor-first", "High Gain");
+        let mut plugin = fresh_instance(&file);
+        let _app = editor_on(&plugin, &Arc::new(TestHost::default()));
+        activate_at(&mut plugin, 512);
+        assert_legacy_blob_plays_bitey_and_its_cabinet(&mut plugin, &file);
+    }
+
+    /// An activated fresh insert on High Gain: its cabinet is not persisted (B8), so a
+    /// pre-`ir_name` legacy blob loaded next plays Bitey with Bitey's cabinet (M2).
+    fn assert_legacy_blob_plays_bitey_and_its_cabinet(
+        plugin: &mut RustortionPlugin,
+        file: &UserJson,
+    ) {
+        let high_gain = factory_file("High Gain");
+        assert_ne!(high_gain.ir_name, factory_file("Bitey").ir_name);
         assert_eq!(
             current_id(&plugin.params),
             Some((PresetRef::factory("High Gain"), 0))
@@ -7791,17 +7831,17 @@ mod tests {
         assert_eq!(saved_ir(&plugin.params), None, "B8");
 
         let mut host = Host::new(512);
-        host.block(&mut plugin);
+        host.block(plugin);
         host.take_tasks();
         // No `ir_name` key: a state saved before it was persisted.
         host_load_state(&plugin.params, "null", None);
-        host.block(&mut plugin);
+        host.block(plugin);
         let tasks = host.take_tasks();
         assert!(
             matches!(tasks[..], [PluginTask::RestoreHostState]),
             "{tasks:?}"
         );
-        execute(&mut plugin, tasks);
+        execute(plugin, tasks);
         assert_eq!(
             current_id(&plugin.params),
             Some((PresetRef::factory("Bitey"), 0))
@@ -8130,6 +8170,153 @@ mod tests {
         plugin.deactivate();
         activate_at(&mut plugin, 512);
         assert!(!file.exists(), "user.json written without a pick");
+        plugin.deactivate();
+    }
+
+    /// rev1 B3: a refused capture (a stale editor) records nothing.
+    #[test]
+    fn a_refused_gui_capture_does_not_record_the_last_preset() {
+        let dir = folder_with_my_lead("def1-refused-capture");
+        let file = UserJson::new("def1-refused-capture-json");
+        let (mut plugin, _host) = folder_plugin_remembering(&dir, &file);
+        let gui = applying_host();
+        let (mut app, _guard) = folder_editor(&plugin, &gui);
+        // A change the editor has not seen: its capture is refused.
+        plugin.params.chain_state.mark_changed();
+        run_ui(&mut app, pick(PresetRef::user("My Lead")));
+        assert_eq!(
+            app.preset_handler.selected_ref(),
+            Some(&PresetRef::user("My Lead"))
+        );
+        assert_eq!(
+            current_id(&plugin.params).map(|(r, _)| r.name),
+            Some("Clean".to_owned())
+        );
+        assert!(!file.exists(), "a refused capture wrote user.json");
+        plugin.deactivate();
+    }
+
+    // rev1 B2: a fresh insert on a cab-off preset shows and plays the cab off.
+
+    /// The `ir_bypass` writes `host` queued, as normalised values.
+    fn ir_bypass_writes(plugin: &RustortionPlugin, host: &TestHost) -> Vec<f32> {
+        let ptr = plugin.params.ir_bypass.as_ptr();
+        host.queued
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _)| *p == ptr)
+            .map(|(_, v)| *v)
+            .collect()
+    }
+
+    #[test]
+    fn a_fresh_nam_starter_insert_turns_the_cab_off_once() {
+        let file = UserJson::new("def1-cab-off");
+        let mut plugin = fresh_instance(&file);
+        activate_at(&mut plugin, 512);
+        assert_eq!(current_id(&plugin.params), Some(nam_starter_at_0()));
+        // presets/NAM_Starter.json: `"ir_enabled": false`.
+        assert_eq!(factory_file("NAM Starter").ir_enabled, Some(false));
+        assert!(!plugin.params.ir_bypass.value());
+
+        let gui = TestHost::deferring();
+        let app = editor_on(&plugin, &gui);
+        let on = plugin.params.ir_bypass.preview_normalized(true);
+        assert_eq!(ir_bypass_writes(&plugin, &gui), [on]);
+        assert_eq!(writes(&gui), 1, "another param was written");
+        assert!(app.ir_cabinet_control.is_bypassed());
+        gui.flush();
+        assert!(plugin.params.ir_bypass.value());
+        drop(app);
+
+        // The user turns the cab back on; a later window leaves it on.
+        host_sets(&plugin.params.ir_bypass, false);
+        let again = TestHost::deferring();
+        let app = editor_on(&plugin, &again);
+        assert_eq!(writes(&again), 0);
+        assert!(!app.ir_cabinet_control.is_bypassed());
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn an_editor_opened_before_activation_turns_the_fresh_cab_off() {
+        let file = UserJson::new("def1-cab-off-editor-first");
+        let mut plugin = fresh_instance(&file);
+        let gui = TestHost::deferring();
+        let app = editor_on(&plugin, &gui);
+        assert_eq!(ir_bypass_writes(&plugin, &gui).len(), 1);
+        assert!(app.ir_cabinet_control.is_bypassed());
+        gui.flush();
+        activate_at(&mut plugin, 512);
+        assert!(plugin.params.ir_bypass.value());
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn a_legacy_nam_starter_restore_leaves_the_cab_switch_alone() {
+        let file = UserJson::new("def1-cab-legacy");
+        // Legacy index 9 is NAM Starter (LEGACY_FACTORY_ORDER).
+        let mut plugin = plugin_with_params(0, 9);
+        use_user_file(&plugin.shared, &file);
+        host_load_state(&plugin.params, "null", None);
+        activate_at(&mut plugin, 512);
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::factory("NAM Starter"), 9))
+        );
+        let gui = TestHost::deferring();
+        let app = editor_on(&plugin, &gui);
+        assert_eq!(writes(&gui), 0);
+        assert!(!app.ir_cabinet_control.is_bypassed());
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn a_reopened_fresh_nam_starter_insert_leaves_the_cab_switch_alone() {
+        let file = UserJson::new("def1-cab-reopen");
+        let mut plugin = fresh_instance(&file);
+        activate_at(&mut plugin, 512);
+        let fields = plugin.params.serialize_fields();
+        plugin.deactivate();
+
+        let mut reopened = fresh_instance(&file);
+        reopened.params.deserialize_fields(&fields);
+        activate_at(&mut reopened, 512);
+        assert_eq!(current_id(&reopened.params), Some(nam_starter_at_0()));
+        let gui = TestHost::deferring();
+        let _app = editor_on(&reopened, &gui);
+        assert_eq!(writes(&gui), 0, "a restored state is not a fresh insert");
+        reopened.deactivate();
+    }
+
+    #[test]
+    fn a_fresh_insert_on_a_preset_with_a_cab_leaves_the_switch_alone() {
+        let file = UserJson::naming("def1-cab-high-gain", "High Gain");
+        let mut plugin = fresh_instance(&file);
+        activate_at(&mut plugin, 512);
+        let gui = TestHost::deferring();
+        let app = editor_on(&plugin, &gui);
+        assert_eq!(writes(&gui), 0);
+        assert!(!app.ir_cabinet_control.is_bypassed());
+        plugin.deactivate();
+
+        // A cab-off preset that names a cabinet: the cabinet shows, the switch stays.
+        let dir = ScratchDir::new("def1-cab-named");
+        dir.write(
+            "Named",
+            &Preset {
+                ir_name: Some("a.wav".to_owned()),
+                ir_enabled: Some(false),
+                ..level_preset("Named", 0.5)
+            },
+        );
+        let file = UserJson::naming("def1-cab-named-json", "Named");
+        let mut plugin = fresh_folder_instance(&dir, &file);
+        activate_at(&mut plugin, 512);
+        let gui = TestHost::deferring();
+        let _app = editor_on(&plugin, &gui);
+        assert_eq!(writes(&gui), 0);
         plugin.deactivate();
     }
 }

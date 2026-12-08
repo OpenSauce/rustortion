@@ -733,7 +733,19 @@ pub fn startup(
 
     // Show the IR the engine is running. `set_available_irs` picked the first one.
     let preset_ir = shown.as_ref().and_then(|c| c.preset.ir_name.clone());
-    ir_cabinet.set_selected_ir(params.saved_ir_or(preset_ir));
+    let selected_ir = params.saved_ir_or(preset_ir);
+    let cab_off_preset = selected_ir.is_none()
+        && shown
+            .as_ref()
+            .is_some_and(|c| c.preset.ir_enabled == Some(false));
+    ir_cabinet.set_selected_ir(selected_ir);
+
+    // DEF-1: a fresh insert on a preset that ships with the cab off (NAM Starter) turns the
+    // switch off as a GUI pick does. First window only, so a cab turned back on stays on.
+    if shared_state.first_editor_window() && view.fresh && cab_off_preset && !ir_bypassed {
+        backend.set_ir_bypass(true);
+        ir_cabinet.set_bypassed(true);
+    }
 
     // Until the folder is read: the embedded list, read-only, plus the shown preset if it
     // is not among them, so the right name shows from the first frame.
