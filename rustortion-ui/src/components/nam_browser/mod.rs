@@ -13,22 +13,73 @@ mod view;
 pub use pane::{ADD_HINT, STAGE_SCROLL_ID, WORD_HINT, add_hint, word_hint};
 pub use view::{FILTER_ID, NamViewContext};
 
-#[derive(Debug, Default)]
-pub struct NamBrowser {
+/// What the left list shows (LS-1). The window's, never stored; starts on Models (LS-2).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ListMode {
+    #[default]
+    Models,
+    Irs,
+}
+
+/// One list mode's own filter text and open folders (LS-2).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ListState {
     filter: String,
     open_folders: HashSet<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct NamBrowser {
+    mode: ListMode,
+    models: ListState,
+    irs: ListState,
     focus: Option<usize>,
 }
 
 impl NamBrowser {
-    pub fn set_filter(&mut self, filter: String) {
-        self.filter = filter;
+    pub const fn mode(&self) -> ListMode {
+        self.mode
     }
 
-    /// Opens a closed folder, closes an open one.
+    pub const fn set_mode(&mut self, mode: ListMode) {
+        self.mode = mode;
+    }
+
+    const fn list(&self) -> &ListState {
+        match self.mode {
+            ListMode::Models => &self.models,
+            ListMode::Irs => &self.irs,
+        }
+    }
+
+    const fn list_mut(&mut self) -> &mut ListState {
+        match self.mode {
+            ListMode::Models => &mut self.models,
+            ListMode::Irs => &mut self.irs,
+        }
+    }
+
+    /// The open mode's filter text.
+    pub fn filter(&self) -> &str {
+        &self.list().filter
+    }
+
+    /// Sets the open mode's filter.
+    pub fn set_filter(&mut self, filter: String) {
+        self.list_mut().filter = filter;
+    }
+
+    /// Whether the open mode's list has `path` opened by hand.
+    #[cfg(test)]
+    pub fn folder_open(&self, path: &str) -> bool {
+        self.list().open_folders.contains(path)
+    }
+
+    /// Opens a closed folder of the open mode's list, closes an open one.
     pub fn toggle_folder(&mut self, path: String) {
-        if !self.open_folders.remove(&path) {
-            self.open_folders.insert(path);
+        let open = &mut self.list_mut().open_folders;
+        if !open.remove(&path) {
+            open.insert(path);
         }
     }
 
@@ -92,8 +143,47 @@ mod tests {
         browser.toggle_folder("Pack".into());
         browser.toggle_folder("Pack".into());
         assert!(
-            browser.open_folders.is_empty(),
+            browser.models.open_folders.is_empty(),
             "toggling twice closes it again"
         );
+    }
+
+    #[test]
+    fn the_list_starts_on_models() {
+        assert_eq!(NamBrowser::default().mode(), ListMode::Models);
+    }
+
+    #[test]
+    fn each_mode_keeps_its_own_filter_and_open_folders() {
+        let mut browser = NamBrowser::default();
+        browser.set_filter("plexi".into());
+        browser.toggle_folder("Scene Amps".into());
+
+        browser.set_mode(ListMode::Irs);
+        assert_eq!(browser.filter(), "", "IRs start with no filter");
+        browser.set_filter("v30".into());
+        browser.toggle_folder("Jesterdyne".into());
+
+        browser.set_mode(ListMode::Models);
+        assert_eq!(browser.filter(), "plexi");
+        assert_eq!(
+            browser.models,
+            ListState {
+                filter: "plexi".into(),
+                open_folders: HashSet::from(["Scene Amps".to_owned()]),
+            },
+            "the IRs edits left Models alone"
+        );
+
+        browser.set_mode(ListMode::Irs);
+        assert_eq!(browser.filter(), "v30");
+        assert_eq!(
+            browser.irs.open_folders,
+            HashSet::from(["Jesterdyne".to_owned()])
+        );
+        // Closing in IRs mode leaves the Models folder open.
+        browser.toggle_folder("Jesterdyne".into());
+        assert!(browser.irs.open_folders.is_empty());
+        assert!(browser.models.open_folders.contains("Scene Amps"));
     }
 }

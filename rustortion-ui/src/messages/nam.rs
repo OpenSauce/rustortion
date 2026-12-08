@@ -1,8 +1,11 @@
+use crate::components::nam_browser::ListMode;
+
 /// Messages from the NAM tab.
 #[derive(Debug, Clone)]
 pub enum NamTabMessage {
+    /// The open list mode's filter text.
     FilterChanged(String),
-    /// Folder path, as in `ListRow::Folder::path`.
+    /// Folder path in the open list mode, as in `ListRow::Folder::path`.
     FolderToggled(String),
     /// Registry key of the model that was clicked.
     ModelClicked(String),
@@ -12,6 +15,8 @@ pub enum NamTabMessage {
     OpenStage(usize),
     /// `+ NAM`: an empty NAM stage after the selected one, then selected (SW-7).
     AddStage,
+    /// A part of the `Models | IRs` switch (LS-1).
+    ListModeChosen(ListMode),
     Rescan,
     OpenFolder,
 }

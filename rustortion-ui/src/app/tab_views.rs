@@ -264,6 +264,8 @@ impl<B: ParamBackend> SharedApp<B> {
             ir_selected: self.ir_cabinet_control.get_selected_ir().is_some(),
             open_settings: self.open_settings_message(),
             host_owns_rate: !self.backend.capabilities().has_settings_dialog,
+            irs: self.ir_cabinet_control.available_irs(),
+            selected_ir: self.ir_cabinet_control.get_selected_ir(),
         };
         view_tab_panel(on_list_edge(self.nam_browser.view(&ctx)))
     }
