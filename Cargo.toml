@@ -8,6 +8,16 @@ members = [
 ]
 resolver = "3"
 
+# iced_baseview 0.6.0 (under nice-plug-iced 0.5) with three fixes, from the `sauceeq/0.6.0` branch of
+# the OpenSauce fork, pinned to the commit SauceEQ uses. Rustortion needs PATCHES.md #2: a new UI zoom
+# is drawn at once. 0.6.0 rebuilds the viewport only when the window really resizes, so a host that
+# refuses or swallows the zoom's resize leaves the editor drawn at the old zoom with clicks mapped at
+# the new one. #1 (repaint on damage) and #3 (each queued event keeps its own cursor) come with it.
+# Every change is listed in that branch's PATCHES.md. Keep the rev in step with SauceEQ. Drop this
+# once upstream rebuilds the viewport on a zoom change.
+[patch.crates-io]
+iced_baseview = { git = "https://github.com/OpenSauce/iced_baseview", rev = "fd244d4b5d9ed0a039f6f8b5414bc9b550ec228e" }
+
 [profile.dev]
 opt-level = 1
 
