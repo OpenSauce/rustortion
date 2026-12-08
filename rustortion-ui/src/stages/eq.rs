@@ -7,7 +7,7 @@ use crate::components::widgets::common::{
 use crate::messages::Message;
 use crate::tr;
 
-use super::{ParamUpdate, StageMessage};
+use super::{tip_for, ParamUpdate, StageMessage, Tip};
 
 const BAND_NAMES: [&str; 16] = [
     "band_0", "band_1", "band_2", "band_3",
@@ -32,6 +32,17 @@ pub const SLIDERS: [SliderSpec; NUM_BANDS] = {
     let mut band = 0;
     while band < NUM_BANDS {
         out[band] = SliderSpec::new(BAND_FIELDS[band], MIN_GAIN_DB, MAX_GAIN_DB, EqConfig::DEFAULT.gains[band], 0.1);
+        band += 1;
+    }
+    out
+};
+
+/// Each fader's tooltip, on its band name: one sentence for every band.
+pub const TIPS: [(&str, Tip); NUM_BANDS] = {
+    let mut out: [(&str, Tip); NUM_BANDS] = [("", |t| t.tip_eq_band); NUM_BANDS];
+    let mut band = 0;
+    while band < NUM_BANDS {
+        out[band].0 = BAND_FIELDS[band];
         band += 1;
     }
     out
@@ -96,6 +107,7 @@ pub fn view(
             fader_bank(BAND_FREQS.iter().zip(SLIDERS).enumerate().map(|(band, (&freq, spec))| {
                 labeled_vertical_slider(
                     format_freq(freq),
+                    tip_for(&TIPS, spec),
                     spec,
                     cfg.gains[band],
                     move |v| {
@@ -107,4 +119,12 @@ pub fn view(
             }))
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_slider_has_a_label_tooltip() {
+        crate::stages::assert_tips_cover(&super::SLIDERS, &super::TIPS);
+    }
 }

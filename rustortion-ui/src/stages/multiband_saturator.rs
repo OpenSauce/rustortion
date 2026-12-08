@@ -2,12 +2,12 @@ use iced::widget::column;
 use iced::Element;
 
 use rustortion_core::amp::stages::multiband_saturator::MultibandSaturatorConfig;
-use crate::components::widgets::common::{labeled_slider, stage_card, sub_head, SliderSpec, StageViewState};
+use crate::components::widgets::common::{labeled_slider_tip, stage_card, sub_head, SliderSpec, StageViewState};
 use crate::messages::Message;
 use crate::theme::{ROW_GAP, SPACE_S};
 use crate::tr;
 
-use super::{ParamUpdate, StageMessage};
+use super::{tip_for, ParamUpdate, StageMessage, Tip};
 
 /// S-10: 6 px more than the row gap above each sub-head after the first (72 px head to head).
 const GROUP_GAP: f32 = ROW_GAP + SPACE_S;
@@ -67,6 +67,17 @@ const MID: [SliderSpec; 2] = [band_drive("/mid_drive", D.mid_drive), band_level(
 const HIGH: [SliderSpec; 2] = [band_drive("/high_drive", D.high_drive), band_level("/high_level", D.high_level)];
 /// Every slider the card draws.
 pub const SLIDERS: [SliderSpec; 8] = [LOW_FREQ, HIGH_FREQ, LOW[0], LOW[1], MID[0], MID[1], HIGH[0], HIGH[1]];
+/// Each slider's label tooltip, by field; the three bands share Drive's and Level's.
+pub const TIPS: [(&str, Tip); 8] = [
+    (LOW_FREQ.field, |t| t.tip_multiband_saturator_low_freq),
+    (HIGH_FREQ.field, |t| t.tip_multiband_saturator_high_freq),
+    (LOW[0].field, |t| t.tip_multiband_saturator_drive),
+    (LOW[1].field, |t| t.tip_multiband_saturator_level),
+    (MID[0].field, |t| t.tip_multiband_saturator_drive),
+    (MID[1].field, |t| t.tip_multiband_saturator_level),
+    (HIGH[0].field, |t| t.tip_multiband_saturator_drive),
+    (HIGH[1].field, |t| t.tip_multiband_saturator_level),
+];
 
 /// Drive (0–100 %) and Level (0–2) of one band, on the band's `[drive, level]` specs.
 fn band_rows<'a>(
@@ -77,15 +88,17 @@ fn band_rows<'a>(
     on_level: impl Fn(f32) -> Message + 'a,
 ) -> [Element<'a, Message>; 2] {
     [
-        labeled_slider(
+        labeled_slider_tip(
             tr!(drive),
+            tip_for(&TIPS, drive_spec),
             drive_spec,
             drive,
             on_drive,
             |v| format!("{:.0}%", v * 100.0),
         ),
-        labeled_slider(
+        labeled_slider_tip(
             tr!(level),
+            tip_for(&TIPS, level_spec),
             level_spec,
             level,
             on_level,
@@ -109,15 +122,17 @@ pub fn view(
             let crossover = group(
                 tr!(crossover),
                 [
-                    labeled_slider(
+                    labeled_slider_tip(
                         tr!(low_freq),
+                        tip_for(&TIPS, LOW_FREQ),
                         LOW_FREQ,
                         cfg.low_freq,
                         move |v| msg(idx, M::LowFreqChanged(v)),
                         |v| format!("{v:.0} {}", tr!(hz)),
                     ),
-                    labeled_slider(
+                    labeled_slider_tip(
                         tr!(high_freq),
+                        tip_for(&TIPS, HIGH_FREQ),
                         HIGH_FREQ,
                         cfg.high_freq,
                         move |v| msg(idx, M::HighFreqChanged(v)),
@@ -159,4 +174,12 @@ pub fn view(
             column![crossover, low, mid, high].spacing(GROUP_GAP).into()
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_slider_has_a_label_tooltip() {
+        crate::stages::assert_tips_cover(&super::SLIDERS, &super::TIPS);
+    }
 }

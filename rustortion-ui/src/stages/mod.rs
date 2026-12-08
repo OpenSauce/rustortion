@@ -1,5 +1,6 @@
 pub use rustortion_core::preset::stage_config::{StageCategory, StageConfig, StageType};
 
+use crate::components::widgets::common::SliderSpec;
 use crate::messages::Message;
 use iced::Element;
 
@@ -10,6 +11,31 @@ pub enum ParamUpdate {
     Changed(&'static str, f32),
     /// A non-float parameter changed -- rebuild this stage only.
     NeedsStageRebuild,
+}
+
+/// A label tooltip, read off the current language's translations (TT-2a).
+pub type Tip = fn(&crate::i18n::Translations) -> &'static str;
+
+/// The tooltip `tips` gives `spec`'s field, in the current language.
+pub fn tip_for(tips: &[(&str, Tip)], spec: SliderSpec) -> Option<&'static str> {
+    tips.iter()
+        .find(|(field, _)| *field == spec.field)
+        .map(|(_, get)| get(crate::i18n::translations()))
+}
+
+/// Panics unless every slider in `sliders` has exactly one tooltip in `tips`, and `tips` names
+/// no other field.
+#[cfg(test)]
+pub fn assert_tips_cover(sliders: &[SliderSpec], tips: &[(&str, Tip)]) {
+    for s in sliders {
+        let n = tips.iter().filter(|(field, _)| *field == s.field).count();
+        assert_eq!(n, 1, "{} has {n} tooltips", s.field);
+    }
+    assert_eq!(
+        tips.len(),
+        sliders.len(),
+        "a tooltip names a field with no slider"
+    );
 }
 
 macro_rules! gui_stage_registry {
@@ -71,7 +97,6 @@ gui_stage_registry! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::components::widgets::common::SliderSpec;
     use serde_json::Value;
     use std::collections::BTreeSet;
 
@@ -90,6 +115,31 @@ mod tests {
             StageType::Reverb => &reverb::SLIDERS,
             StageType::Eq => &eq::SLIDERS,
             StageType::Tremolo => &tremolo::SLIDERS,
+        }
+    }
+
+    /// Each stage's label tooltips; exhaustive, so a new stage has to give its own.
+    const fn tips(kind: StageType) -> &'static [(&'static str, Tip)] {
+        match kind {
+            StageType::Preamp => &preamp::TIPS,
+            StageType::Compressor => &compressor::TIPS,
+            StageType::ToneStack => &tonestack::TIPS,
+            StageType::PowerAmp => &poweramp::TIPS,
+            StageType::Level => &level::TIPS,
+            StageType::NoiseGate => &noise_gate::TIPS,
+            StageType::MultibandSaturator => &multiband_saturator::TIPS,
+            StageType::Nam => &nam::TIPS,
+            StageType::Delay => &delay::TIPS,
+            StageType::Reverb => &reverb::TIPS,
+            StageType::Eq => &eq::TIPS,
+            StageType::Tremolo => &tremolo::TIPS,
+        }
+    }
+
+    #[test]
+    fn every_stage_slider_has_a_label_tooltip() {
+        for &kind in StageType::ALL {
+            assert_tips_cover(sliders(kind), tips(kind));
         }
     }
 

@@ -1,15 +1,14 @@
 use iced::widget::text::Wrapping;
-use iced::widget::{checkbox, column};
+use iced::widget::{checkbox, column, tooltip};
 use iced::Element;
 
 use rustortion_core::amp::stages::noise_gate::{NoiseGateConfig, MUTE_DB};
-use crate::components::status_slot::HintKey;
-use crate::components::widgets::common::{hint, labeled_row, labeled_slider, stage_card, SliderSpec, StageViewState, SPACING_TIGHT};
+use crate::components::widgets::common::{labeled_row, labeled_slider_tip, tip, stage_card, SliderSpec, StageViewState, SPACING_TIGHT};
 use crate::messages::Message;
 use crate::theme::{self, ROW_HEIGHT};
 use crate::tr;
 
-use super::{ParamUpdate, StageMessage};
+use super::{tip_for, ParamUpdate, StageMessage, Tip};
 
 // --- Message ---
 
@@ -51,6 +50,14 @@ const HOLD: SliderSpec = SliderSpec::new("/hold_ms", 0.0, 500.0, D.hold_ms, 1.0)
 const RELEASE: SliderSpec = SliderSpec::new("/release_ms", 1.0, 2000.0, D.release_ms, 1.0);
 /// Every slider the card draws.
 pub const SLIDERS: [SliderSpec; 5] = [THRESHOLD, RANGE, ATTACK, HOLD, RELEASE];
+/// Each slider's label tooltip, by field.
+pub const TIPS: [(&str, Tip); 5] = [
+    (THRESHOLD.field, |t| t.tip_noise_gate_threshold),
+    (RANGE.field, |t| t.tip_noise_gate_range),
+    (ATTACK.field, |t| t.tip_noise_gate_attack),
+    (HOLD.field, |t| t.tip_noise_gate_hold),
+    (RELEASE.field, |t| t.tip_noise_gate_release),
+];
 
 /// Range readout: the mute label at the bottom stop, else whole dB (never "-0 dB").
 fn range_label(v: f32, mute: &str, db: &str) -> String {
@@ -62,7 +69,7 @@ fn range_label(v: f32, mute: &str, db: &str) -> String {
 }
 
 /// The Key row under Threshold (product.md: outside "More"): an empty label cell, then the box at
-/// the slider's left edge. Its hint says what keying does to Threshold.
+/// the slider's left edge. The box has no label cell, so its tooltip explains keying (TT-2a).
 fn key_row<'a>(idx: usize, keyed: bool) -> Element<'a, Message> {
     let toggle = checkbox(keyed)
         .label(tr!(gate_key_from_input))
@@ -74,7 +81,7 @@ fn key_row<'a>(idx: usize, keyed: bool) -> Element<'a, Message> {
         .style(theme::checkbox);
     labeled_row(
         "",
-        hint(toggle, HintKey::Indexed("gate_key_from_input", idx), tr!(hint_gate_key_from_input)),
+        tip(toggle, tr!(tip_noise_gate_key_from_input), tooltip::Position::Top),
     )
     .height(ROW_HEIGHT)
     .into()
@@ -91,8 +98,9 @@ pub fn view(
         state,
         || {
             column![
-                labeled_slider(
+                labeled_slider_tip(
                     tr!(threshold),
+                    tip_for(&TIPS, THRESHOLD),
                     THRESHOLD,
                     cfg.threshold_db,
                     move |v| Message::Stage(
@@ -102,8 +110,9 @@ pub fn view(
                     |v| format!("{v:.1} {}", tr!(db)),
                 ),
                 key_row(idx, cfg.key_from_input),
-                labeled_slider(
+                labeled_slider_tip(
                     tr!(range),
+                    tip_for(&TIPS, RANGE),
                     RANGE,
                     cfg.range_db,
                     move |v| Message::Stage(
@@ -112,8 +121,9 @@ pub fn view(
                     ),
                     |v| range_label(v, tr!(gate_mute), tr!(db)),
                 ),
-                labeled_slider(
+                labeled_slider_tip(
                     tr!(attack),
+                    tip_for(&TIPS, ATTACK),
                     ATTACK,
                     cfg.attack_ms,
                     move |v| Message::Stage(
@@ -122,8 +132,9 @@ pub fn view(
                     ),
                     |v| format!("{v:.1} {}", tr!(ms)),
                 ),
-                labeled_slider(
+                labeled_slider_tip(
                     tr!(hold),
+                    tip_for(&TIPS, HOLD),
                     HOLD,
                     cfg.hold_ms,
                     move |v| Message::Stage(
@@ -132,8 +143,9 @@ pub fn view(
                     ),
                     |v| format!("{v:.0} {}", tr!(ms)),
                 ),
-                labeled_slider(
+                labeled_slider_tip(
                     tr!(release),
+                    tip_for(&TIPS, RELEASE),
                     RELEASE,
                     cfg.release_ms,
                     move |v| Message::Stage(
@@ -153,6 +165,11 @@ pub fn view(
 mod tests {
     use super::*;
     use crate::i18n::{EN, ZH_CN};
+
+    #[test]
+    fn every_slider_has_a_label_tooltip() {
+        crate::stages::assert_tips_cover(&super::SLIDERS, &super::TIPS);
+    }
 
     #[test]
     fn range_slider_spans_mute_to_zero_and_defaults_to_mute() {
@@ -204,7 +221,14 @@ mod tests {
     fn key_keys_are_translated() {
         assert_eq!(EN.gate_key_from_input, "Key from input");
         assert_eq!(ZH_CN.gate_key_from_input, "从输入检测");
-        assert_eq!(EN.hint_gate_key_from_input, "Threshold is measured on the dry input");
-        assert_eq!(ZH_CN.hint_gate_key_from_input, "阈值按干输入信号测量");
+        assert_eq!(
+            EN.tip_noise_gate_key_from_input,
+            "The gate listens to your guitar as it enters the chain, not to the signal at this point. \
+             Use it when a boost or NAM stage before the gate changes the level."
+        );
+        assert_eq!(
+            ZH_CN.tip_noise_gate_key_from_input,
+            "门限检测的是进入效果链时的吉他信号，而不是此处的信号。当噪声门之前的增益或 NAM 模块改变了电平时使用。"
+        );
     }
 }

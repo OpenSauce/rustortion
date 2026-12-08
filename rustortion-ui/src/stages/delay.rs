@@ -2,11 +2,11 @@ use iced::widget::column;
 use iced::Element;
 
 use rustortion_core::amp::stages::delay::DelayConfig;
-use crate::components::widgets::common::{labeled_slider, stage_card, SliderSpec, StageViewState, SPACING_TIGHT};
+use crate::components::widgets::common::{labeled_slider_tip, stage_card, SliderSpec, StageViewState, SPACING_TIGHT};
 use crate::messages::Message;
 use crate::tr;
 
-use super::{ParamUpdate, StageMessage};
+use super::{tip_for, ParamUpdate, StageMessage, Tip};
 
 // --- Message ---
 
@@ -35,6 +35,12 @@ const FEEDBACK: SliderSpec = SliderSpec::new("/feedback", 0.0, 0.95, D.feedback,
 const MIX: SliderSpec = SliderSpec::new("/mix", 0.0, 1.0, D.mix, 0.01);
 /// Every slider the card draws.
 pub const SLIDERS: [SliderSpec; 3] = [DELAY, FEEDBACK, MIX];
+/// Each slider's label tooltip, by field.
+pub const TIPS: [(&str, Tip); 3] = [
+    (DELAY.field, |t| t.tip_delay_time),
+    (FEEDBACK.field, |t| t.tip_delay_feedback),
+    (MIX.field, |t| t.tip_delay_mix),
+];
 
 pub fn view(
     idx: usize,
@@ -47,8 +53,9 @@ pub fn view(
         state,
         || {
             column![
-                labeled_slider(
+                labeled_slider_tip(
                     tr!(delay_time),
+                    tip_for(&TIPS, DELAY),
                     DELAY,
                     cfg.delay_ms,
                     move |v| Message::Stage(
@@ -57,8 +64,9 @@ pub fn view(
                     ),
                     |v| format!("{v:.0} {}", tr!(ms)),
                 ),
-                labeled_slider(
+                labeled_slider_tip(
                     tr!(feedback),
+                    tip_for(&TIPS, FEEDBACK),
                     FEEDBACK,
                     cfg.feedback,
                     move |v| Message::Stage(
@@ -67,8 +75,9 @@ pub fn view(
                     ),
                     |v| format!("{v:.2}"),
                 ),
-                labeled_slider(
+                labeled_slider_tip(
                     tr!(dry_wet),
+                    tip_for(&TIPS, MIX),
                     MIX,
                     cfg.mix,
                     move |v| Message::Stage(
@@ -82,4 +91,12 @@ pub fn view(
             .into()
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_slider_has_a_label_tooltip() {
+        crate::stages::assert_tips_cover(&super::SLIDERS, &super::TIPS);
+    }
 }

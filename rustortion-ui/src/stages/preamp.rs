@@ -4,12 +4,12 @@ use iced::Element;
 use rustortion_core::amp::stages::clipper::ClipperType;
 use rustortion_core::amp::stages::preamp::PreampConfig;
 use crate::components::widgets::common::{
-    labeled_picker, labeled_slider, stage_card, SliderSpec, StageViewState, SPACING_TIGHT,
+    labeled_picker_tip, labeled_slider_tip, stage_card, SliderSpec, StageViewState, SPACING_TIGHT,
 };
 use crate::messages::Message;
 use crate::tr;
 
-use super::{ParamUpdate, StageMessage};
+use super::{tip_for, ParamUpdate, StageMessage, Tip};
 
 // --- Message ---
 
@@ -46,6 +46,11 @@ const GAIN: SliderSpec = SliderSpec::new("/gain", 0.0, 10.0, D.gain, 0.1);
 const BIAS: SliderSpec = SliderSpec::new("/bias", -1.0, 1.0, D.bias, 0.1);
 /// Every slider the card draws.
 pub const SLIDERS: [SliderSpec; 2] = [GAIN, BIAS];
+/// Each slider's label tooltip, by field.
+pub const TIPS: [(&str, Tip); 2] = [
+    (GAIN.field, |t| t.tip_preamp_gain),
+    (BIAS.field, |t| t.tip_preamp_bias),
+];
 
 pub fn view(
     idx: usize,
@@ -54,18 +59,20 @@ pub fn view(
 ) -> Element<'_, Message> {
     stage_card(tr!(stage_preamp), idx, state, || {
         column![
-            labeled_picker(tr!(clipper), CLIPPER_TYPES, Some(cfg.clipper_type), move |t| {
+            labeled_picker_tip(tr!(clipper), Some(tr!(tip_preamp_clipper)), CLIPPER_TYPES, Some(cfg.clipper_type), move |t| {
                 Message::Stage(idx, StageMessage::Preamp(PreampMessage::ClipperChanged(t)))
             }),
-            labeled_slider(
+            labeled_slider_tip(
                 tr!(gain),
+                tip_for(&TIPS, GAIN),
                 GAIN,
                 cfg.gain,
                 move |v| Message::Stage(idx, StageMessage::Preamp(PreampMessage::GainChanged(v))),
                 |v| format!("{v:.1}"),
             ),
-            labeled_slider(
+            labeled_slider_tip(
                 tr!(bias),
+                tip_for(&TIPS, BIAS),
                 BIAS,
                 cfg.bias,
                 move |v| Message::Stage(idx, StageMessage::Preamp(PreampMessage::BiasChanged(v))),
@@ -75,4 +82,12 @@ pub fn view(
         .spacing(SPACING_TIGHT)
         .into()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_slider_has_a_label_tooltip() {
+        crate::stages::assert_tips_cover(&super::SLIDERS, &super::TIPS);
+    }
 }
