@@ -286,9 +286,13 @@ impl HostRoute {
     /// The host sized the window to `size`: whether that is the floor ask's echo, which ends the
     /// flight. SEQ `floor_echo`, `:428-440`.
     fn floor_echo(&self, size: NativeSize<u32>) -> bool {
-        self.floor
-            .compare_exchange(packed(size), 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+        // 0 means no flight, so a 0×0 size is never the echo (review M1).
+        let size = packed(size);
+        size != 0
+            && self
+                .floor
+                .compare_exchange(size, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
     }
 
     /// Posts `floor` through `link` with the flight set first (`resize_hint` answers not
@@ -1611,6 +1615,18 @@ mod tests {
             h.baseview_asks(SAVED).unwrap();
             assert_eq!(h.asked(), [SAVED, SAVED], "{api:?}: never guarded");
             assert_eq!(h.editor.resize_hint(), FAKE_HINT);
+        }
+    }
+
+    /// Review M1: with no floor in flight a host `set_size(0×0)` is no floor echo; it reaches the
+    /// inner window in any host.
+    #[test]
+    fn a_zero_size_from_the_host_is_never_taken_for_the_floor_echo() {
+        for ardour in [false, true] {
+            let h = Hosted::new(ardour, PluginApi::Vst3, false, MIN);
+            h.handle().set_size(px(0, 0), h.window()).unwrap();
+            assert_eq!(h.editor.inner.0.count("set_size"), 1, "ardour: {ardour}");
+            assert_eq!(*h.editor.inner.0.set_size.lock().unwrap(), Some(px(0, 0)));
         }
     }
 
