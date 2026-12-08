@@ -1,5 +1,7 @@
-//! The per-user `user.json` (`<config_dir>/rustortion/user.json`), shared by the standalone and
-//! the plugin. Holds the language; written only on a pick or the standalone's one-time migration.
+//! The per-user `user.json` (`<config_dir>/rustortion/user.json`), shared by both hosts.
+//!
+//! Holds the language and the last preset a user picked; written only on a pick or the
+//! standalone's one-time migration.
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -18,6 +20,9 @@ use crate::i18n::Language;
 
 pub const FILE_NAME: &str = "user.json";
 const LANGUAGE_KEY: &str = "language";
+const LAST_PRESET_KEY: &str = "last_preset";
+/// What a fresh start opens when `last_preset` is unset or no longer resolves (DEF-1).
+pub const DEFAULT_PRESET: &str = "NAM Starter";
 
 /// Serialises read-modify-write in this binary; other binaries and processes: last writer wins.
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
@@ -88,16 +93,52 @@ pub fn load_language_from(path: &Path) -> Result<Option<Language>, Error> {
 /// Sets `language`, keeping every other key. A corrupt file is copied to
 /// `<name>.corrupt-<unix-secs>` first, and left untouched if that copy fails.
 pub fn save_language_to(path: &Path, language: Language) -> Result<(), Error> {
-    let secs = SystemTime::now()
+    write_language(path, language, now_secs())
+}
+
+/// [`load_last_preset_from`] on [`user_file`]; no config dir reads as no file.
+pub fn load_last_preset() -> Result<Option<String>, Error> {
+    user_file().map_or(Ok(None), |path| load_last_preset_from(&path))
+}
+
+/// The `last_preset` name. Reads only that key, so a bad `language` does not hide it; only an
+/// unreadable or non-object file is an error. Never writes.
+pub fn load_last_preset_from(path: &Path) -> Result<Option<String>, Error> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::Read(path.to_owned(), e)),
+    };
+    let map = parse_object(path, &bytes)?;
+    Ok(map
+        .get(LAST_PRESET_KEY)
+        .and_then(Value::as_str)
+        .map(str::to_owned))
+}
+
+/// Sets `last_preset` as [`save_language_to`] sets `language`.
+pub fn save_last_preset_to(path: &Path, name: &str) -> Result<(), Error> {
+    write_key(path, LAST_PRESET_KEY, Value::from(name), now_secs())
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    write_language(path, language, secs)
+        .map_or(0, |d| d.as_secs())
 }
 
 fn write_language(path: &Path, language: Language, secs: u64) -> Result<(), Error> {
+    let value = serde_json::to_value(language)
+        .map_err(|e| Error::Write(path.to_owned(), io::Error::other(e)))?;
+    write_key(path, LANGUAGE_KEY, value, secs)
+}
+
+/// Read-modify-write of one key; an unchanged value writes nothing.
+fn write_key(path: &Path, key: &str, value: Value, secs: u64) -> Result<(), Error> {
     let _guard = WRITE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let mut map = match fs::read(path) {
         Ok(bytes) => match parse_object(path, &bytes) {
+            Ok(map) if map.get(key) == Some(&value) => return Ok(()),
             Ok(map) => map,
             Err(e) => {
                 let backup = backup_corrupt(path, secs)?;
@@ -108,9 +149,7 @@ fn write_language(path: &Path, language: Language, secs: u64) -> Result<(), Erro
         Err(e) if e.kind() == io::ErrorKind::NotFound => Map::new(),
         Err(e) => return Err(Error::Read(path.to_owned(), e)),
     };
-    let value = serde_json::to_value(language)
-        .map_err(|e| Error::Write(path.to_owned(), io::Error::other(e)))?;
-    map.insert(LANGUAGE_KEY.to_owned(), value);
+    map.insert(key.to_owned(), value);
     let json = serde_json::to_vec_pretty(&Value::Object(map))
         .map_err(|e| Error::Write(path.to_owned(), io::Error::other(e)))?;
     replace(path, &json).map_err(|e| Error::Write(path.to_owned(), e))
@@ -388,6 +427,139 @@ mod tests {
         let n = name(main, 7).into_string().unwrap();
         assert!(n.starts_with("user.json.tmp-42-"), "{n}");
         assert!(n.ends_with("-7"), "{n}");
+    }
+
+    // -- last_preset (DEF-1) -----------------------------------------------------------------
+
+    #[test]
+    fn last_preset_round_trips_and_keeps_the_other_keys() {
+        let dir = TempDir::new();
+        let path = dir.path().join(FILE_NAME);
+        fs::write(&path, br#"{"language":"zh-CN","future":{"a":[1,2]}}"#).unwrap();
+        save_last_preset_to(&path, "Crunch").unwrap();
+        assert_eq!(
+            json_at(&path),
+            serde_json::json!({ "language": "zh-CN", "future": { "a": [1, 2] }, "last_preset": "Crunch" })
+        );
+        assert_eq!(
+            load_last_preset_from(&path).unwrap().as_deref(),
+            Some("Crunch")
+        );
+        assert_eq!(load_language_from(&path).unwrap(), Some(Language::ZhCn));
+        assert_eq!(names_in(dir.path()), [FILE_NAME], "no temp left");
+    }
+
+    #[test]
+    fn a_language_write_keeps_last_preset() {
+        let dir = TempDir::new();
+        let path = dir.path().join(FILE_NAME);
+        save_last_preset_to(&path, "Bitey").unwrap();
+        save_language_to(&path, Language::English).unwrap();
+        assert_eq!(
+            json_at(&path),
+            serde_json::json!({ "last_preset": "Bitey", "language": "English" })
+        );
+    }
+
+    #[test]
+    fn a_missing_file_or_key_reads_as_no_last_preset() {
+        let dir = TempDir::new();
+        let path = dir.path().join(FILE_NAME);
+        assert!(matches!(load_last_preset_from(&path), Ok(None)));
+        assert!(names_in(dir.path()).is_empty(), "a read writes nothing");
+        fs::write(&path, br#"{"language":"zh-CN"}"#).unwrap();
+        assert!(matches!(load_last_preset_from(&path), Ok(None)));
+        fs::write(&path, br#"{"last_preset":3}"#).unwrap();
+        assert!(
+            matches!(load_last_preset_from(&path), Ok(None)),
+            "not a name"
+        );
+    }
+
+    #[test]
+    fn a_bad_language_does_not_hide_last_preset() {
+        let dir = TempDir::new();
+        let path = dir.path().join(FILE_NAME);
+        fs::write(&path, br#"{"language":"Klingon","last_preset":"Djent"}"#).unwrap();
+        assert!(load_language_from(&path).is_err());
+        assert_eq!(
+            load_last_preset_from(&path).unwrap().as_deref(),
+            Some("Djent")
+        );
+    }
+
+    #[test]
+    fn a_non_object_file_is_an_error_for_last_preset() {
+        let dir = TempDir::new();
+        let path = dir.path().join(FILE_NAME);
+        for bad in [&b"not json"[..], b"[\"Crunch\"]", b"\"Crunch\""] {
+            fs::write(&path, bad).unwrap();
+            assert!(
+                matches!(load_last_preset_from(&path), Err(Error::Invalid(..))),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
+
+    #[test]
+    fn a_non_object_file_is_backed_up_on_a_last_preset_write() {
+        let dir = TempDir::new();
+        let path = dir.path().join(FILE_NAME);
+        fs::write(&path, b"[1, 2").unwrap();
+        write_key(&path, LAST_PRESET_KEY, Value::from("Clean"), 1000).unwrap();
+        assert_eq!(names_in(dir.path()), [FILE_NAME, "user.json.corrupt-1000"]);
+        assert_eq!(
+            fs::read(dir.path().join("user.json.corrupt-1000")).unwrap(),
+            b"[1, 2"
+        );
+        assert_eq!(
+            json_at(&path),
+            serde_json::json!({ "last_preset": "Clean" })
+        );
+    }
+
+    #[test]
+    fn an_equal_value_is_not_rewritten() {
+        let dir = TempDir::new();
+        let path = dir.path().join(FILE_NAME);
+        // Compact bytes: any rewrite would pretty-print them, and a rename changes the inode.
+        let compact = br#"{"language":"zh-CN","last_preset":"Sabbath"}"#;
+        fs::write(&path, compact).unwrap();
+        let inode = |p: &Path| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                fs::metadata(p).unwrap().ino()
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = p;
+                0
+            }
+        };
+        let before = (
+            inode(&path),
+            fs::metadata(&path).unwrap().modified().unwrap(),
+        );
+
+        save_last_preset_to(&path, "Sabbath").unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), compact);
+        assert_eq!(
+            (
+                inode(&path),
+                fs::metadata(&path).unwrap().modified().unwrap()
+            ),
+            before
+        );
+        assert_eq!(names_in(dir.path()), [FILE_NAME]);
+
+        save_last_preset_to(&path, "Petrucci").unwrap();
+        assert_eq!(
+            load_last_preset_from(&path).unwrap().as_deref(),
+            Some("Petrucci")
+        );
     }
 
     #[test]
