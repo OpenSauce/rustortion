@@ -12,6 +12,7 @@ use rustortion_core::audio::peak_meter::PeakMeterInfo;
 use rustortion_core::ir::loader::IrLoader;
 use rustortion_core::preset::stage_config::StageConfig;
 use rustortion_core::preset::{InputFilterConfig, Preset, PresetRef};
+use rustortion_core::tuner::TunerInfo;
 use rustortion_ui::backend::{Capabilities, ExternalEvent, ParamBackend, Trim};
 
 use crate::SharedState;
@@ -730,6 +731,23 @@ impl ParamBackend for PluginBackend {
 
     fn rescan_nam_models(&self) -> Result<usize, String> {
         crate::load_nam_models(&crate::user_nam_dir())
+    }
+
+    /// A level `process()` reads every block, not an engine message a full queue could drop.
+    fn set_tuner_enabled(&self, enabled: bool) {
+        self.shared_state.set_tuner_enabled(enabled);
+    }
+
+    fn reset_tuner(&self) {
+        if let Some(tuner) = self.shared_state.tuner() {
+            tuner.reset();
+        }
+    }
+
+    fn tuner_info(&self) -> Option<TunerInfo> {
+        // The handle is cloned under the engine lock and detection runs after it is released.
+        let tuner = self.shared_state.tuner()?;
+        Some(tuner.get_tuner_info())
     }
 
     fn persist_chain_state(&self, stages: &[StageConfig]) {

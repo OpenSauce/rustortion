@@ -183,6 +183,30 @@ struct PluginApp {
     ctx: IcedNiceContext,
     restore: Option<RestorePhase>,
     presets: WorkerGuard,
+    /// Held for its drop.
+    _tuner: TunerGuard,
+}
+
+/// Turns the tuner off when its window goes, so a closed editor never leaves the plugin muted.
+pub struct TunerGuard {
+    shared: Arc<SharedState>,
+    generation: u64,
+}
+
+impl TunerGuard {
+    /// A new window: its sheet opens closed, so the tuner starts off.
+    pub fn open(shared: &Arc<SharedState>) -> Self {
+        Self {
+            shared: shared.clone(),
+            generation: shared.open_editor_tuner(),
+        }
+    }
+}
+
+impl Drop for TunerGuard {
+    fn drop(&mut self) {
+        self.shared.close_editor_tuner(self.generation);
+    }
 }
 
 // -- The preset folder: bootstrap, worker lifetime (PS-5b2) --------------------------
@@ -587,6 +611,7 @@ fn boot(
     }
     let restore = Some(RestorePhase::new(boot_size, requested));
 
+    let tuner = TunerGuard::open(&shared_state);
     let shared = startup(&params, &shared_state, ctx.nice_context.clone());
     // One library and worker per open editor, so its poll sees other windows' saves.
     let ready = spawn_bootstrap(&shared_state, |dir| {
@@ -600,6 +625,7 @@ fn boot(
             ctx,
             restore,
             presets: WorkerGuard::default(),
+            _tuner: tuner,
         },
         Task::perform(ready, |answer| {
             EditorMessage::PresetsReady(ReadyMessage::new(ready_result(answer)))
@@ -718,6 +744,7 @@ pub fn startup(
             .lock()
             .map_or(ColorTheme::DEFAULT, |t| *t),
         show_settings: false,
+        tuner: rustortion_ui::components::dialogs::tuner::TunerSheet::default(),
         status: rustortion_ui::components::status_slot::StatusSlot::default(),
         gate_meters: rustortion_ui::app::gate_meters::GateMeters::default(),
         history: shared_state.open_undo_history(),
@@ -833,7 +860,7 @@ fn update(app: &mut PluginApp, message: EditorMessage) -> Task<EditorMessage> {
     let task = match apply_ui(&mut app.shared, message) {
         UpdateResult::Handled(task) => task.map(EditorMessage::Ui),
         UpdateResult::Unhandled(_msg) => {
-            // Standalone-only messages (Settings, Midi, Tuner, Recording)
+            // Standalone-only messages (Settings, Midi, Recording)
             // are silently dropped in plugin mode.
             Task::none()
         }

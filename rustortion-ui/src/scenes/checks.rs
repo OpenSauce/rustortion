@@ -224,6 +224,20 @@ fn the_scrim_takes_every_click_and_sends_what_esc_sends() {
 }
 
 #[test]
+fn the_plugin_tuner_scrim_takes_every_click_and_closes_it() {
+    // TUNER-P: the shared sheet's scrim in the plugin, as in the standalone (SE-9a).
+    let window = live_points("plugin-amp-900x700");
+    assert!(!window.is_empty(), "no live point on the bare window");
+    let scene = by_id("plugin-tuner-900x700").expect("scene");
+    let app = scene.app();
+    for (at, _) in &window {
+        let messages = click_at(scene.root(&app), scene.size, *at).expect("click");
+        let sent: Vec<String> = messages.iter().map(|m| format!("{m:?}")).collect();
+        assert_eq!(sent, ["Tuner(Toggle)"], "press at {at:?}");
+    }
+}
+
+#[test]
 fn a_click_inside_a_sheet_never_reaches_the_scrim() {
     // SE-9a: the sheet's own padding, left of every row, takes the click and sends nothing.
     for id in [

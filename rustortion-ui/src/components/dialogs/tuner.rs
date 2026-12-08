@@ -1,4 +1,5 @@
-//! The standalone's Tuner sheet (RL-2 §D-8) and its cents bar, drawn with widgets (F-7).
+//! The Tuner sheet (RL-2 §D-8), its state and its cents bar, drawn with widgets (F-7).
+//! `SharedApp` owns it in both hosts (TUNER-P).
 
 use iced::widget::{Space, column, container, row, stack, text};
 use iced::{Alignment, Element, Length};
@@ -26,6 +27,39 @@ const RANGE_CENTS: f32 = 50.0;
 const END_LABEL: f32 = HEADER_LABEL_COLUMN;
 /// The marker's position in portions; fine enough for a sub-pixel step on a 300 px bar.
 const PORTIONS: f32 = 1000.0;
+
+/// Whether the sheet is open and the reading it shows.
+#[derive(Debug, Default)]
+pub struct TunerSheet {
+    open: bool,
+    info: TunerInfo,
+}
+
+impl TunerSheet {
+    pub const fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Open with a blank reading, or close. Returns whether it is now open.
+    pub fn toggle(&mut self) -> bool {
+        self.open = !self.open;
+        self.info = TunerInfo::default();
+        self.open
+    }
+
+    /// The reading a poll returned; `None` (no running tuner) blanks it.
+    pub fn show(&mut self, info: Option<TunerInfo>) {
+        self.info = info.unwrap_or_default();
+    }
+
+    pub const fn info(&self) -> &TunerInfo {
+        &self.info
+    }
+
+    pub fn view<'a>(&self) -> Option<Element<'a, TunerMessage>> {
+        self.open.then(|| view(&self.info))
+    }
+}
 
 /// Where the marker sits along the bar: 0 at −50 cents (FLAT), 1 at +50 (SHARP).
 pub fn marker_fraction(cents: f32) -> f32 {

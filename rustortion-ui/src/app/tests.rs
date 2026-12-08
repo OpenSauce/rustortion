@@ -16,6 +16,7 @@ use crate::theme;
 
 mod chain;
 mod gate;
+mod tuner;
 mod undo;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -25,6 +26,8 @@ enum Call {
     RebuildStage(usize),
     SetParameter(usize, &'static str),
     Rescan,
+    ResetTuner,
+    SetTuner(bool),
 }
 
 struct MockBackend {
@@ -33,6 +36,8 @@ struct MockBackend {
     meters: Mutex<MeterFeed>,
     /// What `sample_rate` returns; 0 is a plugin before the host activates.
     rate: u32,
+    /// What `tuner_info` returns.
+    tuner_reading: Mutex<Option<rustortion_core::tuner::TunerInfo>>,
 }
 
 /// What `take_stage_meters` returns: the engine's generation and the readings since the last take.
@@ -119,6 +124,15 @@ impl ParamBackend for MockBackend {
         }
         Some(feed.generation)
     }
+    fn set_tuner_enabled(&self, enabled: bool) {
+        self.record(Call::SetTuner(enabled));
+    }
+    fn reset_tuner(&self) {
+        self.record(Call::ResetTuner);
+    }
+    fn tuner_info(&self) -> Option<rustortion_core::tuner::TunerInfo> {
+        self.tuner_reading.lock().unwrap().clone()
+    }
 }
 
 fn app(stages: Vec<StageConfig>) -> SharedApp<MockBackend> {
@@ -128,6 +142,7 @@ fn app(stages: Vec<StageConfig>) -> SharedApp<MockBackend> {
             capabilities: Capabilities::plugin(),
             meters: Mutex::new(MeterFeed::default()),
             rate: 48_000,
+            tuner_reading: Mutex::new(None),
         },
         collapsed_stages: vec![false; stages.len()],
         stages,
@@ -145,6 +160,7 @@ fn app(stages: Vec<StageConfig>) -> SharedApp<MockBackend> {
         nam_browser: NamBrowser::default(),
         theme: ColorTheme::default(),
         show_settings: false,
+        tuner: crate::components::dialogs::tuner::TunerSheet::default(),
         status: StatusSlot::default(),
         gate_meters: GateMeters::default(),
         history: crate::history::HistoryHandle::default(),

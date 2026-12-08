@@ -22,7 +22,7 @@ impl<B: ParamBackend> SharedApp<B> {
     }
 
     /// Row 1, the preset bar: the bar's left group, the row's one Fill, then the tail:
-    /// `Tuner` · Record · ⚙ in the standalone, ⚙ in the plugin (TB-2, TB-6).
+    /// `Tuner` · Record · ⚙ in the standalone, `Tuner` · ⚙ in the plugin (TB-2, TB-6).
     pub(super) fn view_header(&self) -> Element<'_, Message> {
         let caps = self.backend.capabilities();
 

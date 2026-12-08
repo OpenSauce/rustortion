@@ -2,6 +2,7 @@ use rustortion_core::amp::stages::StageMeter;
 use rustortion_core::audio::peak_meter::PeakMeterInfo;
 use rustortion_core::preset::InputFilterConfig;
 use rustortion_core::preset::stage_config::StageConfig;
+use rustortion_core::tuner::TunerInfo;
 
 /// Capabilities of the current backend — controls which UI sections render.
 #[allow(clippy::struct_excessive_bools)]
@@ -37,7 +38,7 @@ impl Capabilities {
     pub const fn plugin() -> Self {
         Self {
             has_settings_dialog: false,
-            has_tuner: false,
+            has_tuner: true,
             has_recorder: false,
             has_midi_config: false,
             has_preset_management: false,
@@ -133,6 +134,16 @@ pub trait ParamBackend: Send + Sync + 'static {
         out.fill(None);
         None
     }
+
+    /// Tuner on (the engine mutes and feeds the tuner) or off. No-op without a tuner.
+    fn set_tuner_enabled(&self, _enabled: bool) {}
+    /// Drop queued input and the last reading, before the tuner is turned on.
+    fn reset_tuner(&self) {}
+    /// The latest reading; runs pitch detection, so never on the audio thread.
+    /// `None` without a running tuner (a plugin while deactivated).
+    fn tuner_info(&self) -> Option<TunerInfo> {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -151,5 +162,12 @@ mod tests {
     fn both_hosts_have_peak_meters() {
         assert!(Capabilities::standalone().has_peak_meter);
         assert!(Capabilities::plugin().has_peak_meter);
+    }
+
+    /// TUNER-P: both hosts show `Tuner` in the preset bar.
+    #[test]
+    fn both_hosts_have_the_tuner() {
+        assert!(Capabilities::standalone().has_tuner);
+        assert!(Capabilities::plugin().has_tuner);
     }
 }

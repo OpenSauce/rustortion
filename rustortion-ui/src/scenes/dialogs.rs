@@ -1,17 +1,16 @@
 //! The standalone's dialogs as sheets over the AMP tab (RL-2 §D), with the mockups' data.
 //!
-//! Settings, MIDI and the Tuner keep their state in the standalone, so these scenes hand
-//! their views a fixed state; the Hotkeys dialog is the app's own.
+//! Settings and MIDI keep their state in the standalone, so these scenes hand their views a
+//! fixed state; the Hotkeys dialog is the app's own. The Tuner is a shared sheet, opened by
+//! messages (see [`tuner_open`]).
 
 use iced::Element;
 use iced::keyboard::{Key, Modifiers};
-use rustortion_core::tuner::TunerInfo;
 
 use super::backend::{SCENE_SAMPLE_RATE, SceneBackend};
 use crate::app::SharedApp;
 use crate::components::dialogs::midi::{Capture, MidiView};
 use crate::components::dialogs::settings::{SettingsView, nam_note};
-use crate::components::dialogs::tuner;
 use crate::handlers::hotkey::HotkeyHandler;
 use crate::hotkey::{HotkeyMapping, HotkeySettings};
 use crate::messages::{HotkeyMessage, Message, MidiMessage, SettingsMessage, TunerMessage};
@@ -152,18 +151,13 @@ pub fn hotkeys(app: &SharedApp<SceneBackend>) -> Option<Sheet<'_>> {
     sheet(app.hotkey_handler.view()?, Message::Hotkey(scrim))
 }
 
-/// D-8: A, 3 cents sharp, in tune.
-pub fn tuner(_: &SharedApp<SceneBackend>) -> Option<Sheet<'_>> {
-    let info = TunerInfo {
-        frequency: Some(110.3),
-        note: Some("A".to_owned()),
-        cents_off: Some(3.0),
-        in_tune: true,
-    };
-    sheet(
-        tuner::view(&info).map(Message::Tuner),
+/// The Tuner opened over `under` and one poll taken: D-8's reading (`scene_tuner_info`).
+pub fn tuner_open(mut under: Vec<Message>) -> Vec<Message> {
+    under.extend([
         Message::Tuner(TunerMessage::Toggle),
-    )
+        Message::Tuner(TunerMessage::Update),
+    ]);
+    under
 }
 
 /// Three hotkeys, as in `dialog-hotkeys-800x600.png`.

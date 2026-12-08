@@ -7,6 +7,7 @@ mod nam;
 mod tab_views;
 #[cfg(test)]
 mod tests;
+mod tuner;
 
 use std::collections::HashMap;
 
@@ -14,6 +15,7 @@ use iced::widget::column;
 use iced::{Element, Subscription, Task, keyboard, time, time::Duration};
 
 use crate::backend::{ExternalEvent, ParamBackend};
+use crate::components::dialogs::tuner::TunerSheet;
 use crate::components::ir_cabinet_control::IrCabinetControl;
 use crate::components::nam_browser::NamBrowser;
 use crate::components::nam_browser::selection::ChainEdit;
@@ -29,7 +31,7 @@ use crate::handlers::preset::PresetHandler;
 use crate::history::{self, Group, HistoryHandle, Snapshot};
 use crate::i18n::fill;
 use crate::messages::{
-    Message, NamTabMessage, PresetMessage, StatusMessage, StoreOp, StoreOutcome,
+    Message, NamTabMessage, PresetMessage, StatusMessage, StoreOp, StoreOutcome, TunerMessage,
 };
 use crate::stages::{ParamUpdate, StageCategory, StageConfig, StageType, apply_stage_config};
 use crate::tabs::{Tab, tab_for_stage};
@@ -78,6 +80,8 @@ pub struct SharedApp<B: ParamBackend> {
     pub theme: ColorTheme,
     /// The plugin's ⚙ settings sheet is open.
     pub show_settings: bool,
+    /// The Tuner sheet; open means the backend's tuner is on and the output muted.
+    pub tuner: TunerSheet,
     /// The status and hint slot in the tab row; `status.report(..)` shows a result there.
     pub status: StatusSlot,
     /// Stage readings per chain position, for the gate dots (NG-4).
@@ -127,6 +131,7 @@ impl<B: ParamBackend> SharedApp<B> {
                 | Message::RebuildTick
                 | Message::Status(StatusMessage::Tick(_))
                 | Message::Preset(PresetMessage::Poll | PresetMessage::BusyTick)
+                | Message::Tuner(TunerMessage::Update)
         );
         let now = self.history.now();
         let step = self.begin_step(&message, now);
@@ -135,7 +140,7 @@ impl<B: ParamBackend> SharedApp<B> {
             self.end_step(step, now);
         }
         // UN-7: the edited mark is recomputed after every change, never set by one. A message
-        // left to the shell (its tuner and MIDI ticks among them) has not happened yet.
+        // left to the shell (its MIDI ticks among them) has not happened yet.
         if !tick && matches!(result, UpdateResult::Handled(_)) {
             self.refresh_edited();
         }
@@ -394,6 +399,7 @@ impl<B: ParamBackend> SharedApp<B> {
                 }
                 return UpdateResult::Handled(task);
             }
+            Message::Tuner(msg) => self.handle_tuner(msg),
             other => return UpdateResult::Unhandled(other),
         }
 
@@ -702,8 +708,8 @@ impl<B: ParamBackend> SharedApp<B> {
 
     // -- View methods --------------------------------------------------------
 
-    /// Main content view: preset bar, levels row, tab row, tab content, chain line (layout C).
-    /// Does NOT include dialog overlays — those are added by the outer shell.
+    /// Main content view: preset bar, levels row, tab row, tab content, chain line (layout C),
+    /// and the shared sheets (⚙, Tuner); the shell adds its own dialogs over it.
     pub fn view(&self) -> Element<'_, Message> {
         let tab_content = match self.active_tab {
             Tab::Amp => self.view_amp_tab(),
@@ -728,7 +734,7 @@ impl<B: ParamBackend> SharedApp<B> {
         if self.show_settings {
             settings_sheet::over(root, self.theme)
         } else {
-            root
+            self.with_tuner_sheet(root)
         }
     }
 
@@ -782,6 +788,7 @@ impl<B: ParamBackend> SharedApp<B> {
             preset_sub,
             busy_sub,
             gate_sub,
+            self.tuner_subscription(),
         ])
     }
 
