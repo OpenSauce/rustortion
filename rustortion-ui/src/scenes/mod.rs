@@ -50,6 +50,7 @@ use crate::messages::{
 use crate::stages::{NamMessage, StageConfig, StageMessage, StageType};
 use crate::tabs::Tab;
 use crate::theme::ColorTheme;
+use crate::zoom::{UiZoom, ZoomState};
 use backend::SceneBackend;
 
 /// The model the scene chain's NAM stage loads (a file under `src/scenes/nam/`).
@@ -83,8 +84,9 @@ pub enum Shell {
 pub struct Scene {
     pub id: &'static str,
     pub shell: Shell,
-    /// Logical size in px.
+    /// Logical size in px: the layout size, also at a zoom.
     pub size: Size,
+    /// The UI zoom drawn (ZM-2): the PNG is `size × scale`.
     pub scale: f32,
     /// Sent through `SharedApp::update`, in order, before drawing.
     pub messages: fn() -> Vec<Message>,
@@ -133,6 +135,12 @@ impl Scene {
 
     const fn scrolled_to_end(mut self, id: &'static str) -> Self {
         self.scrolled_to_end = Some(id);
+        self
+    }
+
+    /// Drawn at `zoom`; the scene's messages or `prepare` set the app's zoom to match.
+    const fn zoomed(mut self, zoom: UiZoom) -> Self {
+        self.scale = zoom.factor();
         self
     }
 
@@ -570,6 +578,31 @@ pub fn all() -> Vec<Scene> {
         )
         .with_theme(ColorTheme::Rail)
         .with_overlay(dialogs::settings),
+        // ZM-3: 150 % at its minimum window, `standalone-amp-rail-800x600`'s state.
+        Scene::new(
+            "standalone-zoom-150-rail-1200x900",
+            Standalone,
+            (800.0, 600.0),
+            || {
+                vec![
+                    Message::ZoomChanged(UiZoom::P150),
+                    Message::TabSelected(Tab::Amp),
+                    Message::ToggleStageCollapse(0),
+                    Message::ToggleStageBypass(1),
+                    Message::ToggleStageBypass(2),
+                ]
+            },
+        )
+        .with_theme(ColorTheme::Rail)
+        .zoomed(UiZoom::P150),
+        // ZM-4: 200 % chosen in a 1200×900 window, so 150 % shown and the row says so.
+        dialog(
+            "standalone-settings-zoom-small-rail-1200x900",
+            dialogs::settings,
+        )
+        .with_prepare(zoom_too_small)
+        .zoomed(UiZoom::P150)
+        .scrolled_to_end(settings::BODY_ID),
         dialog("standalone-midi-rail-800x600", dialogs::midi),
         dialog(
             "standalone-midi-learning-rail-800x600",
@@ -1144,6 +1177,15 @@ pub fn zh_cn() -> Vec<Scene> {
         )
         .in_zh_cn()
         .with_prepare(clip_both),
+        // ZM-4 in ZH: `standalone-settings-zoom-small-rail-1200x900`'s state.
+        dialog(
+            "standalone-settings-zoom-small-zh-rail-1200x900",
+            dialogs::settings,
+        )
+        .in_zh_cn()
+        .with_prepare(zoom_too_small)
+        .zoomed(UiZoom::P150)
+        .scrolled_to_end(settings::BODY_ID),
         // SG-2: `IN` / `OUT` translated (输入 / 输出) in row 2 and the chain line; the chain's
         // words are not.
         Scene::new(
@@ -1295,6 +1337,14 @@ fn nam_tags() -> Vec<Message> {
         Message::TabSelected(Tab::Amp),
         Message::ToggleStageBypass(4),
     ]
+}
+
+/// 200 % picked, 150 % shown: what the standalone's fit leaves in a 1200×900 window (ZM-4).
+const fn zoom_too_small(app: &mut SharedApp<SceneBackend>) {
+    app.zoom = ZoomState {
+        chosen: UiZoom::P200,
+        shown: UiZoom::P150,
+    };
 }
 
 /// A standalone scene with `overlay` open over the AMP tab, in Rail.
@@ -1456,6 +1506,7 @@ fn scene_app(backend: SceneBackend) -> SharedApp<SceneBackend> {
         status: StatusSlot::default(),
         gate_meters: GateMeters::default(),
         history: crate::history::HistoryHandle::default(),
+        zoom: crate::zoom::ZoomState::default(),
     }
 }
 
@@ -1470,10 +1521,19 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), scenes.len(), "duplicate scene id");
-        for s in &scenes {
-            let suffix = format!("-{}x{}", s.size.width, s.size.height);
+        for s in scenes.iter().chain(&zh_cn()) {
+            // The PNG's size: the layout size × the zoom.
+            let (w, h) = (s.size.width * s.scale, s.size.height * s.scale);
+            let suffix = format!("-{w}x{h}");
             assert!(s.id.ends_with(&suffix), "{} is not {suffix}", s.id);
-            assert_eq!(s.scale, 1.0);
+            let zoom = UiZoom::ALL.into_iter().find(|z| z.factor() == s.scale);
+            let zoom = zoom.unwrap_or_else(|| panic!("{}: {} is no zoom step", s.id, s.scale));
+            assert_eq!(s.id.contains("-zoom-"), s.scale != 1.0, "{}", s.id);
+            // The app draws at the zoom it is rasterised at (ZH scenes would switch the
+            // process-wide language, so only the hashed ones are built).
+            if s.language == Language::English {
+                assert_eq!(s.app().zoom.shown, zoom, "{}", s.id);
+            }
         }
     }
 

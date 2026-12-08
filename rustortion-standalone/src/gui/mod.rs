@@ -58,6 +58,8 @@ pub fn start(settings: Settings) -> Result<()> {
         AmplifierApp::view,
     )
     .subscription(AmplifierApp::subscription)
+    // The zoom shown (ZM-2); iced reads it on every rebuild and keeps the physical size.
+    .scale_factor(AmplifierApp::scale_factor)
     // First: `settings` replaces the whole struct, fonts included.
     .settings(iced::Settings {
         default_text_size: rustortion_ui::theme::TYPE_BODY.into(),
@@ -65,7 +67,9 @@ pub fn start(settings: Settings) -> Result<()> {
     })
     .window(iced::window::Settings {
         maximized: true,
-        min_size: Some(iced::Size::new(800.0, 600.0)),
+        // In OS px, unlike every later minimum: the zoom fit resends it at the zoom shown
+        // once the window opens (ZM-3).
+        min_size: Some(rustortion_ui::zoom::STANDALONE_MIN),
         // Ignored on Wayland (winit has no xdg-toplevel-icon); used on X11.
         icon: window_icon(ICON_PNG),
         // Wayland compositors find the taskbar icon via the `.desktop` file matching this id.

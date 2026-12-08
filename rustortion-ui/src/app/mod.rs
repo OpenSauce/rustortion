@@ -40,6 +40,7 @@ use crate::tabs::{Tab, tab_for_stage};
 use crate::theme::ColorTheme;
 pub use crate::theme::{tab_active as tab_button_active, tab_inactive as tab_button_inactive};
 use crate::tr;
+use crate::zoom::ZoomState;
 use gate_meters::GateMeters;
 pub use keys::unless_typing;
 pub use layout::view_tab_panel;
@@ -89,6 +90,8 @@ pub struct SharedApp<B: ParamBackend> {
     pub gate_meters: GateMeters,
     /// Undo / Redo (RL-3 §UN); the shell creates it (the plugin's editor, for now).
     pub history: HistoryHandle,
+    /// The UI zoom picked and the step drawn (ZM); the shell fits `shown` to its window.
+    pub zoom: ZoomState,
 }
 
 /// What a message records, worked out before it is applied (UN-2, UN-4).
@@ -351,6 +354,7 @@ impl<B: ParamBackend> SharedApp<B> {
             Message::Levels(msg) => self.update_levels(msg),
             Message::StageMeterPoll(now) => self.poll_stage_meters(now),
             Message::ThemeChanged(theme) => self.theme = theme,
+            Message::ZoomChanged(zoom) => self.zoom.pick(zoom),
             // A failed save keeps the pick for this session (RL-3l §4).
             Message::LanguageChanged(language) => {
                 if let Some(line) = pick_language(&self.backend, language, i18n::set_language) {

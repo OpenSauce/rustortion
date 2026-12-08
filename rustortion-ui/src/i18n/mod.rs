@@ -390,6 +390,9 @@ pub struct Translations {
     pub nam_rate_note: &'static str,
     pub nam_rate_bypassed: &'static str,
     pub recordings_dir: &'static str,
+    /// The Zoom row (ZM-1) and its note while the window cannot hold the pick (ZM-4).
+    pub ui_zoom: &'static str,
+    pub zoom_too_small: &'static str,
 
     // Status slot hints (RL-3 §SS)
     pub hint_slider: &'static str,
@@ -767,6 +770,8 @@ pub static EN: Translations = Translations {
     nam_rate_note: "NAM models run only at their own rate.",
     nam_rate_bypassed: "NAM stages are bypassed at this rate.",
     recordings_dir: "Recordings Folder",
+    ui_zoom: "Zoom",
+    zoom_too_small: "Window too small for {}: showing {}.",
 
     // Status slot hints (RL-3 §SS)
     hint_slider: "Ctrl-click resets to the default",
@@ -1135,6 +1140,8 @@ pub static ZH_CN: Translations = Translations {
     nam_rate_note: "NAM 模型只能在其自身的采样率下运行。",
     nam_rate_bypassed: "当前采样率下 NAM 级已被旁通。",
     recordings_dir: "录音文件夹",
+    ui_zoom: "缩放",
+    zoom_too_small: "窗口太小，无法以 {} 显示：当前为 {}。",
 
     // Status slot hints (RL-3 §SS)
     hint_slider: "Ctrl+单击恢复默认值",
@@ -1336,7 +1343,7 @@ mod tests {
 
     #[test]
     fn settings_sheet_keys_match_rl3_section_l() {
-        let keys: [(Getter, &str, &str); 4] = [
+        let keys: [(Getter, &str, &str); 6] = [
             (|t| t.settings_unapplied, "Not applied yet", "尚未应用"),
             (
                 |t| t.nam_rate_note,
@@ -1349,6 +1356,12 @@ mod tests {
                 "当前采样率下 NAM 级已被旁通。",
             ),
             (|t| t.recordings_dir, "Recordings Folder", "录音文件夹"),
+            (|t| t.ui_zoom, "Zoom", "缩放"),
+            (
+                |t| t.zoom_too_small,
+                "Window too small for {}: showing {}.",
+                "窗口太小，无法以 {} 显示：当前为 {}。",
+            ),
         ];
         for (get, en, zh) in keys {
             assert_eq!((get(&EN), get(&ZH_CN)), (en, zh));

@@ -6,6 +6,7 @@ use crate::i18n::Language;
 use crate::stages::{StageConfig, StageType};
 use crate::tabs::Tab;
 use crate::theme::ColorTheme;
+use crate::zoom::UiZoom;
 use rustortion_core::preset::InputFilterConfig;
 
 pub mod hotkey;
@@ -65,6 +66,16 @@ pub enum Message {
     ThemeChanged(ColorTheme),
     /// The plugin sheet's Language pick: applied at once and saved per user.
     LanguageChanged(Language),
+    /// The Zoom row's pick (ZM-1); `SharedApp` stores it, the shell fits it to its window.
+    ZoomChanged(UiZoom),
+    /// The window opened or was resized: `size` in layout px, converted by iced at `zoom`.
+    /// `SharedApp` leaves it to the shell.
+    WindowResized {
+        id: iced::window::Id,
+        size: iced::Size,
+        zoom: UiZoom,
+        opened: bool,
+    },
     /// The plugin's ⚙ settings sheet.
     OpenSettingsSheet,
     CloseSettingsSheet,

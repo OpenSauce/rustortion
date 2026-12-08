@@ -7,8 +7,8 @@ Headless renders of the shared GUI (`SharedApp::view`) from the scene library in
 - `HASHES`: the sha256 of every `<id>/rustortion.png`.
 
 A scene is fixed data (`SceneBackend`: four presets, a seven-stage chain with one NAM stage, five
-IRs, 48 kHz, IN and OUT peaks of −18.4 and −12.5 dB, trims at 0 dB), plugin or standalone capabilities, a logical size at scale
-1.0, and the messages sent through `update` before drawing (the tab), plus an optional `prepare`
+IRs, 48 kHz, IN and OUT peaks of −18.4 and −12.5 dB, trims at 0 dB), plugin or standalone capabilities, a logical size (the
+layout size; at scale 1.0 except the `-zoom-` scenes), and the messages sent through `update` before drawing (the tab), plus an optional `prepare`
 step for state no message reaches (the cabinet with no IR). The NAM catalog comes from the tiny
 models in `src/scenes/nam/`. Every scene draws the default palette (Tokyo Night,
 `ColorTheme::DEFAULT`) except those with `-rail-` in their id and `standalone-nam-bypassed-800x600`,
@@ -57,6 +57,12 @@ under `target/scene-presets/` (cleared by the first scene of each run), listed i
 shipped presets. They show `Scene Lead`, last in that list (`›` off), the selected file deleted elsewhere
 as a poll reads it, and an Update in flight past the 1 s tick (`Saving...`). `scenes::zh_cn()` holds ZH_CN bar states that are never hashed (CJK needs a system
 font): render them by id with `--system-fonts --out-dir <dir>`.
+The `-zoom-` scenes are drawn at a UI zoom step (RL-3 §ZM): the layout at `size`, the PNG at
+`size × scale`, so their id ends in the PNG's size. `standalone-zoom-150-rail-1200x900` is
+`standalone-amp-rail-800x600`'s state at 150 % (ZM-3's minimum window at that zoom);
+`standalone-settings-zoom-small-rail-1200x900` is Settings scrolled to General with 200 % chosen and
+150 % shown, the Zoom row's `⚠ Window too small` note at its right (ZM-4). `zh_cn()` adds
+`standalone-settings-zoom-small-zh-rail-1200x900`.
 `standalone-amp-1700x800` shows the content column stopping at 1040 px and centring (330–1370).
 `standalone-amp-nam-tags-800x600` is the AMP tab with five NAM link rows, one per tag state (RL-3
 AM-5): loaded (no tag), model missing, empty (`NAM 3` alone), at another rate, and missing but

@@ -352,8 +352,8 @@ fn sheet_rows_at(r: &Rendered, x: u32, window: Color) -> (u32, u32) {
     (*ys.first().expect("sheet"), *ys.last().expect("sheet"))
 }
 
-/// SE-11 without the Zoom row (RL-3k adds its 22 px row and 2 px gap): content 593 − 24.
-const SETTINGS_CONTENT: u32 = 593 - 24;
+/// SE-11, the Zoom row included.
+const SETTINGS_CONTENT: u32 = 593;
 /// SE-11 at 800×600: the body runs 75–560.
 const SETTINGS_BODY: (u32, u32) = (75, 560);
 
@@ -422,8 +422,7 @@ fn pending_audio_rows_do_not_raise_the_jack_warning() {
 
 #[test]
 fn a_tall_window_shows_the_whole_settings_sheet() {
-    // SE-11: nothing scrolls at 1280×800; the sheet is its content plus title and padding
-    // (668 there with the Zoom row).
+    // SE-11: nothing scrolls at 1280×800; the sheet is its content plus title and padding.
     let scene = by_id("standalone-settings-rail-1280x800").expect("scene");
     let p = scene.theme.palette();
     let r = render(&scene).expect("render");
@@ -432,9 +431,76 @@ fn a_tall_window_shows_the_whole_settings_sheet() {
         .filter(|&y| pixel(&r, 330, y) == want)
         .collect();
     let height = ys.last().expect("sheet") - ys.first().expect("sheet") + 1;
-    assert_eq!(height, 668 - 24);
+    assert_eq!(height, 668);
     // No thumb in the sheet's right padding (x = 710 at 800 wide, 950 here).
     assert!(!column_has(&r, 950, p.track), "nothing scrolls");
+}
+
+/// The first row holding `line` in column `x`, from the top.
+fn first_row(r: &Rendered, x: u32, line: Color) -> u32 {
+    (0..r.height)
+        .find(|&y| pixel(r, x, y) == rgb(line))
+        .expect("line")
+}
+
+#[test]
+fn a_zoomed_scene_is_the_same_layout_drawn_larger() {
+    // ZM-2, ZM-3: 150 % in 1200×900 is the 800×600 layout, every length × 1.5.
+    let plain = by_id("standalone-amp-rail-800x600").expect("scene");
+    let zoomed = by_id("standalone-zoom-150-rail-1200x900").expect("scene");
+    let p = plain.theme.palette();
+    let a = render(&plain).expect("render");
+    let b = render(&zoomed).expect("render");
+    assert_eq!((b.width, b.height), (1200, 900));
+    let gutter = GUTTER as u32;
+    let plain_line = first_row(&a, a.width - gutter - 1, p.line);
+    let zoomed_line = first_row(&b, b.width - gutter * 3 / 2 - 1, p.line);
+    let want = plain_line * 3 / 2;
+    assert!(
+        zoomed_line.abs_diff(want) <= 1,
+        "{zoomed_line} against {want}"
+    );
+}
+
+#[test]
+fn the_zoom_note_is_one_line_right_of_the_pick_inside_the_row() {
+    // ZM-4: the note at the Zoom row's right, in the warning colour, never cut by the sheet.
+    let small = by_id("standalone-settings-zoom-small-rail-1200x900").expect("scene");
+    // The same sheet with the window holding the pick: 150 % chosen and shown.
+    let mut fits = small.clone();
+    fits.prepare = Some(|app| app.zoom = crate::zoom::ZoomState::new(crate::zoom::UiZoom::P150));
+    let p = small.theme.palette();
+    let r = render(&small).expect("render");
+    let twin = render(&fits).expect("render");
+    let warn = rgb(p.warning);
+    let note: Vec<(u32, u32)> = (0..r.height)
+        .flat_map(|y| (0..r.width).map(move |x| (x, y)))
+        .filter(|&(x, y)| pixel(&r, x, y) == warn && pixel(&twin, x, y) != warn)
+        .collect();
+    assert!(!note.is_empty(), "the note shows only while too small");
+    let (x0, x1) = note
+        .iter()
+        .fold((u32::MAX, 0), |(lo, hi), &(x, _)| (lo.min(x), hi.max(x)));
+    let (y0, y1) = note
+        .iter()
+        .fold((u32::MAX, 0), |(lo, hi), &(_, y)| (lo.min(y), hi.max(y)));
+    // One line of body text at 150 %: less than the 22 px field × 1.5.
+    assert!(y1 - y0 < 33, "one line: {y0}..{y1}");
+    // The pick's field box ends left of the note, 10 px (× 1.5) and a glyph's bearing away.
+    let mid = u32::midpoint(y0, y1);
+    let field = rgb(p.field);
+    let pick_end = (0..x0)
+        .rev()
+        .find(|&x| pixel(&r, x, mid) == field)
+        .expect("the pick left of the note");
+    assert!(
+        (15..=19).contains(&(x0 - pick_end - 1)),
+        "gap {}",
+        x0 - pick_end - 1
+    );
+    // Inside the row: at least the 10 px row inset (× 1.5) short of the band's right end.
+    let band_end = right_edge(&r, p.band).expect("band");
+    assert!(x1 + 15 <= band_end, "note ends {x1}, band {band_end}");
 }
 
 /// A key press as the window delivers it.

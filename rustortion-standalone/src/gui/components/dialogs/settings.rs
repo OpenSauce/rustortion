@@ -6,6 +6,7 @@ use rustortion_core::preset::stage_config::StageConfig;
 use rustortion_ui::components::dialogs::settings::{SettingsView, nam_note};
 use rustortion_ui::messages::Message;
 use rustortion_ui::theme::ColorTheme;
+use rustortion_ui::zoom::ZoomState;
 
 /// Actual JACK settings as reported by the server
 #[derive(Debug, Clone, Default)]
@@ -19,6 +20,7 @@ pub struct SheetContext<'a> {
     /// What is applied and saved.
     pub settings: &'a Settings,
     pub theme: ColorTheme,
+    pub zoom: ZoomState,
     pub oversampling_factor: u32,
     pub stages: &'a [StageConfig],
 }
@@ -191,6 +193,7 @@ impl SettingsDialog {
                 nam_dir_dirty: self.temp_nam_dir != ctx.settings.nam_dir,
                 recording_dir: ctx.settings.recording_dir.clone(),
                 theme: ctx.theme,
+                zoom: ctx.zoom,
             }
             .view()
         })

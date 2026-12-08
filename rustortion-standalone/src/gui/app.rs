@@ -5,7 +5,9 @@ use anyhow::{Context, Result};
 use iced::keyboard::Key;
 use iced::keyboard::key::Named;
 use iced::widget::container;
-use iced::{Element, Length, Subscription, Task, Theme, time, time::Duration, time::Instant};
+use iced::{
+    Element, Length, Size, Subscription, Task, Theme, time, time::Duration, time::Instant, window,
+};
 use log::{debug, error, info, warn};
 
 use crate::audio::manager::Manager;
@@ -40,6 +42,7 @@ use rustortion_ui::messages::{
 use rustortion_ui::theme::ColorTheme;
 use rustortion_ui::tr;
 use rustortion_ui::user_settings;
+use rustortion_ui::zoom::{STANDALONE_MIN, UiZoom, ZoomState, fits, min_os};
 
 const MIDI_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -55,6 +58,8 @@ pub struct AmplifierApp {
     return_to_settings: ReturnToSettings,
     /// `user.json`, where a pick is remembered for both hosts' next fresh start (DEF-1).
     user_file: Option<PathBuf>,
+    /// The window the zoom is fitted to (ZM-3, ZM-4).
+    zoom_window: ZoomWindow,
 }
 
 impl AmplifierApp {
@@ -202,6 +207,7 @@ impl AmplifierApp {
             status: rustortion_ui::components::status_slot::StatusSlot::default(),
             gate_meters: rustortion_ui::app::gate_meters::GateMeters::default(),
             history: rustortion_ui::history::HistoryHandle::default(),
+            zoom: ZoomState::new(settings.ui_zoom),
         };
         // UN-1: before the preset lines, so an error from those outranks it (SS-3).
         if shared.report_reserved_hotkeys() {
@@ -225,6 +231,7 @@ impl AmplifierApp {
             trim_debounce: TrimDebounce::default(),
             return_to_settings: ReturnToSettings::default(),
             user_file,
+            zoom_window: ZoomWindow::default(),
         })
     }
 
@@ -236,6 +243,7 @@ impl AmplifierApp {
         let settings = SheetContext {
             settings: &self.settings,
             theme: self.shared.theme,
+            zoom: self.shared.zoom,
             oversampling_factor: self.shared.oversampling_factor,
             stages: &self.shared.stages,
         };
@@ -260,6 +268,11 @@ impl AmplifierApp {
         self.shared.iced_theme()
     }
 
+    /// The zoom iced draws at: the step the window holds, not always the pick (ZM-4).
+    pub const fn scale_factor(&self) -> f32 {
+        self.shared.zoom.shown.factor()
+    }
+
     pub fn subscription(&self) -> Subscription<Message> {
         let shared_sub = self.shared.subscription();
 
@@ -271,7 +284,13 @@ impl AmplifierApp {
             Subscription::none()
         };
 
-        Subscription::batch(vec![shared_sub, midi_sub])
+        // Tagged with the zoom iced converts these events with: it changes with `shown`,
+        // and the subscription restarts with it (review C2).
+        let window_sub = window::events()
+            .with(self.shared.zoom.shown)
+            .filter_map(|(zoom, (id, event))| window_message(zoom, id, event));
+
+        Subscription::batch(vec![shared_sub, midi_sub, window_sub])
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -297,6 +316,9 @@ impl AmplifierApp {
         let is_meter_tick = matches!(message, Message::PeakMeterUpdate);
 
         let deleted_preset = deleted_by(&message);
+
+        // Fitted to the window after the shared arm stores the pick (review C11).
+        let zoom_pick = matches!(message, Message::ZoomChanged(_));
 
         if let Message::KeyPressed(key, modifiers) = &message {
             match route_key(
@@ -329,10 +351,15 @@ impl AmplifierApp {
         }
 
         // Try shared update first
-        let task = match self.shared.update(message) {
+        let mut task = match self.shared.update(message) {
             UpdateResult::Handled(task) => task,
             UpdateResult::Unhandled(msg) => self.handle_standalone(msg),
         };
+
+        if zoom_pick {
+            let ask = self.zoom_window.on_pick(&mut self.shared.zoom);
+            task = Task::batch([task, ask.task()]);
+        }
 
         if is_meter_tick {
             let now = self.shared.backend.manager().engine().rejected_messages();
@@ -368,6 +395,10 @@ impl AmplifierApp {
         }
 
         if adopt_theme(&mut self.settings, self.shared.theme) {
+            self.save_settings();
+        }
+
+        if adopt_zoom(&mut self.settings, self.shared.zoom.chosen) {
             self.save_settings();
         }
 
@@ -446,6 +477,18 @@ impl AmplifierApp {
                 return task;
             }
             Message::Midi(msg) => return self.handle_midi(msg),
+            Message::WindowResized {
+                id,
+                size,
+                zoom,
+                opened,
+            } => {
+                let zoom_state = &mut self.shared.zoom;
+                return self
+                    .zoom_window
+                    .on_event(zoom_state, id, size, zoom, opened)
+                    .task();
+            }
             other => {
                 debug!("Unhandled message: {other:?}");
             }
@@ -727,6 +770,116 @@ fn rejected_warning(last_seen: &mut u32, now: u32) -> Option<String> {
     let count = newly_rejected(*last_seen, now)?;
     *last_seen = now;
     Some(rejected_messages_warning(count))
+}
+
+/// Mirror the chosen zoom (never the step shown) into `settings`; `true` when it changed.
+fn adopt_zoom(settings: &mut Settings, chosen: UiZoom) -> bool {
+    let changed = settings.ui_zoom != chosen;
+    settings.ui_zoom = chosen;
+    changed
+}
+
+/// A window event as the zoom fit reads it; `zoom` is the step iced converted `event` with.
+fn window_message(zoom: UiZoom, id: window::Id, event: window::Event) -> Option<Message> {
+    let (size, opened) = match event {
+        window::Event::Opened { size, .. } => (size, true),
+        window::Event::Resized(size) => (size, false),
+        _ => return None,
+    };
+    Some(Message::WindowResized {
+        id,
+        size,
+        zoom,
+        opened,
+    })
+}
+
+/// The window as the zoom fit knows it (ZM-3, ZM-4; review C1–C3).
+///
+/// Why one fit settles: iced_winit keeps the physical size on a zoom change, so `os` does not
+/// depend on `shown`; `shown` is a threshold fn of `os`, so refitting the same `os` changes
+/// nothing; the minimum sent (800×600 at `shown`) is ≤ the window whenever `shown` fits, so it
+/// never forces a resize; the one size the app asks for is the bounded grow on a pick.
+#[derive(Debug, Default)]
+struct ZoomWindow {
+    id: Option<window::Id>,
+    /// The last size in OS px: layout px × the zoom iced converted it with (review C2).
+    os: Option<Size>,
+    /// The step whose minimum was last sent; `None` until the first fit after `Opened` (C1).
+    min_sent: Option<UiZoom>,
+}
+
+/// What the shell asks of the window, in layout px (iced multiplies by the zoom shown).
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct WindowAsk {
+    id: Option<window::Id>,
+    resize: Option<Size>,
+    min_size: Option<Size>,
+}
+
+impl WindowAsk {
+    fn task(self) -> Task<Message> {
+        let Some(id) = self.id else {
+            return Task::none();
+        };
+        let resize = self.resize.map(|size| window::resize(id, size));
+        let min = self
+            .min_size
+            .map(|size| window::set_min_size(id, Some(size)));
+        Task::batch(resize.into_iter().chain(min))
+    }
+}
+
+impl ZoomWindow {
+    /// `Opened` or `Resized`: refit, and send the minimum of a step not sent yet.
+    fn on_event(
+        &mut self,
+        zoom: &mut ZoomState,
+        id: window::Id,
+        size: Size,
+        converted: UiZoom,
+        opened: bool,
+    ) -> WindowAsk {
+        let os = size * converted.factor();
+        self.id = Some(id);
+        self.os = Some(os);
+        if opened {
+            // The boot minimum is in OS px (iced_winit `conversion.rs:64-69`): resend it.
+            self.min_sent = None;
+        }
+        zoom.fit(os, STANDALONE_MIN);
+        WindowAsk {
+            id: self.id,
+            resize: None,
+            min_size: self.min_for(zoom.shown),
+        }
+    }
+
+    /// After a pick: fit at once from the last size, and ask a smaller window to grow to the
+    /// pick's minimum (ZM-3). An unknown window keeps the pick as shown.
+    fn on_pick(&mut self, zoom: &mut ZoomState) -> WindowAsk {
+        let Some(os) = self.os else {
+            return WindowAsk::default();
+        };
+        zoom.fit(os, STANDALONE_MIN);
+        let resize = (!fits(os, zoom.chosen, STANDALONE_MIN)).then(|| {
+            let want = min_os(STANDALONE_MIN, zoom.chosen);
+            Size::new(os.width.max(want.width), os.height.max(want.height)) / zoom.shown.factor()
+        });
+        WindowAsk {
+            id: self.id,
+            resize,
+            min_size: self.min_for(zoom.shown),
+        }
+    }
+
+    fn min_for(&mut self, shown: UiZoom) -> Option<Size> {
+        if self.id.is_none() || self.min_sent == Some(shown) {
+            return None;
+        }
+        self.min_sent = Some(shown);
+        Some(STANDALONE_MIN)
+    }
 }
 
 /// Mirror the shown theme into `settings`; `true` when it changed and needs saving.
@@ -1051,6 +1204,7 @@ mod tests {
             status: rustortion_ui::components::status_slot::StatusSlot::default(),
             gate_meters: rustortion_ui::app::gate_meters::GateMeters::default(),
             history: rustortion_ui::history::HistoryHandle::default(),
+            zoom: ZoomState::default(),
         }
     }
 
@@ -1570,6 +1724,195 @@ mod tests {
         assert!(adopt_theme(&mut settings, app.theme));
         assert_eq!(settings.color_theme, ColorTheme::Rail);
         assert!(!adopt_theme(&mut settings, app.theme), "saved already");
+    }
+
+    #[test]
+    fn a_zoom_pick_is_saved_once_and_the_shown_step_never_is() {
+        let mut app = shared_with_k_mapped();
+        let mut settings = Settings::default();
+        assert!(
+            !adopt_zoom(&mut settings, app.zoom.chosen),
+            "nothing at start"
+        );
+        let _ = app.update(Message::ZoomChanged(UiZoom::P200));
+        assert!(adopt_zoom(&mut settings, app.zoom.chosen));
+        assert_eq!(settings.ui_zoom, UiZoom::P200);
+        assert!(!adopt_zoom(&mut settings, app.zoom.chosen), "saved already");
+        // A fit to a small window moves only the step shown; the pick stays stored.
+        app.zoom.fit(Size::new(1200.0, 900.0), STANDALONE_MIN);
+        assert_eq!(app.zoom.shown, UiZoom::P150);
+        assert!(!adopt_zoom(&mut settings, app.zoom.chosen));
+        assert_eq!(settings.ui_zoom, UiZoom::P200);
+    }
+
+    /// Every minimum is asked as 800×600 layout px; iced multiplies by the zoom shown.
+    const LAYOUT_MIN: Option<Size> = Some(Size::new(800.0, 600.0));
+
+    /// `Opened` for a window of `os` OS px, as iced reports it: layout px at the zoom shown.
+    fn opened_at(
+        zoom: &mut ZoomState,
+        window: &mut ZoomWindow,
+        id: window::Id,
+        os: Size,
+    ) -> WindowAsk {
+        let converted = zoom.shown;
+        window.on_event(zoom, id, os / converted.factor(), converted, true)
+    }
+
+    /// C1: a stored 150 % on a large screen never changes `shown`, yet the minimum goes out.
+    #[test]
+    fn a_boot_at_a_stored_zoom_sends_its_minimum_on_open() {
+        let id = window::Id::unique();
+        let mut zoom = ZoomState::new(UiZoom::P150);
+        let mut window = ZoomWindow::default();
+        let ask = opened_at(&mut zoom, &mut window, id, Size::new(1920.0, 1080.0));
+        assert_eq!(zoom, ZoomState::new(UiZoom::P150));
+        assert_eq!(
+            ask,
+            WindowAsk {
+                id: Some(id),
+                resize: None,
+                min_size: LAYOUT_MIN,
+            }
+        );
+        // The same step again asks nothing; a second Opened resends.
+        let size = Size::new(1280.0, 720.0);
+        let again = window.on_event(&mut zoom, id, size, UiZoom::P150, false);
+        assert_eq!(again.min_size, None);
+        let reopened = opened_at(&mut zoom, &mut window, id, Size::new(1920.0, 1080.0));
+        assert_eq!(reopened.min_size, LAYOUT_MIN);
+    }
+
+    #[test]
+    fn a_boot_at_200_on_a_small_screen_shows_150_and_its_minimum() {
+        let id = window::Id::unique();
+        let mut zoom = ZoomState::new(UiZoom::P200);
+        let mut window = ZoomWindow::default();
+        let ask = opened_at(&mut zoom, &mut window, id, Size::new(1366.0, 1000.0));
+        assert_eq!((zoom.chosen, zoom.shown), (UiZoom::P200, UiZoom::P150));
+        assert_eq!(ask.min_size, LAYOUT_MIN);
+        assert_eq!(ask.resize, None, "only a pick asks the window to grow");
+    }
+
+    #[test]
+    fn a_pick_too_big_for_the_window_shows_the_largest_step_and_asks_to_grow_once() {
+        let id = window::Id::unique();
+        let mut zoom = ZoomState::new(UiZoom::P100);
+        let mut window = ZoomWindow::default();
+        let _ = opened_at(&mut zoom, &mut window, id, Size::new(1200.0, 900.0));
+
+        zoom.pick(UiZoom::P200);
+        let ask = window.on_pick(&mut zoom);
+        assert_eq!((zoom.chosen, zoom.shown), (UiZoom::P200, UiZoom::P150));
+        // Grow to 1600×1200 OS px (ZM-3), asked in layout px at the 150 % now shown.
+        let resize = ask.resize.expect("a grow request");
+        assert!((resize.width - 1600.0 / 1.5).abs() < 1e-3, "{resize:?}");
+        assert!((resize.height - 800.0).abs() < 1e-3, "{resize:?}");
+        assert_eq!(ask.min_size, LAYOUT_MIN, "the 150 % minimum, once");
+        assert_eq!(ask.id, Some(id));
+
+        // The window manager grants it: iced reports it at 150 %, and the pick comes back.
+        let granted = window.on_event(&mut zoom, id, resize, UiZoom::P150, false);
+        assert_eq!(zoom.shown, UiZoom::P200);
+        assert_eq!(granted.resize, None);
+        assert_eq!(granted.min_size, LAYOUT_MIN, "now the 200 % minimum");
+        // A fixed point: the same window again asks nothing.
+        let size = Size::new(800.0, 600.0);
+        let again = window.on_event(&mut zoom, id, size, UiZoom::P200, false);
+        assert_eq!((again.resize, again.min_size), (None, None));
+        assert_eq!(zoom.shown, UiZoom::P200);
+    }
+
+    #[test]
+    fn a_pick_the_window_holds_asks_no_resize() {
+        let id = window::Id::unique();
+        let mut zoom = ZoomState::new(UiZoom::P100);
+        let mut window = ZoomWindow::default();
+        let _ = opened_at(&mut zoom, &mut window, id, Size::new(1920.0, 1200.0));
+        zoom.pick(UiZoom::P150);
+        let ask = window.on_pick(&mut zoom);
+        assert_eq!(zoom.shown, UiZoom::P150);
+        assert_eq!((ask.resize, ask.min_size), (None, LAYOUT_MIN));
+        // Back to 100 %: the smaller minimum goes out, still no resize.
+        zoom.pick(UiZoom::P100);
+        let ask = window.on_pick(&mut zoom);
+        assert_eq!((ask.resize, ask.min_size), (None, LAYOUT_MIN));
+        // Picking the step already shown sends nothing.
+        zoom.pick(UiZoom::P100);
+        let ask = window.on_pick(&mut zoom);
+        assert_eq!((ask.resize, ask.min_size), (None, None));
+    }
+
+    #[test]
+    fn a_resize_below_the_minimum_changes_only_the_step_shown() {
+        let id = window::Id::unique();
+        let mut zoom = ZoomState::new(UiZoom::P200);
+        let mut window = ZoomWindow::default();
+        let _ = opened_at(&mut zoom, &mut window, id, Size::new(1600.0, 1200.0));
+        assert_eq!(zoom.shown, UiZoom::P200);
+        // A tiling WM sets 1100×850 OS px (550×425 layout at 200 %): 125 % fits, 150 % not.
+        let size = Size::new(550.0, 425.0);
+        let ask = window.on_event(&mut zoom, id, size, UiZoom::P200, false);
+        assert_eq!((zoom.chosen, zoom.shown), (UiZoom::P200, UiZoom::P125));
+        assert_eq!(ask.resize, None, "a resize never asks for another");
+        assert_eq!(ask.min_size, LAYOUT_MIN);
+        // Enlarged later, the pick comes back.
+        let size = Size::new(1280.0, 960.0);
+        let _ = window.on_event(&mut zoom, id, size, UiZoom::P125, false);
+        assert_eq!(zoom.shown, UiZoom::P200);
+    }
+
+    /// C2: a size is read at the zoom iced converted it with, not the one shown since.
+    #[test]
+    fn a_size_converted_at_the_old_zoom_is_read_at_that_zoom() {
+        let id = window::Id::unique();
+        let mut zoom = ZoomState::new(UiZoom::P100);
+        let mut window = ZoomWindow::default();
+        let _ = opened_at(&mut zoom, &mut window, id, Size::new(1000.0, 750.0));
+        zoom.pick(UiZoom::P200);
+        let _ = window.on_pick(&mut zoom);
+        assert_eq!(zoom.shown, UiZoom::P125);
+        // A resize converted before the pick reached iced: 1000×750 OS px at 100 %. Read at
+        // the 125 % shown it would be 1250×937.5 OS px, which holds 150 %.
+        let size = Size::new(1000.0, 750.0);
+        let _ = window.on_event(&mut zoom, id, size, UiZoom::P100, false);
+        assert_eq!(zoom.shown, UiZoom::P125, "1000×750 OS px holds 125 %");
+    }
+
+    #[test]
+    fn an_unknown_window_keeps_the_pick_and_asks_nothing() {
+        let mut zoom = ZoomState::new(UiZoom::P100);
+        zoom.pick(UiZoom::P200);
+        let ask = ZoomWindow::default().on_pick(&mut zoom);
+        assert_eq!(ask, WindowAsk::default());
+        assert_eq!(zoom.shown, UiZoom::P200);
+    }
+
+    #[test]
+    fn opened_and_resized_reach_the_fit_and_nothing_else_does() {
+        let id = window::Id::unique();
+        let size = Size::new(800.0, 600.0);
+        let opened = window::Event::Opened {
+            position: None,
+            size,
+        };
+        assert!(matches!(
+            window_message(UiZoom::P150, id, opened),
+            Some(Message::WindowResized {
+                zoom: UiZoom::P150,
+                opened: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            window_message(UiZoom::P125, id, window::Event::Resized(size)),
+            Some(Message::WindowResized {
+                zoom: UiZoom::P125,
+                opened: false,
+                ..
+            })
+        ));
+        assert!(window_message(UiZoom::P100, id, window::Event::Focused).is_none());
     }
 
     /// The slot's line: kind, text and action label.
