@@ -20,6 +20,8 @@ pub trait SettingsHost {
     fn apply_audio(&mut self, audio: AudioSettings);
     fn rescan_nam_models(&mut self, dir: &str) -> Result<usize, String>;
     fn save(&mut self, settings: &Settings);
+    /// Writes the per-user `user.json`.
+    fn save_language(&mut self, language: i18n::Language) -> Result<(), String>;
     fn open_folder(&mut self, path: &str);
 }
 
@@ -55,6 +57,10 @@ impl SettingsHost for LiveHost<'_> {
         if let Err(e) = settings.save() {
             error!("Failed to save settings: {e}");
         }
+    }
+
+    fn save_language(&mut self, language: i18n::Language) -> Result<(), String> {
+        rustortion_ui::user_settings::save_language(language).map_err(|e| e.to_string())
     }
 
     fn open_folder(&mut self, path: &str) {
@@ -138,8 +144,17 @@ impl SettingsHandler {
             SettingsMessage::Scrolled(offset) => self.dialog.set_scroll(offset),
             SettingsMessage::LanguageChanged(lang) => {
                 i18n::set_language(lang);
-                settings.language = lang;
-                host.save(settings);
+                match host.save_language(lang) {
+                    // `user.json` is the source now; the legacy key goes at the next save.
+                    Ok(()) => settings.language = None,
+                    // Still on the legacy key (review C4): keep it current there instead.
+                    Err(e) if settings.language.is_some() => {
+                        error!("Failed to save the language, kept in settings.json: {e}");
+                        settings.language = Some(lang);
+                        host.save(settings);
+                    }
+                    Err(e) => error!("Failed to save the language: {e}"),
+                }
             }
         }
 
@@ -200,6 +215,10 @@ pub mod tests {
         pub opened: Vec<String>,
         /// Every rescan fails, as on a path that is not a folder.
         pub rescan_fails: bool,
+        /// `save_language` calls, in order.
+        pub languages: Vec<i18n::Language>,
+        /// Every `save_language` fails, as on an unwritable config folder.
+        pub language_fails: bool,
     }
 
     impl SettingsHost for FakeHost {
@@ -225,6 +244,14 @@ pub mod tests {
         }
         fn save(&mut self, settings: &Settings) {
             self.saved.push(settings.clone());
+        }
+        fn save_language(&mut self, language: i18n::Language) -> Result<(), String> {
+            self.languages.push(language);
+            if self.language_fails {
+                Err("read-only".to_owned())
+            } else {
+                Ok(())
+            }
         }
         fn open_folder(&mut self, path: &str) {
             self.opened.push(path.to_owned());
@@ -388,6 +415,75 @@ pub mod tests {
             "/bad",
             "the typed path stays to fix"
         );
+    }
+
+    // English picks only: the language is process-global and other tests here read English.
+    #[test]
+    fn a_language_pick_writes_user_json_and_drops_the_legacy_key() {
+        use i18n::Language;
+        for legacy in [None, Some(Language::ZhCn)] {
+            let mut settings = Settings {
+                language: legacy,
+                ..saved_settings()
+            };
+            let mut host = FakeHost::default();
+            let mut handler = SettingsHandler::new(&settings.audio);
+            send(
+                &mut handler,
+                &mut settings,
+                &mut host,
+                [SettingsMessage::LanguageChanged(Language::English)],
+            );
+            assert_eq!(host.languages, [Language::English], "{legacy:?}");
+            assert_eq!(settings.language, None, "{legacy:?}");
+            assert!(
+                host.saved.is_empty(),
+                "{legacy:?}: settings.json not written"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_language_write_falls_back_to_the_legacy_key_only_while_it_is_set() {
+        use i18n::Language;
+        // Migration pending: the legacy key is still the source, so it follows the pick.
+        let mut settings = Settings {
+            language: Some(Language::ZhCn),
+            ..saved_settings()
+        };
+        let mut host = FakeHost {
+            language_fails: true,
+            ..FakeHost::default()
+        };
+        let mut handler = SettingsHandler::new(&settings.audio);
+        send(
+            &mut handler,
+            &mut settings,
+            &mut host,
+            [SettingsMessage::LanguageChanged(Language::English)],
+        );
+        assert_eq!(host.languages, [Language::English]);
+        assert_eq!(settings.language, Some(Language::English));
+        assert_eq!(
+            host.saved.last().map(|s| s.language),
+            Some(Some(Language::English))
+        );
+
+        // `user.json` is the source: the key is never re-added.
+        let mut settings = saved_settings();
+        let mut host = FakeHost {
+            language_fails: true,
+            ..FakeHost::default()
+        };
+        send(
+            &mut handler,
+            &mut settings,
+            &mut host,
+            [SettingsMessage::LanguageChanged(Language::English)],
+        );
+        assert_eq!(host.languages, [Language::English]);
+        assert_eq!(settings.language, None);
+        assert!(host.saved.is_empty());
     }
 
     #[test]

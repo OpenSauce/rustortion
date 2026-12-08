@@ -41,6 +41,9 @@ pub mod messages;
 pub mod platform;
 #[cfg(feature = "render")]
 pub mod scenes;
+#[cfg(test)]
+mod scratch;
 pub mod stages;
 pub mod tabs;
 pub mod theme;
+pub mod user_settings;

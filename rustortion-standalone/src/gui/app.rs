@@ -149,9 +149,6 @@ impl AmplifierApp {
             debug!("Attempting to reconnect to MIDI controller: {controller_name}");
         }
 
-        // Set the global language from settings
-        i18n::set_language(settings.language);
-
         let hotkey_handler = HotkeyHandler::new(settings.hotkeys.clone());
 
         // Sync settings with the actually loaded preset so collapse keys stay consistent
@@ -788,6 +785,9 @@ impl<H: SettingsHost> SettingsHost for Rescans<H> {
     }
     fn save(&mut self, settings: &Settings) {
         self.host.save(settings);
+    }
+    fn save_language(&mut self, language: i18n::Language) -> Result<(), String> {
+        self.host.save_language(language)
     }
     fn open_folder(&mut self, path: &str) {
         self.host.open_folder(path);

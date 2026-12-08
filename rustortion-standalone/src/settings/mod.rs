@@ -1,6 +1,6 @@
 // src/gui/settings.rs
 use anyhow::{Context, Result};
-use log::{debug, info};
+use log::{debug, error, info};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -13,6 +13,7 @@ use crate::midi::MidiMapping;
 use rustortion_ui::hotkey::HotkeySettings;
 use rustortion_ui::tabs::Tab;
 use rustortion_ui::theme::ColorTheme;
+use rustortion_ui::user_settings;
 
 impl std::fmt::Display for AudioSettings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -95,8 +96,9 @@ pub struct Settings {
     pub migrated_from: Vec<PathBuf>,
     pub ir_bypassed: bool,
     pub selected_preset: Option<String>,
-    #[serde(default)]
-    pub language: Language,
+    /// Legacy: the language now lives in `user.json`; kept only until it is moved there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<Language>,
     #[serde(default)]
     pub hotkeys: HotkeySettings,
     #[serde(default)]
@@ -113,6 +115,36 @@ pub struct Settings {
     /// Engine output trim in dB; the recorder follows it.
     #[serde(default)]
     pub output_trim_db: f32,
+}
+
+/// The session language from `user_file`, and what stays in `settings.language` (review C2).
+/// Writes `user_file` only to migrate a legacy key into a file that holds no language yet.
+pub fn resolve_language(
+    legacy: Option<Language>,
+    user_file: &Path,
+) -> (Language, Option<Language>) {
+    match (user_settings::load_language_from(user_file), legacy) {
+        (Ok(Some(language)), _) => (language, None),
+        (Ok(None), Some(language)) => match user_settings::save_language_to(user_file, language) {
+            Ok(()) => {
+                info!("Moved the language to {}", user_file.display());
+                (language, None)
+            }
+            Err(e) => {
+                error!("Could not move the language out of settings.json: {e}");
+                (language, Some(language))
+            }
+        },
+        (Ok(None), None) => (Language::default(), None),
+        (Err(e), Some(language)) => {
+            error!("Could not read the language, using settings.json's: {e}");
+            (language, Some(language))
+        }
+        (Err(e), None) => {
+            error!("Could not read the language, using English: {e}");
+            (Language::default(), None)
+        }
+    }
 }
 
 /// How long the trims must be still before they are written to settings.json.
@@ -177,7 +209,9 @@ impl std::fmt::Display for Settings {
             "Selected Preset: {}",
             self.selected_preset.as_deref().unwrap_or("None")
         )?;
-        writeln!(f, "Language: {}", self.language)?;
+        if let Some(language) = self.language {
+            writeln!(f, "Language (not yet in user.json): {language}")?;
+        }
         writeln!(f, "Theme: {}", self.color_theme.key())?;
         writeln!(f, "Input Trim: {:+.1} dB", self.input_trim_db)?;
         writeln!(f, "Output Trim: {:+.1} dB", self.output_trim_db)?;
@@ -197,7 +231,7 @@ impl Default for Settings {
             migrated_from: Vec::new(),
             ir_bypassed: false,
             selected_preset: None,
-            language: Language::default(),
+            language: None,
             hotkeys: HotkeySettings::default(),
             collapsed_stages: HashMap::new(),
             active_tab: Tab::default(),
@@ -470,7 +504,11 @@ mod tests {
 
         let loaded = Settings::load_from(&path).unwrap();
         assert_eq!(loaded.color_theme, ColorTheme::TokyoNight);
-        assert_eq!(loaded.language, Language::ZhCn, "the rest still loads");
+        assert_eq!(
+            loaded.language,
+            Some(Language::ZhCn),
+            "the rest still loads"
+        );
         assert!(backups_in(dir.path()).is_empty());
 
         // A name from a newer build loads too, as the default.
@@ -574,6 +612,155 @@ mod tests {
             Settings::load_from(&path).unwrap().migrated_from,
             [PathBuf::from("/old/presets")]
         );
+    }
+
+    fn load_with_language(dir: &Path, language: Option<&str>) -> Settings {
+        let path = dir.join("settings.json");
+        let mut json = serde_json::to_value(Settings::default()).unwrap();
+        if let Some(language) = language {
+            json["language"] = language.into();
+        }
+        fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        Settings::load_from(&path).unwrap()
+    }
+
+    #[test]
+    fn the_legacy_language_key_loads_as_an_option() {
+        let dir = tempfile::tempdir().unwrap();
+        for (stored, expected) in [
+            (Some("zh-CN"), Some(Language::ZhCn)),
+            (Some("Chinese"), Some(Language::ZhCn)),
+            (Some("English"), Some(Language::English)),
+            (None, None),
+        ] {
+            assert_eq!(
+                load_with_language(dir.path(), stored).language,
+                expected,
+                "{stored:?}"
+            );
+        }
+        assert!(backups_in(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn saving_without_a_language_writes_no_language_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        Settings::default().save_to(&path).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(json.get("language").is_none(), "{json}");
+
+        let legacy = Settings {
+            language: Some(Language::ZhCn),
+            ..Settings::default()
+        };
+        legacy.save_to(&path).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(json["language"], "zh-CN", "a pending legacy key is kept");
+    }
+
+    fn user_json(dir: &Path) -> PathBuf {
+        dir.join("rustortion").join("user.json")
+    }
+
+    #[test]
+    fn resolve_prefers_a_valid_user_file_and_drops_the_legacy_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = user_json(dir.path());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, br#"{"language":"English","zoom":1.5}"#).unwrap();
+        let before = fs::read(&path).unwrap();
+
+        assert_eq!(
+            resolve_language(Some(Language::ZhCn), &path),
+            (Language::English, None)
+        );
+        assert_eq!(fs::read(&path).unwrap(), before, "nothing written");
+    }
+
+    #[test]
+    fn resolve_migrates_the_legacy_key_into_a_file_without_a_language() {
+        // Missing file: created.
+        let dir = tempfile::tempdir().unwrap();
+        let path = user_json(dir.path());
+        assert_eq!(
+            resolve_language(Some(Language::ZhCn), &path),
+            (Language::ZhCn, None)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(json, serde_json::json!({ "language": "zh-CN" }));
+
+        // A valid object without the key: merged, other keys kept.
+        fs::write(&path, br#"{"zoom":1.25}"#).unwrap();
+        assert_eq!(
+            resolve_language(Some(Language::ZhCn), &path),
+            (Language::ZhCn, None)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({ "language": "zh-CN", "zoom": 1.25 })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_keeps_the_legacy_key_when_the_migration_cannot_write() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = user_json(dir.path());
+        let folder = path.parent().unwrap();
+        fs::create_dir(folder).unwrap();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o555)).unwrap();
+        // Root ignores the mode: nothing to prove there.
+        let probe_ok = fs::write(folder.join("probe"), b"").is_ok();
+
+        // No `user.json` reads as `Ok(None)`, so resolve takes the migrate branch and its write fails.
+        let read = user_settings::load_language_from(&path);
+        let result = resolve_language(Some(Language::ZhCn), &path);
+        let written = path.exists();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
+        if probe_ok {
+            return;
+        }
+        assert!(matches!(read, Ok(None)), "{read:?}");
+        assert_eq!(result, (Language::ZhCn, Some(Language::ZhCn)));
+        assert!(!written, "no user.json");
+    }
+
+    #[test]
+    fn resolve_without_a_file_or_a_legacy_key_is_english_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = user_json(dir.path());
+        assert_eq!(resolve_language(None, &path), (Language::English, None));
+        assert!(!path.exists(), "nothing written");
+    }
+
+    #[test]
+    fn resolve_uses_and_keeps_the_legacy_key_over_an_unreadable_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = user_json(dir.path());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"{ broken").unwrap();
+
+        assert_eq!(
+            resolve_language(Some(Language::ZhCn), &path),
+            (Language::ZhCn, Some(Language::ZhCn))
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"{ broken", "nothing written");
+        assert_eq!(names_in(path.parent().unwrap()), ["user.json"], "no backup");
+    }
+
+    #[test]
+    fn resolve_an_unreadable_file_without_a_legacy_key_is_english() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = user_json(dir.path());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, br#"{"language":"Klingon"}"#).unwrap();
+
+        assert_eq!(resolve_language(None, &path), (Language::English, None));
+        assert_eq!(fs::read(&path).unwrap(), br#"{"language":"Klingon"}"#);
     }
 
     #[test]

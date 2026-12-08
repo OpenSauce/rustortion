@@ -36,6 +36,7 @@ use rustortion_ui::handlers::preset::{PresetHandler, report_preset_setup};
 use rustortion_ui::handlers::preset_io::PresetIo;
 use rustortion_ui::history::{HistoryHandle, HistoryMark, UNDO_LINE};
 use rustortion_ui::hotkey::HotkeySettings;
+use rustortion_ui::i18n::Language;
 use rustortion_ui::messages::{Message, PresetMessage, StoreOp};
 use rustortion_ui::tabs::Tab;
 use rustortion_ui::theme::ColorTheme;
@@ -611,6 +612,11 @@ fn boot(
     }
     let restore = Some(RestorePhase::new(boot_size, requested));
 
+    // Here, not in `startup`, which tests call: they must not read the real `user.json`.
+    apply_user_language(
+        rustortion_ui::user_settings::user_file().as_deref(),
+        rustortion_ui::i18n::set_language,
+    );
     let tuner = TunerGuard::open(&shared_state);
     let shared = startup(&params, &shared_state, ctx.nice_context.clone());
     // One library and worker per open editor, so its poll sees other windows' saves.
@@ -631,6 +637,17 @@ fn boot(
             EditorMessage::PresetsReady(ReadyMessage::new(ready_result(answer)))
         }),
     )
+}
+
+/// Hands `user.json`'s language to `set`; a missing, empty or unreadable file leaves it as is.
+/// Never writes; the plugin never reads `settings.json`.
+pub fn apply_user_language(path: Option<&Path>, set: impl FnOnce(Language)) {
+    let Some(path) = path else { return };
+    match rustortion_ui::user_settings::load_language_from(path) {
+        Ok(Some(language)) => set(language),
+        Ok(None) => {}
+        Err(e) => log::warn!("Keeping the current language: {e}"),
+    }
 }
 
 /// The editor's state, seeded from what the plugin already applied.
@@ -1073,6 +1090,38 @@ mod tests {
     fn editor_for(params: &Arc<RustortionParams>) -> SharedApp<PluginBackend> {
         let gui = GuiContext::new(Arc::new(SilentHost));
         startup(params, &Arc::new(SharedState::default()), gui)
+    }
+
+    /// `boot`'s read, on a scratch `user.json`. A recording setter, not the global: other
+    /// tests in this binary assert English text while this one runs.
+    #[test]
+    fn the_editor_takes_the_language_from_user_json_and_keeps_it_otherwise() {
+        let dir = crate::factory::scratch::ScratchDir::new("user-language");
+        let path = dir.path().join("user.json");
+        let applied = |path: Option<&Path>| {
+            let mut set = None;
+            apply_user_language(path, |l| set = Some(l));
+            set
+        };
+
+        std::fs::write(&path, br#"{"language":"zh-CN"}"#).unwrap();
+        assert_eq!(applied(Some(&path)), Some(Language::ZhCn));
+        std::fs::write(&path, br#"{"language":"English","zoom":1.25}"#).unwrap();
+        assert_eq!(applied(Some(&path)), Some(Language::English));
+
+        for unchanged in [&b"{ corrupt"[..], br#"{"language":"Klingon"}"#, b"{}"] {
+            std::fs::write(&path, unchanged).unwrap();
+            assert_eq!(applied(Some(&path)), None);
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                unchanged,
+                "the read writes nothing"
+            );
+        }
+        assert_eq!(applied(Some(&dir.path().join("absent.json"))), None);
+        assert_eq!(applied(None), None, "no config folder");
+        let entries = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(entries, 1, "no backup, no temp");
     }
 
     #[test]

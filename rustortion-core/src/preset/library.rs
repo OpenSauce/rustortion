@@ -400,7 +400,7 @@ pub fn user_preset_dir_from(
 ) -> Option<PathBuf> {
     match override_dir {
         Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
-        _ => config_dir.map(|config| config.join("rustortion").join("presets")),
+        _ => config_dir.map(|config| crate::user_config_dir_in(&config).join("presets")),
     }
 }
 
