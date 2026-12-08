@@ -1185,6 +1185,42 @@ mod tests {
         assert!(!selects_ir(no_ir));
     }
 
+    fn shipped(name: &str) -> Preset {
+        rustortion_core::preset::load_factory_presets()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.name == name)
+            .unwrap()
+    }
+
+    /// DEF-1: NAM Starter turns the cab off and picks none; every other shipped preset turns
+    /// it back on (Bitey after NAM Starter), Crunch included, though it names no IR.
+    #[test]
+    fn shipped_presets_set_the_ir_switch() {
+        let nam = shipped("NAM Starter");
+        assert_eq!(bypass_messages(nam.clone()), [true]);
+        assert!(!selects_ir(nam));
+        for name in [
+            "Bitey",
+            "Clean",
+            "Clean Eb",
+            "Clean Overdrive",
+            "Crunch",
+            "Djent",
+            "Djent Eb",
+            "Funky Bass",
+            "High Gain",
+            "Petrucci",
+            "Sabbath",
+        ] {
+            assert_eq!(bypass_messages(shipped(name)), [false], "{name}");
+        }
+        assert!(
+            !selects_ir(shipped("Crunch")),
+            "Crunch keeps the cab it finds"
+        );
+    }
+
     /// A preset directory beside the test binary (on disk, not tmpfs), removed on drop.
     struct ScratchDir(std::path::PathBuf);
 

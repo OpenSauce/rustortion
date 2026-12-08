@@ -230,14 +230,15 @@ mod tests {
         assert_eq!(preset.ir_enabled, Some(false));
     }
 
-    /// Shipped presets keep today's IR behaviour: none stores `ir_enabled`, and a re-save
-    /// writes exactly the pre-`ir_enabled` key set. Read-only.
+    /// DEF-1: every shipped preset stores its IR switch, so picking one sets the cab: NAM
+    /// Starter off (no cabinet), the rest on. A re-save writes the legacy keys plus `ir_enabled`.
     #[test]
-    fn shipped_presets_load_unchanged() {
-        const LEGACY_KEYS: [&str; 8] = [
+    fn shipped_presets_store_their_ir_switch() {
+        const KEYS: [&str; 9] = [
             "author",
             "description",
             "input_filters",
+            "ir_enabled",
             "ir_level",
             "ir_name",
             "name",
@@ -246,11 +247,12 @@ mod tests {
         ];
         for file in FACTORY_MANIFEST {
             let (stem, content) = (file.stem, file.json);
+            let expected = stem != "NAM_Starter";
             let file: serde_json::Value = serde_json::from_str(content).unwrap();
-            assert!(file.get("ir_enabled").is_none(), "{stem} ships ir_enabled");
+            assert_eq!(file["ir_enabled"], expected, "{stem}");
 
             let preset: Preset = serde_json::from_str(content).unwrap();
-            assert_eq!(preset.ir_enabled, None, "{stem}");
+            assert_eq!(preset.ir_enabled, Some(expected), "{stem}");
 
             let resaved = serde_json::to_value(&preset).unwrap();
             let keys: Vec<&str> = resaved
@@ -259,7 +261,8 @@ mod tests {
                 .keys()
                 .map(String::as_str)
                 .collect();
-            assert_eq!(keys, LEGACY_KEYS, "{stem}");
+            assert_eq!(keys, KEYS, "{stem}");
         }
+        assert_eq!(FACTORY_MANIFEST.len(), 12, "every shipped preset checked");
     }
 }
