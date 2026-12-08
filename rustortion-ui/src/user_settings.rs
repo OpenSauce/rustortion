@@ -108,10 +108,9 @@ fn write_language(path: &Path, language: Language, secs: u64) -> Result<(), Erro
         Err(e) if e.kind() == io::ErrorKind::NotFound => Map::new(),
         Err(e) => return Err(Error::Read(path.to_owned(), e)),
     };
-    map.insert(
-        LANGUAGE_KEY.to_owned(),
-        serde_json::to_value(language).unwrap_or(Value::Null),
-    );
+    let value = serde_json::to_value(language)
+        .map_err(|e| Error::Write(path.to_owned(), io::Error::other(e)))?;
+    map.insert(LANGUAGE_KEY.to_owned(), value);
     let json = serde_json::to_vec_pretty(&Value::Object(map))
         .map_err(|e| Error::Write(path.to_owned(), io::Error::other(e)))?;
     replace(path, &json).map_err(|e| Error::Write(path.to_owned(), e))
