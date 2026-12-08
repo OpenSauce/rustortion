@@ -10,6 +10,7 @@ pub mod status;
 pub mod tree;
 mod view;
 
+pub use pane::STAGE_SCROLL_ID;
 pub use view::{FILTER_ID, NamViewContext};
 
 #[derive(Debug, Default)]
