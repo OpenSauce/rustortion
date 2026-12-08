@@ -601,6 +601,55 @@ pub fn stage_header<'a>(
     .into()
 }
 
+/// K-3 on a band that grows with a wrapped title (NU-1): the `NamPane` slots, `title` (the
+/// caller's, so it can dim and wrap its own way) in the title slot, every cell on the first line.
+pub fn nam_pane_header<'a>(
+    title: impl Into<Element<'a, Message>>,
+    idx: usize,
+    bypassed: bool,
+    (can_move_up, can_move_down): (bool, bool),
+) -> Element<'a, Message> {
+    // Only the title slot reads the theme, rate and dot; the caller draws the title.
+    let state = StageViewState {
+        is_collapsed: false,
+        can_move_up,
+        can_move_down,
+        bypassed,
+        theme: ColorTheme::DEFAULT,
+        engine_rate: 0,
+        gate_dot: None,
+    };
+    let mut title = Some(title.into());
+    let cells = header_slots(HeaderKind::NamPane)
+        .iter()
+        .map(|&slot| match slot {
+            HeaderSlot::Title => row![Space::new().width(SPACE_S), title.take()]
+                .width(Length::Fill)
+                .into(),
+            // ⏻ centred on the first line's 24 px, as ↑ ↓ × are.
+            HeaderSlot::Bypass => container(bypass_button(idx, bypassed))
+                .height(TARGET_CELL)
+                .align_y(Alignment::Center)
+                .into(),
+            // The tooltip sits on × only, not on the gap before it.
+            HeaderSlot::Remove => row![
+                Space::new().width(REMOVE_GAP),
+                tip(
+                    target_button("×", Some(Message::RemoveStage(idx)), theme::remove_button),
+                    tr!(nam_remove_stage_tip),
+                    tooltip::Position::Bottom,
+                ),
+            ]
+            .into(),
+            _ => header_slot(slot, "", idx, &state),
+        });
+    container(row(cells).align_y(Alignment::Start))
+        .padding(header_padding())
+        .width(Length::Fill)
+        .style(theme::band_on_rail)
+        .into()
+}
+
 /// Rail, then the header's lead-in, so the collapse cell starts where every header's does.
 const fn header_padding() -> Padding {
     Padding {
@@ -1052,5 +1101,34 @@ mod tests {
             header_slots(HeaderKind::NamPane),
             [Bypass, Title, MoveUp, MoveDown, Remove]
         );
+    }
+
+    #[test]
+    #[cfg(feature = "render")]
+    fn the_nam_pane_remove_has_a_tooltip_and_its_gap_does_not() {
+        use crate::scenes::render::render_element_hovered;
+        use iced::{Point, Size};
+        // Rows of the tooltip panel (the field colour) below the one-line 24 px band.
+        let theme = ColorTheme::Rail;
+        let [r, g, b, _] = theme.palette().field.into_rgba8();
+        let size = Size::new(400.0, 120.0);
+        let panel_rows = |x: f32| {
+            let header = nam_pane_header(text("NAM 1"), 0, false, (true, true));
+            let img = render_element_hovered(header, size, &theme.theme(), Point::new(x, 12.0))
+                .expect("render");
+            (TARGET_CELL as u32 + 1..img.height)
+                .filter(|&y| {
+                    (0..img.width).any(|x| {
+                        let i = ((y * img.width + x) * 4) as usize;
+                        img.rgba[i..i + 3] == [r, g, b]
+                    })
+                })
+                .count()
+        };
+        // × is the last 24 px cell; the 8 px gap is just before it.
+        let remove = size.width - TARGET_CELL / 2.0;
+        let gap = REMOVE_GAP.mul_add(-0.5, size.width - TARGET_CELL);
+        assert!(panel_rows(remove) > 0, "no tooltip on the pane's ×");
+        assert_eq!(panel_rows(gap), 0, "the gap before × opened a tooltip");
     }
 }

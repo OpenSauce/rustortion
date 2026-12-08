@@ -258,6 +258,12 @@ impl<B: ParamBackend> SharedApp<B> {
             models_dir: self.backend.nam_models_dir(),
             ir_bypassed: self.ir_cabinet_control.is_bypassed(),
             chain_full: self.stages.len() >= DEFAULT_CHAIN_CAPACITY,
+            input_filters_on: self.input_filter_config.hp_enabled
+                || self.input_filter_config.lp_enabled,
+            pitch_semitones: self.pitch_shift_control.get_semitones(),
+            ir_selected: self.ir_cabinet_control.get_selected_ir().is_some(),
+            open_settings: self.open_settings_message(),
+            host_owns_rate: !self.backend.capabilities().has_settings_dialog,
         };
         view_tab_panel(on_list_edge(self.nam_browser.view(&ctx)))
     }

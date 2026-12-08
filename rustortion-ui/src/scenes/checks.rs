@@ -145,9 +145,18 @@ fn an_off_filter_dims_its_slider_but_not_its_name_and_still_drags() {
 /// The left and right x of the sheet: the run of exact window colour through row `y`,
 /// which under the scrim only the sheet has.
 fn sheet_edges(r: &Rendered, y: u32, window: Color) -> (u32, u32) {
+    // The run through the centre: a scrimmed pixel behind the sheet can match the window colour.
     let want = rgb(window);
-    let xs: Vec<u32> = (0..r.width).filter(|&x| pixel(r, x, y) == want).collect();
-    (*xs.first().expect("sheet"), *xs.last().expect("sheet"))
+    let mid = r.width / 2;
+    assert_eq!(pixel(r, mid, y), want, "sheet at the centre of row {y}");
+    let left = (0..mid)
+        .rev()
+        .find(|&x| pixel(r, x, y) != want)
+        .map_or(0, |x| x + 1);
+    let right = (mid..r.width)
+        .find(|&x| pixel(r, x, y) != want)
+        .map_or(r.width - 1, |x| x - 1);
+    (left, right)
 }
 
 #[test]

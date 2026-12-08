@@ -211,11 +211,14 @@ pub struct Translations {
     pub nam_rate_mismatch_tooltip: &'static str,
     pub nam_rate_model: &'static str,
     pub nam_rate_engine: &'static str,
-    pub nam_rate_fix_prefix: &'static str,
-    pub nam_rate_fix_device: &'static str,
-    pub nam_rate_fix_and: &'static str,
-    pub nam_rate_fix_oversampling: &'static str,
+    pub nam_rate_fix_os: &'static str,
+    pub nam_rate_fix_rate: &'static str,
+    pub nam_rate_fix_both: &'static str,
+    pub nam_rate_fix_host_rate: &'static str,
+    pub nam_rate_fix_host_both: &'static str,
+    pub open_settings: &'static str,
     pub nam_model_not_found: &'static str,
+    pub nam_model_not_in_folder: &'static str,
     pub nam_input_gain: &'static str,
     pub nam_output_gain: &'static str,
     pub nam_mix: &'static str,
@@ -633,15 +636,18 @@ pub static EN: Translations = Translations {
     nam_native_rate: "Native rate",
     nam_rate_mismatch_title: "BYPASSED: sample rate mismatch",
     nam_rate_mismatch_short: "Sample rate mismatch",
-    nam_rate_mismatch_explain: "NAM models are not resampled, so this stage passes the dry signal through unchanged.",
+    nam_rate_mismatch_explain: "NAM models are not resampled: the dry signal passes through.",
     nam_rate_mismatch_tooltip: "Different rate from the engine: this model would be bypassed",
     nam_rate_model: "Model",
     nam_rate_engine: "Engine",
-    nam_rate_fix_prefix: "To use it: ",
-    nam_rate_fix_device: "set the audio device to",
-    nam_rate_fix_and: " and ",
-    nam_rate_fix_oversampling: "set oversampling to 1×",
+    nam_rate_fix_os: "To use it: set Oversampling to {}× in Settings.",
+    nam_rate_fix_rate: "To use it: set Sample Rate to {} in Settings (needs a restart).",
+    nam_rate_fix_both: "To use it: set Sample Rate to {} (needs a restart) and Oversampling to 1× in Settings.",
+    nam_rate_fix_host_rate: "To use it: set your host's sample rate to {}.",
+    nam_rate_fix_host_both: "To use it: set your host's sample rate to {}, and Oversampling to 1× in Settings.",
+    open_settings: "Open Settings",
     nam_model_not_found: "Model not found",
+    nam_model_not_in_folder: "{} is not in the models folder.",
     nam_input_gain: "Input",
     nam_output_gain: "Output",
     nam_mix: "Mix",
@@ -1053,11 +1059,14 @@ pub static ZH_CN: Translations = Translations {
     nam_rate_mismatch_tooltip: "与引擎采样率不同：该模型将被旁通",
     nam_rate_model: "模型",
     nam_rate_engine: "引擎",
-    nam_rate_fix_prefix: "启用方法：",
-    nam_rate_fix_device: "将音频设备设为",
-    nam_rate_fix_and: "，并",
-    nam_rate_fix_oversampling: "将过采样设为 1×",
+    nam_rate_fix_os: "启用方法：在设置中将过采样设为 {}×。",
+    nam_rate_fix_rate: "启用方法：在设置中将采样率设为 {}（需要重启）。",
+    nam_rate_fix_both: "启用方法：在设置中将采样率设为 {}（需要重启），并将过采样设为 1×。",
+    nam_rate_fix_host_rate: "启用方法：将宿主的采样率设为 {}。",
+    nam_rate_fix_host_both: "启用方法：将宿主的采样率设为 {}，并在设置中将过采样设为 1×。",
+    open_settings: "打开设置",
     nam_model_not_found: "未找到模型",
+    nam_model_not_in_folder: "模型文件夹中没有 {}。",
     nam_input_gain: "输入",
     nam_output_gain: "输出",
     nam_mix: "混合",
@@ -1711,6 +1720,52 @@ mod tests {
                 |t| t.nam_hint_add_first,
                 "Add an empty NAM stage",
                 "添加一个空的 NAM 模块",
+            ),
+        ];
+        for (get, en, zh) in keys {
+            assert_eq!((get(&EN), get(&ZH_CN)), (en, zh));
+        }
+    }
+
+    /// RL-4 §L: the NAM stage unit's missing line and rate fix sentences (NU-7, RM-1…RM-3).
+    #[test]
+    fn nam_stage_unit_keys_match_rl4_section_l() {
+        let keys: [(Getter, &str, &str); 8] = [
+            (
+                |t| t.nam_model_not_in_folder,
+                "{} is not in the models folder.",
+                "模型文件夹中没有 {}。",
+            ),
+            (
+                |t| t.nam_rate_fix_os,
+                "To use it: set Oversampling to {}× in Settings.",
+                "启用方法：在设置中将过采样设为 {}×。",
+            ),
+            (
+                |t| t.nam_rate_fix_rate,
+                "To use it: set Sample Rate to {} in Settings (needs a restart).",
+                "启用方法：在设置中将采样率设为 {}（需要重启）。",
+            ),
+            (
+                |t| t.nam_rate_fix_both,
+                "To use it: set Sample Rate to {} (needs a restart) and Oversampling to 1× in Settings.",
+                "启用方法：在设置中将采样率设为 {}（需要重启），并将过采样设为 1×。",
+            ),
+            (
+                |t| t.nam_rate_fix_host_rate,
+                "To use it: set your host's sample rate to {}.",
+                "启用方法：将宿主的采样率设为 {}。",
+            ),
+            (
+                |t| t.nam_rate_fix_host_both,
+                "To use it: set your host's sample rate to {}, and Oversampling to 1× in Settings.",
+                "启用方法：将宿主的采样率设为 {}，并在设置中将过采样设为 1×。",
+            ),
+            (|t| t.open_settings, "Open Settings", "打开设置"),
+            (
+                |t| t.nam_rate_mismatch_explain,
+                "NAM models are not resampled: the dry signal passes through.",
+                "NAM 模型不会被重采样，因此该模块会直接输出未处理的干信号。",
             ),
         ];
         for (get, en, zh) in keys {
