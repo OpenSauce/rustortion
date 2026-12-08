@@ -1339,7 +1339,6 @@ fn nam_tags() -> Vec<Message> {
     ]
 }
 
-/// A standalone scene with `overlay` open over the AMP tab, in Rail.
 /// 200 % picked, 150 % shown: what the standalone's fit leaves in a 1200×900 window (ZM-4).
 const fn zoom_too_small(app: &mut SharedApp<SceneBackend>) {
     app.zoom = ZoomState {
@@ -1348,6 +1347,7 @@ const fn zoom_too_small(app: &mut SharedApp<SceneBackend>) {
     };
 }
 
+/// A standalone scene with `overlay` open over the AMP tab, in Rail.
 const fn dialog(id: &'static str, overlay: dialogs::Overlay) -> Scene {
     Scene::new(id, Shell::Standalone, (800.0, 600.0), dialogs::under_sheet)
         .with_theme(ColorTheme::Rail)
