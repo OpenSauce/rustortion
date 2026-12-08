@@ -1314,8 +1314,8 @@ fn line_baselines(r: &Rendered, window: [u8; 3], lines: usize) -> Vec<u32> {
 
 #[test]
 fn row_2_holds_the_meter_and_the_chain_line_grows_upward_from_the_bottom() {
-    // Layout C at 800×600 standalone. Row 2 (55–80) holds the 6 px OUT bar centred on it,
-    // 64.5–70.5, so rows 65–69 are wholly green; the tab row is below it.
+    // Layout C at 800×600 standalone. Row 2 (55–80) is the level blocks' two lines, 11 + 14
+    // px; line 1 (55–66) centres the 6 px bars, 57.5–63.5, so rows 58–62 are wholly green.
     let one = by_id("standalone-signal-row-rail-800x600").expect("scene");
     let three = by_id("standalone-chain-wrap-800x600").expect("scene");
     let mut baselines = Vec::new();
@@ -1326,7 +1326,7 @@ fn row_2_holds_the_meter_and_the_chain_line_grows_upward_from_the_bottom() {
         let bar = bar_rows(&r, p.success);
         assert_eq!(
             (bar.first().copied(), bar.last().copied(), bar.len()),
-            (Some(65), Some(69), 5),
+            (Some(58), Some(62), 5),
             "{}: bar rows {bar:?}",
             scene.id
         );
@@ -1415,5 +1415,112 @@ fn row_2_ends_on_the_column_s_right_edge_with_the_readouts_and_the_gear() {
             levels.abs_diff(readouts) <= 1 && levels.abs_diff(gear) <= 1,
             "{id}: row 2 ends at {levels}, readouts at {readouts}, ⚙ at {gear} ({ends:?})"
         );
+    }
+}
+
+// -- Level blocks (RL-3i) -----------------------------------------------------------------
+
+/// The left-most inked x in rows `ys`.
+fn first_ink_in(r: &Rendered, ys: std::ops::Range<u32>, window: [u8; 3]) -> u32 {
+    (0..r.width)
+        .find(|&x| ys.clone().any(|y| pixel(r, x, y) != window))
+        .expect("ink")
+}
+
+/// The run of non-window pixels on row `y` starting at the first one at or after `from`.
+fn ink_run(r: &Rendered, y: u32, from: u32, window: [u8; 3]) -> (u32, u32) {
+    let start = (from..r.width)
+        .find(|&x| pixel(r, x, y) != window)
+        .expect("ink");
+    let end = (start..r.width)
+        .find(|&x| pixel(r, x, y) == window)
+        .unwrap_or(r.width);
+    (start, end)
+}
+
+#[test]
+fn the_in_block_starts_with_the_tabs_and_the_out_block_ends_with_the_gear() {
+    // Layout C: IN's first ink is the tab row's (the column's left edge); OUT's last ink is
+    // the ⚙'s, in both hosts and in the 1040 column (±1 px).
+    for id in [
+        "standalone-amp-800x600",
+        "plugin-amp-900x700",
+        "standalone-amp-1700x800",
+        "standalone-levels-trim-800x600",
+    ] {
+        let scene = by_id(id).expect("scene");
+        let r = render(&scene).expect("render");
+        let window = rgb(scene.theme.palette().window);
+        let tabs = TAB_HAIRLINE + 1 - TAB_ROW..TAB_HAIRLINE - 6;
+        let (row_2, tab) = (
+            first_ink_in(&r, 55..80, window),
+            first_ink_in(&r, tabs, window),
+        );
+        assert!(
+            row_2.abs_diff(tab) <= 1,
+            "{id}: row 2 starts at {row_2}, tabs at {tab}"
+        );
+        let (out, gear) = (last_ink(&r, 55..80, window), last_ink(&r, 20..45, window));
+        assert!(
+            out.abs_diff(gear) <= 1,
+            "{id}: row 2 ends at {out}, ⚙ at {gear}"
+        );
+    }
+}
+
+#[test]
+fn the_bars_are_56_px_and_112_in_the_1040_column() {
+    // SG-3: the track, then 2 px, then the 6 px clip mark; on row 60, inside the 6 px bar.
+    for (id, track) in [
+        ("standalone-amp-800x600", 56),
+        ("standalone-amp-1700x800", 112),
+    ] {
+        let scene = by_id(id).expect("scene");
+        let r = render(&scene).expect("render");
+        let window = rgb(scene.theme.palette().window);
+        // Row 60 is above the word's glyphs, so the IN track is its first run.
+        let (start, end) = ink_run(&r, 60, 0, window);
+        assert!(
+            (end - start).abs_diff(track) <= 1,
+            "{id}: track {start}–{end}"
+        );
+        let mark = ink_run(&r, 60, end, window);
+        assert!(
+            (mark.0 - end).abs_diff(2) <= 1 && (mark.1 - mark.0).abs_diff(6) <= 1,
+            "{id}: mark {mark:?} after a track ending {end}"
+        );
+    }
+}
+
+#[test]
+fn a_latched_meter_is_outlined_under_the_pointer_and_a_clear_one_is_not() {
+    // SG-5: hovering the meter draws a 1 px raised outline only while its mark is latched.
+    let at = Point::new(70.0, 60.0);
+    for (id, outlined) in [
+        ("standalone-levels-clip-800x600", true),
+        ("standalone-amp-800x600", false),
+    ] {
+        let scene = by_id(id).expect("scene");
+        let app = scene.app();
+        let theme = app.iced_theme();
+        let rest = render_element(scene.root(&app), scene.size, &theme).expect("render");
+        let hovered =
+            render_element_hovered(scene.root(&app), scene.size, &theme, at).expect("render");
+        // Row 2 and its neighbours only: the list below draws a time-dependent row.
+        let diffs: Vec<_> = (46..90)
+            .flat_map(|y| (0..rest.width).map(move |x| (x, y)))
+            .filter(|&(x, y)| pixel(&rest, x, y) != pixel(&hovered, x, y))
+            .collect();
+        if outlined {
+            assert!(!diffs.is_empty(), "{id}: no outline");
+            assert!(
+                diffs
+                    .iter()
+                    .all(|&(x, y)| (20..140).contains(&x) && (55..66).contains(&y)),
+                "{id}: drawn outside the IN meter's line: {diffs:?}"
+            );
+        } else {
+            assert_eq!(diffs, [], "{id}");
+        }
     }
 }

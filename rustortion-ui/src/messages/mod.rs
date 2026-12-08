@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+use crate::backend::Trim;
 use crate::components::status_slot::HintKey;
 use crate::stages::{StageConfig, StageType};
 use crate::tabs::Tab;
@@ -94,6 +95,8 @@ pub enum Message {
 
     // Peak meter messages
     PeakMeterUpdate,
+    /// The IN and OUT level blocks in row 2 (RL-3 SG-5, SG-6).
+    Levels(LevelsMessage),
     /// The stage-meter poll's tick (NG-4), at the time it fired.
     StageMeterPoll(iced::time::Instant),
 
@@ -119,6 +122,27 @@ pub enum StatusMessage {
     },
     /// The pointer left the control `key`.
     HintEnd(HintKey),
+}
+
+/// A level block's trim and clip mark; `Trim` names the block (IN or OUT).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LevelsMessage {
+    /// The trim slider moved under a drag (or a key step) to this many dB.
+    TrimDragged(Trim, f32),
+    /// Ctrl/Cmd-click on the trim slider: back to 0 dB, no gesture (SG-6).
+    TrimReset(Trim),
+    /// The drag on the trim slider was released.
+    TrimReleased(Trim),
+    /// The pointer left the trim slider.
+    TrimLeft(Trim),
+    /// The latched clip mark was clicked (SG-5).
+    ClearClip(Trim),
+}
+
+impl From<LevelsMessage> for Message {
+    fn from(msg: LevelsMessage) -> Self {
+        Self::Levels(msg)
+    }
 }
 
 impl From<StatusMessage> for Message {

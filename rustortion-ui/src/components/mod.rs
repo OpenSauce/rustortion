@@ -1,6 +1,7 @@
 pub mod dialogs;
 pub mod input_filter_control;
 pub mod ir_cabinet_control;
+pub mod level_block;
 pub mod minimap;
 pub mod nam_browser;
 pub mod peak_meter;

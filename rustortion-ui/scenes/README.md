@@ -7,7 +7,7 @@ Headless renders of the shared GUI (`SharedApp::view`) from the scene library in
 - `HASHES`: the sha256 of every `<id>/rustortion.png`.
 
 A scene is fixed data (`SceneBackend`: four presets, a seven-stage chain with one NAM stage, five
-IRs, 48 kHz, a −12.5 dB meter reading), plugin or standalone capabilities, a logical size at scale
+IRs, 48 kHz, IN and OUT peaks of −18.4 and −12.5 dB, trims at 0 dB), plugin or standalone capabilities, a logical size at scale
 1.0, and the messages sent through `update` before drawing (the tab), plus an optional `prepare`
 step for state no message reaches (the cabinet with no IR). The NAM catalog comes from the tiny
 models in `src/scenes/nam/`. Every scene draws the default palette (Tokyo Night,
@@ -65,12 +65,18 @@ other scene has no stage meters, so no dot): closed at rest (grey ring), open (g
 with the pointer's hint and in Tokyo Night), closing (green ring), collapsed and open, bypassed
 (`BYPASSED`, no dot), and the plugin with no reading (dash, its hint) and open. `zh_cn()` adds
 `standalone-gate-zh-rail-800x600`, closed with its hint.
-Layout C (user 2026-12-08): row 2 is the levels row, where the engine meters (the standalone today):
-`OUT`, the built bar and its value at its right end, the value's last ink on the column's right edge
-with `CPU 18%` and the ⚙; no `CLIP!` text. The chain is the window's last row, the chain line: `IN ›`,
+Layout C (user 2026-12-08): row 2 is the levels row, in both hosts (RL-3 SG-2…SG-6, RL-3i): the IN
+block from the column's left edge, the OUT block with its last ink on the right edge, in line with
+`CPU 18%` and the ⚙. Each block is its word, then the peak bar (−6 dB tick, clip mark) and value over
+the trim slider and its value; the bars are 56 px, 112 px once the column is 1040 (`standalone-amp-1700x800`).
+`standalone-levels-clip-800x600` has both clip marks latched after the levels dropped, IN trimmed +6 dB,
+and the slot's sticky `Input clipped` warning; `standalone-levels-trim-800x600` and
+`plugin-levels-trim-900x700` have the trims dragged to −12.5 dB (IN) and +6.0 dB (OUT). `zh_cn()` adds
+`standalone-levels-{widest,silence,clip}-zh-800x600`: the widest values in the 58 px value column,
+`-∞ 分贝` at silence, and the clip warning in ZH. The chain is the window's last row, the chain line: `IN ›`,
 the chain's words, `CAB › OUT`, all words. `standalone-signal-row-rail-800x600` and
 `plugin-signal-row-rail-900x700` are its end state: a Graphic EQ before Delay, Preamp and Reverb bypassed
-(struck through); the plugin has no meter, so no row 2. `standalone-chain-wrap-800x600` loads a 40-stage
+(struck through). `standalone-chain-wrap-800x600` loads a 40-stage
 chain shifted +2 (`Pitch +2` leads it) so the chain line wraps to three lines and grows upward (SG-15);
 it has bypassed stages and a NAM stage whose model is not in the registry (warning colour and "!").
 `standalone-chain-empty-800x600` has no stages (`IN › HP/LP › CAB › OUT`, SG-16). The two-NAM scene
