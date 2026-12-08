@@ -397,10 +397,11 @@ static SEED_FAILURE_SHOWN: AtomicBool = AtomicBool::new(false);
 
 /// The selected preset as the restore rules show it, from the persisted state now.
 fn shown_target(params: &RustortionParams, shared: &SharedState) -> Option<PresetRef> {
-    let (identity, chained) = params.chain_state.identity();
+    let (identity, chained, fresh) = params.chain_state.identity();
     shown_ref(
         identity.as_ref().map(|(r, i)| (r, *i)),
         chained,
+        fresh,
         params.preset_idx.value(),
         shared.embedded(),
     )
@@ -566,17 +567,22 @@ pub fn apply_ui(app: &mut SharedApp<PluginBackend>, message: Message) -> UpdateR
         Trigger::Saved(written) => after == Some(&written) || moved,
         Trigger::Moves { reply } => moved && !(reply && is_repoint(before.as_ref(), after)),
     };
-    if capture {
-        capture_selected(app);
+    if capture
+        && capture_selected(app)
+        && let Some(selected) = app.preset_handler.selected_ref()
+    {
+        // DEF-1: the next fresh insert starts here.
+        app.backend.shared_state().remember_preset(&selected.name);
     }
     result
 }
 
 /// Record the selected preset and write its host number (PS-5b §1). On the embedded
 /// read-only list a manifest name is its `Factory` entry at its manifest position.
-fn capture_selected(app: &SharedApp<PluginBackend>) {
+/// True if recorded (a stale editor's capture is refused).
+fn capture_selected(app: &SharedApp<PluginBackend>) -> bool {
     let Some(selected) = app.preset_handler.selected_ref().cloned() else {
-        return;
+        return false;
     };
     let embedded = app.backend.shared_state().embedded();
     let local = !app.backend.capabilities().has_preset_management;
@@ -610,7 +616,7 @@ fn capture_selected(app: &SharedApp<PluginBackend>) {
             (selected, preset, number)
         }
     };
-    app.backend.capture_preset(preset_ref, preset, number);
+    app.backend.capture_preset(preset_ref, preset, number)
 }
 
 fn boot(
@@ -686,6 +692,9 @@ pub fn startup(
     // all three are replaced by a `deactivate()`/`activate()` cycle, and
     // this window outlives that cycle. `PluginBackend` resolves each of them
     // from `SharedState` per call instead; `host_sync` follows later changes.
+
+    // Opened before the first activation: the fresh pick is made and recorded here (DEF-1).
+    crate::ensure_fresh_pick(params, shared_state);
 
     // The chain, current preset and revision in one read, then the preset index: a load
     // landing in between moves the counters, and the next sync catches it.

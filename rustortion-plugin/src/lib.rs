@@ -85,6 +85,8 @@ enum PluginTask {
     },
     /// Decode and install the cabinet the editor picked as IR request `request`.
     LoadIr { request: u64 },
+    /// Write `SharedState`'s remembered preset name to `user.json` (DEF-1); the latest wins.
+    RememberPreset,
     /// Report a problem detected on the audio thread. The audio thread only
     /// hands over a `&'static str` (no formatting, no allocation); the logging
     /// itself happens here, off the RT path, and each condition is reported at
@@ -189,6 +191,11 @@ pub(crate) struct SharedState {
     /// The user preset folder: host picks and the editor read it. Filled on first use from
     /// `user_preset_dir()`; `None` (embedded only) without one, and by default in tests.
     preset_dir: OnceLock<Option<PathBuf>>,
+    /// The per-user `user.json`: a fresh insert reads `last_preset`, picks write it. Filled on
+    /// first use from `user_settings::user_file()`; `None` (never read or written) in tests.
+    user_file: OnceLock<Option<PathBuf>>,
+    /// The name a queued `RememberPreset` writes; picks in a burst leave only the latest.
+    remembered_preset: Mutex<Option<String>>,
     /// The editor's bootstrap threads and closed workers, joined by the last drop (C3).
     preset_threads: Mutex<editor::PresetThreads>,
     /// Undo / Redo, kept across editor windows (UN-5). Never saved; the audio thread never
@@ -241,6 +248,8 @@ impl Default for SharedState {
             ir_loader: Mutex::new(None),
             embedded: OnceLock::new(),
             preset_dir: OnceLock::new(),
+            user_file: OnceLock::new(),
+            remembered_preset: Mutex::new(None),
             preset_threads: Mutex::new(editor::PresetThreads::default()),
             undo: editor::InstanceHistory::default(),
             sample_rate: AtomicU32::new(0),
@@ -280,6 +289,17 @@ fn default_preset_dir() -> Option<PathBuf> {
 /// Tests never touch the real config folder; each sets its own.
 #[cfg(test)]
 const fn default_preset_dir() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(not(test))]
+fn default_user_file() -> Option<PathBuf> {
+    rustortion_ui::user_settings::user_file()
+}
+
+/// Tests never touch the real `user.json`; each sets its own.
+#[cfg(test)]
+const fn default_user_file() -> Option<PathBuf> {
     None
 }
 
@@ -325,6 +345,101 @@ impl SharedState {
                 log::warn!("Preset folder not read for a host pick: {e:#}");
                 embedded.current_at(idx)
             }
+        }
+    }
+
+    /// The per-user `user.json`, if this process has one. Never on the audio thread.
+    pub(crate) fn user_file(&self) -> Option<&Path> {
+        self.user_file.get_or_init(default_user_file).as_deref()
+    }
+
+    /// What a fresh insert plays (DEF-1), recorded under `host_idx`: `user.json`'s
+    /// `last_preset` from the folder (else the embedded list), else NAM Starter from the
+    /// folder, then the embedded list. Reads disk: never on the audio thread. Never seeds.
+    pub(crate) fn fresh_pick(&self, host_idx: i32) -> Option<host_state::CurrentPreset> {
+        use rustortion_ui::user_settings::{DEFAULT_PRESET, load_last_preset_from};
+        let wanted = self.user_file().and_then(|path| {
+            load_last_preset_from(path)
+                .inspect_err(|e| log::warn!("No last preset for a fresh insert: {e}"))
+                .ok()
+                .flatten()
+        });
+        let embedded = self.embedded();
+        // Checked first so a fresh insert never creates the folder (`open` would).
+        let library = self
+            .preset_dir()
+            .filter(|dir| dir.is_dir())
+            .and_then(|dir| {
+                rustortion_core::preset::PresetLibrary::open(dir)
+                    .inspect_err(|e| log::warn!("Preset folder not read for a fresh insert: {e:#}"))
+                    .ok()
+            });
+        let paired =
+            |preset_ref: rustortion_core::preset::PresetRef,
+             preset: &rustortion_core::preset::Preset| host_state::CurrentPreset {
+                preset_ref,
+                host_idx,
+                preset: preset.clone(),
+            };
+        let from_embedded = |name: &str| {
+            embedded
+                .entries()
+                .iter()
+                .find(|e| e.preset.name == name)
+                .map(|e| paired(e.preset_ref.clone(), &e.preset))
+        };
+        // User file first; a deleted seeded preset is not reached (C1).
+        let from_folder = |name: &str| {
+            let library = library.as_ref()?;
+            let preset_ref = library.resolve_name(name)?;
+            let preset = library.get(&preset_ref)?;
+            Some(paired(preset_ref, preset))
+        };
+        let last = wanted.as_deref().and_then(|name| {
+            if library.is_some() {
+                from_folder(name)
+            } else {
+                from_embedded(name)
+            }
+        });
+        last.or_else(|| from_folder(DEFAULT_PRESET))
+            .or_else(|| from_embedded(DEFAULT_PRESET))
+    }
+
+    /// Record a user pick of `name` as `user.json`'s `last_preset`, on the background thread
+    /// (inline without an executor, as in tests). Never on the audio thread.
+    pub(crate) fn remember_preset(&self, name: &str) {
+        if self.user_file().is_none() {
+            return;
+        }
+        *self
+            .remembered_preset
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(name.to_owned());
+        if let Some(executor) = self.task_executor.get() {
+            executor.execute_background(PluginTask::RememberPreset);
+        } else {
+            self.write_remembered_preset();
+        }
+    }
+
+    /// The `RememberPreset` task: write the latest remembered name, if one is still waiting.
+    fn write_remembered_preset(&self) {
+        let name = self
+            .remembered_preset
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(name) = name {
+            self.save_last_preset(&name);
+        }
+    }
+
+    /// Write `name` as `last_preset` now. A failure is only logged: the pick itself worked.
+    fn save_last_preset(&self, name: &str) {
+        let Some(path) = self.user_file() else { return };
+        if let Err(e) = rustortion_ui::user_settings::save_last_preset_to(path, name) {
+            log::warn!("Could not remember the preset {name:?}: {e}");
         }
     }
 
@@ -839,6 +954,9 @@ enum IrSource {
     Preset,
     /// A restore: the saved pick, else the preset's IR, as the chain branch does.
     Saved,
+    /// A fresh insert's pick: as `Saved`, but the persisted name is not written, so a host
+    /// load lacking the key never inherits it (DEF-1 B8).
+    Fresh,
 }
 
 /// Play `preset`: chain, pitch, filters and cabinet.
@@ -857,14 +975,17 @@ fn do_load_preset(
 ) {
     let epoch = shared.epoch.load(Ordering::Acquire);
 
-    // The persisted name always names the cabinet installed below. A preset change
-    // writes the preset's (clearing it for a preset with no IR); a restore keeps the pick.
+    // The persisted name names the cabinet installed below, or is `None` after a fresh pick.
+    // A preset change writes the preset's (clearing it for a preset with no IR); a restore keeps the pick.
     let (ir_request, ir_name) = shared.ir_request(None, || {
         let Ok(mut persisted) = persisted_ir_name.lock() else {
             return preset.ir_name.clone();
         };
-        if ir_source == IrSource::Preset || persisted.is_none() {
-            (*persisted).clone_from(&preset.ir_name);
+        match ir_source {
+            IrSource::Fresh => return persisted.clone().or_else(|| preset.ir_name.clone()),
+            IrSource::Preset => (*persisted).clone_from(&preset.ir_name),
+            IrSource::Saved if persisted.is_none() => (*persisted).clone_from(&preset.ir_name),
+            IrSource::Saved => {}
         }
         persisted.clone()
     });
@@ -984,7 +1105,22 @@ fn restore_state(
         shared.send_pitch(params.pitch_shift.value(), false);
         shared.send_filters(&params.input_filters(), sample_rate, false);
     } else {
-        resolved = resolve_chainless(view.current.as_ref(), preset_idx, list);
+        // DEF-1: a fresh insert plays the user's last preset; with none in this list, rule 4.
+        let fresh = view
+            .takes_fresh_pick(preset_idx)
+            .then(|| shared.fresh_pick(preset_idx))
+            .flatten();
+        let ir_source = if fresh.is_some() {
+            IrSource::Fresh
+        } else {
+            IrSource::Saved
+        };
+        resolved = fresh
+            .map(|current| Resolved {
+                current,
+                capture: true,
+            })
+            .or_else(|| resolve_chainless(view.current.as_ref(), preset_idx, list));
         if let Some(r) = &resolved {
             do_load_preset(
                 handle,
@@ -993,7 +1129,7 @@ fn restore_state(
                 os_factor,
                 &r.current.preset,
                 &params.ir_name,
-                IrSource::Saved,
+                ir_source,
             );
         }
         // What the host set outlives the preset's value (else a restart would undo it).
@@ -1022,8 +1158,8 @@ fn restore_state(
     shared.notify_editor();
 }
 
-/// Record what a chainless restore resolved by rule 3 or 4 (not dirtying the project),
-/// unless the state changed since `view` was read.
+/// Record what a chainless restore resolved by rule 3 or 4 or a fresh pick (not dirtying the
+/// project), unless the state changed since `view` was read.
 fn adopt_resolved(
     params: &RustortionParams,
     view: &host_state::ChainView,
@@ -1034,6 +1170,21 @@ fn adopt_resolved(
         params
             .chain_state
             .adopt_resolved(view.revision, expected, resolved.current);
+    }
+}
+
+/// An editor opened before the first activation: make and record the fresh pick now (as the
+/// restore would), so the editor shows what `activate` then plays. Writes no `user.json`.
+pub(crate) fn ensure_fresh_pick(params: &RustortionParams, shared: &SharedState) {
+    let view = params.chain_state.snapshot();
+    let preset_idx = params.preset_idx.value();
+    if !view.takes_fresh_pick(preset_idx) {
+        return;
+    }
+    if let Some(current) = shared.fresh_pick(preset_idx) {
+        params
+            .chain_state
+            .adopt_resolved(view.revision, None, current);
     }
 }
 
@@ -1064,9 +1215,12 @@ fn load_preset_task(
     // before the clear is discarded with it, so counting from here is enough.
     let edits = params.chain_state.edits();
     let preset = current.preset.clone();
+    let name = current.preset_ref.name.clone();
     if !params.chain_state.clear_for_preset(generation, current) {
         return;
     }
+    // A host pick is a user pick (DEF-1 Q2); this task already runs off the audio thread.
+    shared.save_last_preset(&name);
     let sample_rate = f32::from_bits(shared.sample_rate.load(Ordering::Relaxed));
     let os_factor = shared.active_oversampling.load(Ordering::Relaxed);
     do_load_preset(
@@ -1147,11 +1301,7 @@ fn change_oversampling_task(
     let effective_sr = sample_rate * factor as f32;
     let view = params.chain_state.snapshot();
     let resolved = if view.stages.is_none() {
-        resolve_chainless(
-            view.current.as_ref(),
-            params.preset_idx.value(),
-            shared.embedded(),
-        )
+        view.chainless(params.preset_idx.value(), shared.embedded())
     } else {
         None
     };
@@ -1540,6 +1690,7 @@ impl RustortionPlugin {
                 (*persisted).clone_from(&current.preset.ir_name);
             }
         });
+        let name = current.preset_ref.name.clone();
         if self
             .params
             .chain_state
@@ -1549,6 +1700,8 @@ impl RustortionPlugin {
             self.shared
                 .host_owns_filters
                 .store(false, Ordering::Relaxed);
+            // `activate` already reads the disk; a host pick is a user pick (DEF-1 Q2).
+            self.shared.save_last_preset(&name);
         }
     }
 
@@ -1745,6 +1898,11 @@ impl Plugin for RustortionPlugin {
                     load_ir_task(&shared, request);
                     return;
                 }
+                // A GUI pick while deactivated is still remembered.
+                PluginTask::RememberPreset => {
+                    shared.write_remembered_preset();
+                    return;
+                }
                 _ => {}
             }
 
@@ -1758,7 +1916,8 @@ impl Plugin for RustortionPlugin {
                 | PluginTask::LogOversamplingMode { .. }
                 | PluginTask::ApplyPitch { .. }
                 | PluginTask::ApplyInputFilters { .. }
-                | PluginTask::LoadIr { .. } => {
+                | PluginTask::LoadIr { .. }
+                | PluginTask::RememberPreset => {
                     unreachable!("handled above")
                 }
                 PluginTask::LoadPreset(idx) => load_preset_task(&handle, &shared, &params, idx),
@@ -4455,6 +4614,8 @@ mod tests {
         assert!(presets[no_ir].ir_name.is_none());
         for idx in [with_ir, no_ir] {
             let mut plugin = plugin_with_params(0, i32::try_from(idx).unwrap());
+            // A legacy state (DEF-1 B10): index 0 stays rule 4, not a fresh insert's pick.
+            host_load_state(&plugin.params, "null", None);
             activate_at(&mut plugin, 512);
             assert_eq!(saved_ir(&plugin.params), presets[idx].ir_name, "{idx}");
             plugin.deactivate();
@@ -7320,6 +7481,649 @@ mod tests {
             );
         }
         assert!(engine_fifo_engaged(&plugin), "odd blocks engage the FIFO");
+        plugin.deactivate();
+    }
+
+    // --- DEF-1: a fresh insert starts on the user's last preset; picks record it ---
+
+    use rustortion_ui::user_settings::load_last_preset_from;
+
+    /// A scratch `user.json` path (not yet written), kept alive by its folder.
+    struct UserJson {
+        _dir: ScratchDir,
+        path: PathBuf,
+    }
+
+    impl UserJson {
+        fn new(name: &str) -> Self {
+            let dir = ScratchDir::new(name);
+            let path = dir.path().join("user.json");
+            Self { _dir: dir, path }
+        }
+
+        /// A file naming `name` as the last preset.
+        fn naming(test: &str, name: &str) -> Self {
+            let file = Self::new(test);
+            let json = serde_json::json!({ "last_preset": name }).to_string();
+            std::fs::write(&file.path, json).unwrap();
+            file
+        }
+
+        fn last_preset(&self) -> Option<String> {
+            load_last_preset_from(&self.path).unwrap()
+        }
+
+        fn exists(&self) -> bool {
+            self.path.exists()
+        }
+
+        /// The file's bytes, to show that nothing rewrote it.
+        fn bytes(&self) -> Vec<u8> {
+            std::fs::read(&self.path).unwrap()
+        }
+    }
+
+    fn use_user_file(shared: &SharedState, file: &UserJson) {
+        assert!(shared.user_file.set(Some(file.path.clone())).is_ok());
+    }
+
+    /// A fresh insert: default index 0, no host state, filters as the preset sets them.
+    fn fresh_instance(file: &UserJson) -> RustortionPlugin {
+        let plugin = RustortionPlugin::default();
+        use_user_file(&plugin.shared, file);
+        plugin
+    }
+
+    /// [`folder_instance`] at index 0 (a fresh insert) reading `file`.
+    fn fresh_folder_instance(dir: &ScratchDir, file: &UserJson) -> RustortionPlugin {
+        let plugin = folder_instance(dir, 0);
+        use_user_file(&plugin.shared, file);
+        plugin
+    }
+
+    fn nam_starter_at_0() -> (PresetRef, i32) {
+        (PresetRef::factory("NAM Starter"), 0)
+    }
+
+    fn current_stages(params: &RustortionParams) -> serde_json::Value {
+        stages_json(
+            &params
+                .chain_state
+                .current()
+                .expect("a current preset")
+                .preset
+                .stages,
+        )
+    }
+
+    /// A folder made unreadable for a test, restored on drop. `None` as root.
+    struct Unreadable<'a>(&'a ScratchDir);
+
+    impl<'a> Unreadable<'a> {
+        fn new(dir: &'a ScratchDir) -> Option<Self> {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+            let guard = Self(dir);
+            std::fs::read_dir(dir.path()).is_err().then_some(guard)
+        }
+    }
+
+    impl Drop for Unreadable<'_> {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(self.0.path(), std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    #[test]
+    fn plugin_task_stays_copy() {
+        fn is_copy<T: Copy>() {}
+        is_copy::<PluginTask>();
+    }
+
+    #[test]
+    fn a_fresh_insert_without_user_json_plays_nam_starter_with_no_cabinet() {
+        let file = UserJson::new("def1-no-user-json");
+        let mut plugin = fresh_instance(&file);
+        let revision = plugin.params.chain_state.revision();
+        activate_at(&mut plugin, 512);
+        assert_eq!(current_id(&plugin.params), Some(nam_starter_at_0()));
+        assert_eq!(
+            current_stages(&plugin.params),
+            stages_json(&factory_file("NAM Starter").stages)
+        );
+        // presets/NAM_Starter.json: `"ir_name": null`.
+        assert_eq!(factory_file("NAM Starter").ir_name, None);
+        assert_eq!(saved_ir(&plugin.params), None);
+        assert_eq!(plugin.params.preset_idx.value(), 0, "the param moved");
+        assert_eq!(plugin.params.chain_state.revision(), revision, "dirtied");
+        assert!(!file.exists(), "a fresh insert wrote user.json");
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn a_fresh_insert_on_nam_starter_clears_the_cabinet() {
+        let mut rig = IrRig::new("def1-nam-starter-cabinet");
+        let request = rig.shared.pick_ir(&rig.params, "a.wav");
+        assert!(load_ir_task(&rig.shared, request));
+        assert_eq!(rig.playing(), Some('a'));
+        // A fresh insert has no saved cabinet.
+        *rig.params.ir_name.lock().unwrap() = None;
+
+        restore_state(Some(&rig.handle), &rig.shared, &rig.params, SR, 1);
+        assert_eq!(current_id(&rig.params), Some(nam_starter_at_0()));
+        assert_eq!(rig.playing(), None, "a cabinet still plays");
+    }
+
+    #[test]
+    fn a_fresh_insert_plays_the_last_preset_from_the_embedded_list() {
+        let file = UserJson::naming("def1-embedded", "Crunch");
+        let before = file.bytes();
+        let mut plugin = fresh_instance(&file);
+        activate_at(&mut plugin, 512);
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::factory("Crunch"), 0))
+        );
+        assert_eq!(
+            current_stages(&plugin.params),
+            stages_json(&factory_file("Crunch").stages)
+        );
+        assert_eq!(file.bytes(), before, "user.json rewritten");
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn a_fresh_insert_plays_the_folders_file_of_the_last_preset() {
+        let dir = folder_with_edited_crunch("def1-edited-crunch");
+        let file = UserJson::naming("def1-edited-crunch-json", "Crunch");
+        let mut plugin = fresh_folder_instance(&dir, &file);
+        activate_at(&mut plugin, 512);
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::user("Crunch"), 0))
+        );
+        assert_eq!(current_gains(&plugin.params), [0.25]);
+        assert!(
+            (engine_gain(&mut plugin) - 0.25).abs() < 1e-6,
+            "not the file"
+        );
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn a_fresh_insert_plays_a_user_only_last_preset() {
+        let dir = folder_with_my_lead("def1-user-only");
+        let file = UserJson::naming("def1-user-only-json", "My Lead");
+        let mut plugin = fresh_folder_instance(&dir, &file);
+        activate_at(&mut plugin, 512);
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::user("My Lead"), 0))
+        );
+        assert!((engine_gain(&mut plugin) - 0.2).abs() < 1e-6, "not My Lead");
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn a_last_preset_gone_from_the_folder_falls_back_to_nam_starter() {
+        let dir = seeded_folder("def1-gone");
+        dir.remove("Crunch");
+        let file = UserJson::naming("def1-gone-json", "Crunch");
+        let mut plugin = fresh_folder_instance(&dir, &file);
+        activate_at(&mut plugin, 512);
+        // C1: the deleted seeded Crunch is not reached through its embedded copy.
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::user("NAM Starter"), 0))
+        );
+        plugin.deactivate();
+    }
+
+    /// Known edge (note §4): with the seeded NAM Starter deleted, its embedded copy plays.
+    #[test]
+    fn a_deleted_seeded_nam_starter_plays_its_embedded_copy() {
+        let dir = seeded_folder("def1-no-starter");
+        dir.remove("NAM%20Starter");
+        let file = UserJson::new("def1-no-starter-json");
+        let mut plugin = fresh_folder_instance(&dir, &file);
+        activate_at(&mut plugin, 512);
+        assert_eq!(current_id(&plugin.params), Some(nam_starter_at_0()));
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn an_unreadable_folder_plays_the_last_presets_embedded_copy() {
+        let dir = folder_with_edited_crunch("def1-unreadable");
+        let file = UserJson::naming("def1-unreadable-json", "Crunch");
+        let mut plugin = fresh_folder_instance(&dir, &file);
+        let Some(_unreadable) = Unreadable::new(&dir) else {
+            return; // Root reads it anyway: nothing to show.
+        };
+        activate_at(&mut plugin, 512);
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::factory("Crunch"), 0))
+        );
+        assert_eq!(
+            current_stages(&plugin.params),
+            stages_json(&factory_file("Crunch").stages)
+        );
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn a_missing_folder_is_not_created_by_a_fresh_insert() {
+        let dir = ScratchDir::new("def1-missing-folder");
+        let missing = dir.path().join("missing");
+        let file = UserJson::naming("def1-missing-folder-json", "Crunch");
+        let mut plugin = fresh_instance(&file);
+        use_folder(&plugin.shared, &missing);
+        activate_at(&mut plugin, 512);
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::factory("Crunch"), 0))
+        );
+        assert!(!missing.exists(), "the fresh insert created the folder");
+        plugin.deactivate();
+    }
+
+    /// Old projects never change: a state without `current_preset` keeps rule 4.
+    #[test]
+    fn a_legacy_project_ignores_the_last_preset() {
+        let file = UserJson::naming("def1-legacy", "High Gain");
+        for (idx, name) in [(0, "Bitey"), (4, "Crunch")] {
+            let mut plugin = plugin_with_params(0, idx);
+            use_user_file(&plugin.shared, &file);
+            host_load_state(&plugin.params, "null", None);
+            activate_at(&mut plugin, 512);
+            assert_eq!(
+                current_id(&plugin.params),
+                Some((PresetRef::factory(name), idx))
+            );
+            assert_eq!(
+                saved_ir(&plugin.params),
+                factory_file(name).ir_name,
+                "{name}"
+            );
+            plugin.deactivate();
+        }
+    }
+
+    #[test]
+    fn a_fresh_instance_with_a_moved_index_ignores_the_last_preset() {
+        let file = UserJson::naming("def1-moved-index", "High Gain");
+        let mut plugin = plugin_with_params(0, 4);
+        use_user_file(&plugin.shared, &file);
+        activate_at(&mut plugin, 512);
+        assert_eq!(current_id(&plugin.params), Some(crunch_at_4()));
+        plugin.deactivate();
+    }
+
+    /// B8: the pick's cabinet plays but is not persisted, so a later state without
+    /// `ir_name` cannot inherit it.
+    #[test]
+    fn a_fresh_pick_does_not_write_the_saved_cabinet() {
+        let mut rig = IrRig::with_preset_using_b("def1-b8");
+        let file = UserJson::naming("def1-b8-json", "Uses B");
+        use_user_file(&rig.shared, &file);
+        restore_state(Some(&rig.handle), &rig.shared, &rig.params, SR, 1);
+        assert_eq!(
+            current_id(&rig.params),
+            Some((PresetRef::factory("Uses B"), 0))
+        );
+        assert_eq!(rig.playing(), Some('b'));
+        assert_eq!(saved_ir(&rig.params), None);
+    }
+
+    /// B11, M2: activate first, then a pre-`ir_name` legacy state: rule 4 and its cabinet.
+    #[test]
+    fn a_legacy_state_after_a_fresh_activation_plays_the_legacy_mapping() {
+        let high_gain = factory_file("High Gain");
+        assert_ne!(high_gain.ir_name, factory_file("Bitey").ir_name);
+        let file = UserJson::naming("def1-b11-legacy", "High Gain");
+        let mut plugin = fresh_instance(&file);
+        activate_at(&mut plugin, 512);
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::factory("High Gain"), 0))
+        );
+        assert_eq!(saved_ir(&plugin.params), None, "B8");
+
+        let mut host = Host::new(512);
+        host.block(&mut plugin);
+        host.take_tasks();
+        // No `ir_name` key: a state saved before it was persisted.
+        host_load_state(&plugin.params, "null", None);
+        host.block(&mut plugin);
+        let tasks = host.take_tasks();
+        assert!(
+            matches!(tasks[..], [PluginTask::RestoreHostState]),
+            "{tasks:?}"
+        );
+        execute(&mut plugin, tasks);
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::factory("Bitey"), 0))
+        );
+        assert_eq!(saved_ir(&plugin.params), factory_file("Bitey").ir_name);
+        assert_eq!(file.last_preset().as_deref(), Some("High Gain"));
+        plugin.deactivate();
+    }
+
+    /// B11: activate first, then a state with `current_preset`: rule 2 plays its snapshot.
+    #[test]
+    fn a_current_preset_state_after_a_fresh_activation_plays_its_snapshot() {
+        let file = UserJson::naming("def1-b11-current", "High Gain");
+        let mut plugin = fresh_instance(&file);
+        host_sets(&plugin.params.hp_enabled, false);
+        host_sets(&plugin.params.lp_enabled, false);
+        activate_at(&mut plugin, 512);
+        let mut host = Host::new(512);
+        host.block(&mut plugin);
+        host.take_tasks();
+
+        host_load_state(
+            &plugin.params,
+            "null",
+            Some(&edited("Crunch", 4, 0.3, None)),
+        );
+        host_sets(&plugin.params.preset_idx, 4);
+        host.block(&mut plugin);
+        let tasks = host.take_tasks();
+        assert!(
+            matches!(tasks[..], [PluginTask::RestoreHostState]),
+            "{tasks:?}"
+        );
+        execute(&mut plugin, tasks);
+        assert_eq!(current_id(&plugin.params), Some(crunch_at_4()));
+        assert!(
+            (engine_gain(&mut plugin) - 0.3).abs() < 1e-6,
+            "not the snapshot"
+        );
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn a_fresh_insert_saved_and_reopened_plays_the_same_without_dirtying() {
+        let dir = folder_with_my_lead("def1-reopen");
+        let file = UserJson::naming("def1-reopen-json", "My Lead");
+        let mut plugin = fresh_folder_instance(&dir, &file);
+        activate_at(&mut plugin, 512);
+        let fields = plugin.params.serialize_fields();
+        assert!(fields.contains_key(host_state::CURRENT_PRESET_KEY));
+        assert!(!fields.contains_key(host_state::FRESH_INSERT_KEY));
+        plugin.deactivate();
+
+        // The user picked another preset since: the project still reopens on its own.
+        let later = UserJson::naming("def1-reopen-later", "Crunch");
+        let mut reopened = fresh_folder_instance(&dir, &later);
+        reopened.params.deserialize_fields(&fields);
+        activate_at(&mut reopened, 512);
+        assert_eq!(
+            current_id(&reopened.params),
+            Some((PresetRef::user("My Lead"), 0))
+        );
+        assert!(
+            (engine_gain(&mut reopened) - 0.2).abs() < 1e-6,
+            "not My Lead"
+        );
+
+        let gui = Arc::new(TestHost::default());
+        let mut app = editor_on(&reopened, &gui);
+        editor::host_sync(&mut app, Instant::now());
+        assert_eq!(app.preset_handler.selected_preset_name(), Some("My Lead"));
+        assert_eq!(writes(&gui), 0, "the project was dirtied");
+        reopened.deactivate();
+    }
+
+    /// Q3: a state taken before the first activation carries the marker and stays fresh.
+    #[test]
+    fn a_pre_activation_state_loads_as_a_fresh_insert() {
+        let fields = RustortionPlugin::default().params.serialize_fields();
+        assert_eq!(fields[host_state::FRESH_INSERT_KEY], "true");
+
+        let file = UserJson::naming("def1-marker", "Crunch");
+        let mut plugin = fresh_instance(&file);
+        plugin.params.deserialize_fields(&fields);
+        activate_at(&mut plugin, 512);
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::factory("Crunch"), 0))
+        );
+        plugin.deactivate();
+
+        // B3: at a moved index the marker state keeps rule 4.
+        let mut moved = plugin_with_params(0, 4);
+        use_user_file(&moved.shared, &file);
+        moved.params.deserialize_fields(&fields);
+        activate_at(&mut moved, 512);
+        assert_eq!(current_id(&moved.params), Some(crunch_at_4()));
+        moved.deactivate();
+    }
+
+    /// B7: between a marker load and its restore, the oversampling reload, the repair and
+    /// an editor sync never build or show rule 4's Bitey; the restore then makes the pick.
+    #[test]
+    fn a_marker_load_into_a_running_instance_makes_the_pick_on_its_restore() {
+        let dir = folder_with_my_lead("def1-marker-running");
+        let file = UserJson::naming("def1-marker-running-json", "My Lead");
+        let mut plugin = fresh_folder_instance(&dir, &file);
+        activate_at(&mut plugin, 512);
+        let mut host = Host::new(512);
+        host.block(&mut plugin);
+        host.take_tasks();
+        let gui = Arc::new(TestHost::default());
+        let mut app = editor_on(&plugin, &gui);
+        assert_eq!(app.preset_handler.selected_preset_name(), Some("My Lead"));
+
+        let backend = gui_backend(&plugin);
+        let marker = RustortionPlugin::default().params.serialize_fields();
+        plugin.params.deserialize_fields(&marker);
+        let handle = plugin.shared.engine_handle().unwrap();
+        change_oversampling_task(&handle, &plugin.shared, &plugin.params, 1);
+        // A stale editor's chain write is refused and repaired.
+        backend.persist_chain_state(&[level(1.0)]);
+        editor::host_sync(&mut app, Instant::now());
+        assert!(
+            plugin.params.chain_state.current().is_none(),
+            "something was adopted"
+        );
+        assert!(
+            (engine_gain(&mut plugin) - 0.2).abs() < 1e-6,
+            "the chain was replaced"
+        );
+        assert_ne!(app.preset_handler.selected_preset_name(), Some("Bitey"));
+
+        // The user picked Crunch elsewhere meanwhile: the restore's pick follows it.
+        std::fs::write(&file.path, r#"{"last_preset":"Crunch"}"#).unwrap();
+        host.block(&mut plugin);
+        let tasks = host.take_tasks();
+        assert!(
+            matches!(tasks[..], [PluginTask::RestoreHostState]),
+            "{tasks:?}"
+        );
+        execute(&mut plugin, tasks);
+        // The seeded folder's Crunch.
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::user("Crunch"), 0))
+        );
+        editor::host_sync(&mut app, Instant::now());
+        assert_eq!(app.preset_handler.selected_preset_name(), Some("Crunch"));
+        plugin.deactivate();
+    }
+
+    #[test]
+    fn a_load_landing_mid_restore_refuses_the_fresh_adopt() {
+        let file = UserJson::new("def1-mid-restore");
+        let plugin = fresh_instance(&file);
+        let view = plugin.params.chain_state.snapshot();
+        assert!(view.takes_fresh_pick(0));
+        let pick = plugin.shared.fresh_pick(0).expect("NAM Starter");
+        host_load_state(&plugin.params, "null", None);
+        adopt_resolved(
+            &plugin.params,
+            &view,
+            Some(Resolved {
+                current: pick,
+                capture: true,
+            }),
+        );
+        assert!(
+            plugin.params.chain_state.current().is_none(),
+            "adopted over the load"
+        );
+    }
+
+    #[test]
+    fn an_editor_opened_before_activation_shows_the_pick_that_then_plays() {
+        let dir = folder_with_my_lead("def1-editor-first");
+        let file = UserJson::naming("def1-editor-first-json", "My Lead");
+        let before = file.bytes();
+        let mut plugin = fresh_folder_instance(&dir, &file);
+        let gui = Arc::new(TestHost::default());
+        let app = editor_on(&plugin, &gui);
+        assert_eq!(
+            app.preset_handler.selected_ref(),
+            Some(&PresetRef::user("My Lead"))
+        );
+        assert_eq!(stages_json(&app.stages), stages_json(&[level(0.2)]));
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::user("My Lead"), 0))
+        );
+
+        activate_at(&mut plugin, 512);
+        assert!((engine_gain(&mut plugin) - 0.2).abs() < 1e-6, "not My Lead");
+        assert_eq!(
+            current_id(&plugin.params),
+            Some((PresetRef::user("My Lead"), 0))
+        );
+        assert_eq!(writes(&gui), 0, "the project was dirtied");
+        assert_eq!(file.bytes(), before, "user.json rewritten");
+        plugin.deactivate();
+    }
+
+    // Writers (B9).
+
+    /// [`folder_plugin`] whose picks write `file`.
+    fn folder_plugin_remembering(dir: &ScratchDir, file: &UserJson) -> (RustortionPlugin, Host) {
+        let mut plugin = folder_instance(dir, base_param());
+        use_user_file(&plugin.shared, file);
+        activate_at(&mut plugin, 512);
+        let mut host = Host::new(512);
+        host.block(&mut plugin);
+        host.take_tasks();
+        (plugin, host)
+    }
+
+    #[test]
+    fn gui_picks_saves_and_undo_record_the_last_preset() {
+        let dir = folder_with_my_lead("def1-gui-writes");
+        let file = UserJson::new("def1-gui-writes-json");
+        let (mut plugin, _host) = folder_plugin_remembering(&dir, &file);
+        let gui = applying_host();
+        let (mut app, _guard) = folder_editor(&plugin, &gui);
+        assert!(!file.exists(), "opening the editor wrote user.json");
+
+        run_ui(&mut app, pick(PresetRef::user("My Lead")));
+        assert_eq!(file.last_preset().as_deref(), Some("My Lead"));
+        run_ui(&mut app, Message::Undo);
+        assert_eq!(file.last_preset().as_deref(), Some("Clean"));
+        run_ui(
+            &mut app,
+            Message::Preset(PresetMessage::Save("Alpha".to_owned())),
+        );
+        assert_eq!(file.last_preset().as_deref(), Some("Alpha"));
+        plugin.deactivate();
+    }
+
+    /// B1: the GUI queues a payload-free task; the name waits in `SharedState`, the latest
+    /// wins, and the task runs with no engine.
+    #[test]
+    fn a_queued_remember_writes_the_latest_name_while_deactivated() {
+        let file = UserJson::new("def1-queued");
+        let mut plugin = RustortionPlugin::default();
+        use_user_file(&plugin.shared, &file);
+        let queued = record_tasks(&plugin.shared);
+        plugin.shared.remember_preset("Crunch");
+        plugin.shared.remember_preset("Djent");
+        let tasks: Vec<PluginTask> = queued.lock().unwrap().drain(..).collect();
+        assert!(
+            matches!(
+                tasks[..],
+                [PluginTask::RememberPreset, PluginTask::RememberPreset]
+            ),
+            "{tasks:?}"
+        );
+        assert!(!file.exists(), "written on the GUI thread");
+        assert!(plugin.shared.engine_handle().is_none());
+
+        execute(&mut plugin, tasks);
+        assert_eq!(file.last_preset().as_deref(), Some("Djent"));
+    }
+
+    #[test]
+    fn a_failed_write_is_only_logged() {
+        let file = UserJson::new("def1-failed-write");
+        // A folder where the file should be: the write fails, and nothing panics.
+        std::fs::create_dir_all(&file.path).unwrap();
+        let plugin = RustortionPlugin::default();
+        use_user_file(&plugin.shared, &file);
+        plugin.shared.remember_preset("Crunch");
+        assert!(file.path.is_dir());
+    }
+
+    #[test]
+    fn host_preset_changes_record_the_last_preset() {
+        let dir = folder_with_my_lead("def1-host-writes");
+        let file = UserJson::new("def1-host-writes-json");
+        let (mut plugin, mut host) = folder_plugin_remembering(&dir, &file);
+        assert!(!file.exists(), "activation wrote user.json");
+        host_picks(&mut plugin, &mut host, 4);
+        assert_eq!(file.last_preset().as_deref(), Some("Crunch"));
+
+        // While deactivated, applied at activation.
+        plugin.deactivate();
+        host_sets(&plugin.params.preset_idx, 12);
+        activate_at(&mut plugin, 512);
+        assert_eq!(file.last_preset().as_deref(), Some("My Lead"));
+        plugin.deactivate();
+    }
+
+    /// B9: restores, adopts, the oversampling reload, the repair, editor open and the folder
+    /// list arriving write nothing.
+    #[test]
+    fn only_picks_write_the_last_preset() {
+        let dir = folder_with_my_lead("def1-no-writes");
+        let file = UserJson::new("def1-no-writes-json");
+        // A fresh insert.
+        let mut plugin = fresh_folder_instance(&dir, &file);
+        activate_at(&mut plugin, 512);
+        let mut host = Host::new(512);
+        host.block(&mut plugin);
+        host.take_tasks();
+        // Editor open and `presets_ready`.
+        let gui = Arc::new(TestHost::default());
+        let (mut app, _guard) = folder_editor(&plugin, &gui);
+        // A legacy restore at index 4, which adopts by rule 4.
+        host_load_state(&plugin.params, "null", None);
+        host_sets(&plugin.params.preset_idx, 4);
+        host.block(&mut plugin);
+        execute(&mut plugin, host.take_tasks());
+        assert_eq!(current_id(&plugin.params), Some(crunch_at_4()));
+        editor::host_sync(&mut app, Instant::now());
+        // The oversampling reload and a stale editor's repair.
+        let handle = plugin.shared.engine_handle().unwrap();
+        change_oversampling_task(&handle, &plugin.shared, &plugin.params, 1);
+        let backend = gui_backend(&plugin);
+        plugin.params.chain_state.mark_changed();
+        backend.persist_chain_state(&[level(1.0)]);
+        // A reactivation.
+        plugin.deactivate();
+        activate_at(&mut plugin, 512);
+        assert!(!file.exists(), "user.json written without a pick");
         plugin.deactivate();
     }
 }

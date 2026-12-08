@@ -18,7 +18,7 @@ use rustortion_ui::i18n::Language;
 use rustortion_ui::user_settings;
 
 use crate::SharedState;
-use crate::host_state::{CurrentPreset, resolve_chainless};
+use crate::host_state::CurrentPreset;
 use crate::params::RustortionParams;
 
 /// How long a GUI write may wait for the host's echo before host values win again.
@@ -318,14 +318,12 @@ impl PluginBackend {
     /// Send the engine what `chain_state` (or the preset) says plays, and wake the editor.
     fn repair_chain(&self) {
         let view = self.params.chain_state.snapshot();
-        let stages = view.stages.or_else(|| {
-            resolve_chainless(
-                view.current.as_ref(),
-                self.params.preset_idx.value(),
-                self.shared_state.embedded(),
-            )
-            .map(|r| r.current.preset.stages)
-        });
+        let stages = if view.stages.is_some() {
+            view.stages
+        } else {
+            view.chainless(self.params.preset_idx.value(), self.shared_state.embedded())
+                .map(|r| r.current.preset.stages)
+        };
         if let (Some(stages), Some((engine, sr))) = (stages, self.engine_with_effective_rate()) {
             engine.set_amp_chain(build_chain(&stages, sr));
         }
