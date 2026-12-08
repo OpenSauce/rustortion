@@ -5582,8 +5582,10 @@ mod tests {
             .expect("the future did not resolve in time")
     }
 
+    /// The bootstrap's answer. Every `seed` in this binary queues on one process-wide lock behind
+    /// ~47 fsyncing passes; under build load that wait passed 60 s, so 20 s timed the queue.
     fn ready(rx: oneshot::Receiver<ReadyResult>) -> ReadyResult {
-        wait_for(rx).expect("the bootstrap dropped its answer")
+        wait_within(rx, Duration::from_mins(2)).expect("the bootstrap dropped its answer")
     }
 
     /// The messages `task` sends, as the editor's runtime would deliver them.
@@ -6608,11 +6610,6 @@ mod tests {
             .find(|f| f.stem == "Crunch")
             .unwrap();
         let seed_crunch = move |dir: &Path| seed(dir, &[crunch]);
-        // Every `seed` in this binary queues on one process-wide lock behind ~47 fsyncing passes;
-        // under build load that wait alone passed 60 s, so 20 s timed the queue, not a hang.
-        let ready = |answer: oneshot::Receiver<ReadyResult>| {
-            wait_within(answer, Duration::from_mins(2)).expect("the bootstrap dropped its answer")
-        };
         let dir = ScratchDir::new("retry-seed");
         let plugin = folder_instance(&dir, base_param());
         {
