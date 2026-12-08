@@ -288,12 +288,18 @@ fn leaving_the_slider_takes_its_hint_down() {
 }
 
 #[test]
-fn trims_are_untouched_by_preset_load_and_undo() {
-    // SG-7: a trim is not rig state, so a trim message makes no undo step.
+fn a_trim_makes_no_undo_step_and_undo_leaves_it_alone() {
+    // SG-7: a trim is not rig state: no step of its own, and undoing a rig edit sets no trim.
     let mut app = levels_app();
     send(&mut app, LevelsMessage::TrimDragged(Trim::Input, -6.0));
     send(&mut app, LevelsMessage::TrimReleased(Trim::Input));
     assert_eq!(app.history.len(), (0, 0), "a trim drag made an undo step");
+    let _ = app.update(Message::AddStage(StageType::Level));
+    let before = trim_calls(&app);
+    let _ = app.update(Message::Undo);
+    assert!(app.stages.is_empty(), "the undo ran");
+    assert_eq!(trim_calls(&app), before);
+    assert_eq!(app.backend.input_trim_db(), -6.0);
 }
 
 #[test]
