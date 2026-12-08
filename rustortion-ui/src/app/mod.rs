@@ -30,7 +30,7 @@ use crate::components::widgets::gate_dot::{self, DotState};
 use crate::handlers::hotkey::HotkeyHandler;
 use crate::handlers::preset::PresetHandler;
 use crate::history::{self, Group, HistoryHandle, Snapshot};
-use crate::i18n::fill;
+use crate::i18n::{self, fill};
 use crate::messages::{
     LevelsMessage, Message, NamTabMessage, PresetMessage, StatusMessage, StoreOp, StoreOutcome,
     TunerMessage,
@@ -351,6 +351,12 @@ impl<B: ParamBackend> SharedApp<B> {
             Message::Levels(msg) => self.update_levels(msg),
             Message::StageMeterPoll(now) => self.poll_stage_meters(now),
             Message::ThemeChanged(theme) => self.theme = theme,
+            // A failed save keeps the pick for this session (RL-3l §4).
+            Message::LanguageChanged(language) => {
+                if let Some(line) = pick_language(&self.backend, language, i18n::set_language) {
+                    self.status.report(StatusKind::Error, line, None);
+                }
+            }
             // Only a shell without a Settings dialog has the ⚙ that opens the sheet.
             Message::OpenSettingsSheet => {
                 self.show_settings = !self.backend.capabilities().has_settings_dialog;
@@ -799,7 +805,13 @@ impl<B: ParamBackend> SharedApp<B> {
 
         let root = content_column(main);
         if self.show_settings {
-            settings_sheet::over(root, self.theme)
+            let sheet = settings_sheet::SheetView::of(
+                &self.stages,
+                self.theme,
+                self.oversampling_factor,
+                self.backend.sample_rate(),
+            );
+            settings_sheet::over(root, sheet, Message::CloseSettingsSheet)
         } else {
             self.with_tuner_sheet(root)
         }
@@ -895,6 +907,20 @@ impl<B: ParamBackend> SharedApp<B> {
 fn report_undoable(status: &mut StatusSlot, line: String) {
     let undo = StatusAction::new(tr!(undo), Message::Undo);
     status.report_as(history::UNDO_LINE, StatusKind::Info, line, Some(undo));
+}
+
+/// Applies a language pick through `set` and saves it per user; `Some` is the line saying the
+/// save failed. Tests pass a recording `set`: the global language is shared across test threads.
+fn pick_language(
+    backend: &impl ParamBackend,
+    language: i18n::Language,
+    set: impl FnOnce(i18n::Language),
+) -> Option<String> {
+    set(language);
+    backend
+        .save_language(language)
+        .err()
+        .map(|e| fill(tr!(status_language_not_saved), &[&e]))
 }
 
 /// The rigs store the same (a preset's JSON; `StageConfig` has no `PartialEq`).

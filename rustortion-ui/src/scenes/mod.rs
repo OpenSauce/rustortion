@@ -198,6 +198,11 @@ fn tab(tab: Tab) -> Vec<Message> {
     vec![Message::TabSelected(tab)]
 }
 
+/// The plugin's ⚙ sheet over the NAM tab.
+fn plugin_settings() -> Vec<Message> {
+    vec![Message::TabSelected(Tab::Nam), Message::OpenSettingsSheet]
+}
+
 /// Every scene, in `--list` order.
 pub fn all() -> Vec<Scene> {
     use Shell::{Plugin, Standalone};
@@ -218,10 +223,27 @@ pub fn all() -> Vec<Scene> {
             tab(Tab::Cabinet)
         }),
         Scene::new("plugin-io-900x700", Plugin, (900.0, 700.0), || tab(Tab::Io)),
-        // TH-1 / P-3: the ⚙ sheet open over the NAM tab.
-        Scene::new("plugin-settings-900x700", Plugin, (900.0, 700.0), || {
-            vec![Message::TabSelected(Tab::Nam), Message::OpenSettingsSheet]
-        }),
+        // PL-1 … PL-3: the ⚙ sheet open over the NAM tab, the chain's 48 kHz model at 1x.
+        Scene::new(
+            "plugin-settings-900x700",
+            Plugin,
+            (900.0, 700.0),
+            plugin_settings,
+        ),
+        // PL-3: a 44.1 kHz model against the scene's 48 kHz, so the NAM note warns. Kept at 1x:
+        // `SceneBackend` reports 1x to the NAM pane behind the sheet whatever the pick.
+        Scene::new(
+            "plugin-settings-mismatch-900x700",
+            Plugin,
+            (900.0, 700.0),
+            || {
+                vec![
+                    Message::TabSelected(Tab::Nam),
+                    Message::Nam(NamTabMessage::ModelClicked(SCENE_RATE_MODEL.into())),
+                    Message::OpenSettingsSheet,
+                ]
+            },
+        ),
         // TUNER-P: the Tuner sheet over the AMP tab, D-8's reading.
         Scene::new("plugin-tuner-900x700", Plugin, (900.0, 700.0), || {
             dialogs::tuner_open(tab(Tab::Amp))
@@ -1076,6 +1098,14 @@ pub fn zh_cn() -> Vec<Scene> {
             || tab(Tab::Amp),
         )
         .in_zh_cn(),
+        // PL-1: the plugin's ⚙ sheet in ZH, `plugin-settings-900x700`'s state.
+        Scene::new(
+            "plugin-settings-zh-900x700",
+            Shell::Plugin,
+            (900.0, 700.0),
+            plugin_settings,
+        )
+        .in_zh_cn(),
         // RL-3i Z-2: the widest values in the 58 px column (`-48.8 分贝`, `-60.0 分贝`,
         // `-30.0 分贝`), then `-∞ 分贝` at silence; the clip warning in ZH.
         Scene::new(
@@ -1490,14 +1520,46 @@ mod tests {
     }
 
     #[test]
-    fn only_the_settings_scene_has_the_sheet_open() {
+    fn only_the_settings_scenes_have_the_sheet_open() {
+        const OPEN: [&str; 2] = [
+            "plugin-settings-900x700",
+            "plugin-settings-mismatch-900x700",
+        ];
         for s in all() {
             let open = s.app().show_settings;
-            assert_eq!(open, s.id == "plugin-settings-900x700", "{}", s.id);
+            assert_eq!(open, OPEN.contains(&s.id), "{}", s.id);
         }
-        let settings = by_id("plugin-settings-900x700").expect("scene");
-        assert_eq!(settings.shell, Shell::Plugin);
-        assert_eq!(settings.app().active_tab, Tab::Nam);
+        for id in OPEN {
+            let settings = by_id(id).expect("scene");
+            assert_eq!(settings.shell, Shell::Plugin, "{id}");
+            assert_eq!(settings.app().active_tab, Tab::Nam, "{id}");
+        }
+        // Not built here, as it would switch the global language: the ZH twin sends the same.
+        let zh = by_id("plugin-settings-zh-900x700").expect("scene");
+        assert_eq!((zh.shell, zh.language), (Shell::Plugin, Language::ZhCn));
+        let sent = |s: &Scene| format!("{:?}", (s.messages)());
+        assert_eq!(sent(&zh), sent(&by_id(OPEN[0]).expect("scene")));
+    }
+
+    /// PL-3: the sheet's NAM note, as `SharedApp::view` builds it, plain at rest and warning
+    /// with a 44.1 kHz model against the scene's 48 kHz.
+    #[test]
+    fn the_plugin_settings_scenes_show_the_nam_note_they_name() {
+        use crate::components::dialogs::settings::NamNote;
+        use crate::components::settings_sheet::SheetView;
+        assert_eq!(install_nam_models(), Ok(SCENE_NAM_MODEL_COUNT));
+        let note = |id: &str| {
+            let app = by_id(id).expect("scene").app();
+            let rate = app.backend.sample_rate();
+            SheetView::of(&app.stages, app.theme, app.oversampling_factor, rate).nam_note
+        };
+        assert_eq!(note("plugin-settings-900x700"), Some(NamNote::Info));
+        assert_eq!(
+            note("plugin-settings-mismatch-900x700"),
+            Some(NamNote::Bypassed)
+        );
+        let model = registry::get(SCENE_RATE_MODEL).expect("fixture");
+        assert_eq!(model.expected_sample_rate() as u32, 44_100);
     }
 
     #[test]

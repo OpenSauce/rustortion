@@ -238,6 +238,76 @@ fn the_plugin_tuner_scrim_takes_every_click_and_closes_it() {
 }
 
 #[test]
+fn the_plugin_settings_scrim_takes_every_click_and_closes_it() {
+    // PL-1, SE-9a: a scrim click sends what Esc sends there, and that closes the sheet.
+    let window = live_points("plugin-amp-900x700");
+    assert!(!window.is_empty(), "no live point on the bare window");
+    let scene = by_id("plugin-settings-900x700").expect("scene");
+    let app = scene.app();
+    for (at, _) in &window {
+        let messages = click_at(scene.root(&app), scene.size, *at).expect("click");
+        let sent: Vec<String> = messages.iter().map(|m| format!("{m:?}")).collect();
+        assert_eq!(sent, ["CloseSettingsSheet"], "press at {at:?}");
+    }
+    let (at, _) = window[0];
+    let mut app = scene.app();
+    for message in click_at(scene.root(&app), scene.size, at).expect("click") {
+        let _ = app.update(message);
+    }
+    assert!(!app.show_settings, "the scrim click closed the sheet");
+}
+
+/// PL-5 without the Zoom row (RL-3k adds its 22 px row and 2 px gap): 254 − 24.
+const PLUGIN_SHEET_HEIGHT: u32 = 254 - 24;
+
+#[test]
+fn the_plugin_settings_sheet_is_480_wide_centred_with_fields_after_a_144_column() {
+    // PL-1: 480 px, centred on 900×700; PL-5's height less the Zoom row, whichever NAM note.
+    // Fields start at the sheet's 20 px padding + 10 px row inset + the 144 px label column.
+    for id in [
+        "plugin-settings-900x700",
+        "plugin-settings-mismatch-900x700",
+    ] {
+        let scene = by_id(id).expect("scene");
+        let p = scene.theme.palette();
+        let r = render(&scene).expect("render");
+        let left = (900 - 480) / 2;
+        let (top, bottom) = sheet_rows_at(&r, left + 5, p.window);
+        assert_eq!(
+            bottom - top + 1,
+            PLUGIN_SHEET_HEIGHT,
+            "{id}: {top}–{bottom}"
+        );
+        assert_eq!(top, (700 - PLUGIN_SHEET_HEIGHT) / 2, "{id}: centred");
+        assert_eq!(
+            sheet_edges(&r, top + 2, p.window),
+            (left, left + 479),
+            "{id}"
+        );
+        // The Language field's first column, on its row (title 25, gap 10, band 24 + 4).
+        let language_y = top + 20 + 25 + 10 + 28 + 11;
+        let field_left = (left..left + 480)
+            .find(|&x| pixel(&r, x, language_y) == rgb(p.field))
+            .expect("Language field");
+        assert_eq!(field_left, left + 20 + 10 + 144, "{id}: label column");
+    }
+}
+
+#[test]
+fn the_plugin_input_tab_has_no_engine_section() {
+    // CA-3: Pitch Shift and Input Filters, nothing under them; oversampling is in the sheet.
+    let scene = by_id("plugin-io-900x700").expect("scene");
+    let p = scene.theme.palette();
+    let r = render(&scene).expect("render");
+    // Mid-band, clear of every title.
+    let x = 400;
+    let bands = (1..r.height)
+        .filter(|&y| pixel(&r, x, y) == rgb(p.band) && pixel(&r, x, y - 1) != rgb(p.band))
+        .count();
+    assert_eq!(bands, 2, "Pitch Shift and Input Filters only");
+}
+
+#[test]
 fn a_click_inside_a_sheet_never_reaches_the_scrim() {
     // SE-9a: the sheet's own padding, left of every row, takes the click and sends nothing.
     for id in [
@@ -272,8 +342,13 @@ fn band_tops(r: &Rendered, band: Color) -> Vec<u32> {
 
 /// The sheet's first and last row: the window colour in its left padding (x = 90).
 fn sheet_rows(r: &Rendered, window: Color) -> (u32, u32) {
+    sheet_rows_at(r, 90, window)
+}
+
+/// The first and last row holding the window colour in column `x`.
+fn sheet_rows_at(r: &Rendered, x: u32, window: Color) -> (u32, u32) {
     let want = rgb(window);
-    let ys: Vec<u32> = (0..r.height).filter(|&y| pixel(r, 90, y) == want).collect();
+    let ys: Vec<u32> = (0..r.height).filter(|&y| pixel(r, x, y) == want).collect();
     (*ys.first().expect("sheet"), *ys.last().expect("sheet"))
 }
 

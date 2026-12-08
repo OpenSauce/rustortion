@@ -6,11 +6,10 @@ use super::{SharedApp, tab_button_active, tab_button_inactive};
 use crate::backend::ParamBackend;
 use crate::components::input_filter_control;
 use crate::components::nam_browser::NamViewContext;
-use crate::components::pitch_shift_control::ENGINE_PICK_WIDTH;
 use crate::components::status_slot::{self, BarState, HintKey};
 use crate::components::widgets::common::{
-    HEADER_LEAD, SPACING_NORMAL, StageViewState, TAB_BUTTON_PADDING, TEXT_SIZE_TAB, hint,
-    labeled_row, locked_pick, section, styled_pick_list,
+    HEADER_LEAD, StageViewState, TAB_BUTTON_PADDING, TEXT_SIZE_TAB, hint, locked_pick,
+    styled_pick_list,
 };
 use crate::font::HEAD_FONT;
 use crate::messages::Message;
@@ -266,38 +265,15 @@ impl<B: ParamBackend> SharedApp<B> {
         view_tab_panel(content.into())
     }
 
-    /// INPUT: Pitch Shift then Input Filters, two rail units in signal order (IN-1). The
-    /// standalone sets oversampling in its Settings sheet (SE-6); the plugin's row stays here
-    /// until its own sheet takes it (RL-3l).
+    /// INPUT: Pitch Shift then Input Filters, two rail units in signal order (IN-1). Each
+    /// shell sets oversampling in its own settings sheet (SE-6, PL-3; CA-3).
     pub(super) fn view_io_tab(&self) -> Element<'_, Message> {
-        let mut units = column![
+        let units = column![
             self.pitch_shift_control
                 .view(self.backend.sample_rate(), self.theme),
             input_filter_control::unit(&self.input_filter_config, self.theme),
         ]
         .spacing(STAGE_GAP);
-        if !self.backend.capabilities().has_settings_dialog {
-            units = units.push(self.view_oversampling_section());
-        }
         view_tab_panel(list(units).into())
-    }
-
-    /// The plugin's Engine section: the Oversampling Factor row alone.
-    fn view_oversampling_section(&self) -> Element<'_, Message> {
-        let oversampling_row = labeled_row(
-            tr!(oversampling_factor),
-            row![
-                styled_pick_list(
-                    vec![1u32, 2, 4, 8, 16],
-                    Some(self.oversampling_factor),
-                    Message::OversamplingChanged,
-                )
-                .width(ENGINE_PICK_WIDTH),
-                text(format!("({}x)", self.oversampling_factor)).style(theme::text_meta),
-            ]
-            .spacing(SPACING_NORMAL)
-            .align_y(Alignment::Center),
-        );
-        section(tr!(engine_section), oversampling_row.into())
     }
 }

@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 use crate::backend::Trim;
 use crate::components::status_slot::HintKey;
+use crate::i18n::Language;
 use crate::stages::{StageConfig, StageType};
 use crate::tabs::Tab;
 use crate::theme::ColorTheme;
@@ -62,6 +63,8 @@ pub enum Message {
 
     /// The palette both shells draw with; `SharedApp` applies it at once.
     ThemeChanged(ColorTheme),
+    /// The plugin sheet's Language pick: applied at once and saved per user.
+    LanguageChanged(Language),
     /// The plugin's ⚙ settings sheet.
     OpenSettingsSheet,
     CloseSettingsSheet,

@@ -30,6 +30,7 @@ enum Call {
     Rescan,
     ResetTuner,
     SetTuner(bool),
+    SaveLanguage(crate::i18n::Language),
 }
 
 struct MockBackend {
@@ -40,6 +41,8 @@ struct MockBackend {
     rate: u32,
     /// What `tuner_info` returns.
     tuner_reading: Mutex<Option<rustortion_core::tuner::TunerInfo>>,
+    /// What `save_language` returns as its error, as on an unwritable config folder.
+    language_error: Option<&'static str>,
 }
 
 /// What `take_stage_meters` returns: the engine's generation and the readings since the last take.
@@ -93,6 +96,10 @@ impl ParamBackend for MockBackend {
     fn set_input_filter(&self, _filter: &InputFilterConfig) {}
     fn set_pitch_shift(&self, _semitones: i32) {}
     fn set_oversampling(&self, _factor: u32) {}
+    fn save_language(&self, language: crate::i18n::Language) -> Result<(), String> {
+        self.record(Call::SaveLanguage(language));
+        self.language_error.map_or(Ok(()), |e| Err(e.to_owned()))
+    }
     fn sample_rate(&self) -> u32 {
         self.rate
     }
@@ -145,6 +152,7 @@ fn app(stages: Vec<StageConfig>) -> SharedApp<MockBackend> {
             meters: Mutex::new(MeterFeed::default()),
             rate: 48_000,
             tuner_reading: Mutex::new(None),
+            language_error: None,
         },
         stages,
     )
@@ -547,6 +555,56 @@ fn the_settings_sheet_opens_and_closes() {
     app.update(Message::CloseSettingsSheet);
     assert!(!app.show_settings);
     assert_eq!(app.theme, ColorTheme::Rail);
+}
+
+/// PL-4 (RL-3l-b): the pick applies at once and is saved per user through the backend.
+/// Through `pick_language`'s setter: no test may switch the shared global away from English.
+#[test]
+fn a_language_pick_applies_at_once_and_is_saved_through_the_backend() {
+    use crate::i18n::Language;
+    let picked = app(Vec::new());
+    let mut set = None;
+    let line = pick_language(&picked.backend, Language::ZhCn, |l| set = Some(l));
+    assert_eq!(set, Some(Language::ZhCn));
+    assert_eq!(calls(&picked), [Call::SaveLanguage(Language::ZhCn)]);
+    assert_eq!(line, None, "a saved pick reports nothing");
+
+    // A failed save still applies the pick for this session and says why.
+    let failing = MockBackend {
+        language_error: Some("read-only file system"),
+        ..app(Vec::new()).backend
+    };
+    let mut set = None;
+    let line = pick_language(&failing, Language::ZhCn, |l| set = Some(l));
+    assert_eq!(set, Some(Language::ZhCn));
+    assert_eq!(
+        failing.calls.lock().unwrap().as_slice(),
+        [Call::SaveLanguage(Language::ZhCn)]
+    );
+    let line = line.expect("a failed save reports a line");
+    assert!(line.contains("read-only file system"), "{line}");
+}
+
+/// The `update` arm reports a failed save in the slot (English only: a no-op on the global).
+#[test]
+fn a_failed_language_save_shows_an_error_line() {
+    use crate::i18n::{Language, set_language};
+    set_language(Language::English);
+    let mut failing = app_with(
+        MockBackend {
+            language_error: Some("read-only file system"),
+            ..app(Vec::new()).backend
+        },
+        Vec::new(),
+    );
+    failing.update(Message::LanguageChanged(Language::English));
+    assert_eq!(calls(&failing), [Call::SaveLanguage(Language::English)]);
+    let shown = failing.status.shown(failing.bar_state());
+    let Some(crate::components::status_slot::Shown::Line { kind, text, .. }) = shown else {
+        panic!("no status line: {shown:?}");
+    };
+    assert_eq!(kind, StatusKind::Error);
+    assert_eq!(text, "Could not save the language: read-only file system");
 }
 
 #[test]

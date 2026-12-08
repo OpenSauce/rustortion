@@ -17,7 +17,9 @@ they are compared with, and those with `-sauce-dark-` or `-sauce-light-`, which 
 Sauce Light. `standalone-amp-sauce-{dark,light}-800x600` are `standalone-amp-rail-800x600`'s state
 in the two Sauce palettes (TH-2). The other `*-nam-*` scenes are the NAM tab's states: model missing, rate
 mismatch, two NAM stages, and no NAM stage with filter text (`plugin-nam-none-900x700`).
-`plugin-settings-900x700` is the plugin's NAM tab with the ⚙ settings sheet (the theme picker) open.
+`plugin-settings-900x700` is the plugin's NAM tab with the ⚙ settings sheet open (RL-3 §PL: 480 px,
+General with Language and Theme, Engine with Oversampling and the NAM note); `plugin-settings-mismatch-900x700`
+has the 44.1 kHz model in the NAM stage, so the note warns. `zh_cn()` adds `plugin-settings-zh-900x700`.
 `plugin-tuner-900x700` is the plugin's AMP tab with the Tuner sheet open (TUNER-P), D-8's reading.
 `standalone-{settings,midi,hotkeys,tuner}-*-rail-800x600` are the standalone's dialogs as sheets over
 the AMP tab (RL-2 §D, RL-3 §SE): Settings matching and mismatching JACK, scrolled to the end of its body
@@ -91,8 +93,8 @@ The tabs' content states (RL-3 TR-2, IN, AM-4), all in Rail. Every other scene s
 shell restoring a saved tab; `standalone-first-launch-rail-800x600` has no saved tab and opens on
 NAM. `standalone-input-off-rail-800x600` and `plugin-input-off-rail-900x700` show Pitch Off and both
 filters off (grey rails, dim titles, no tag). `standalone-input-shifted-rail-800x600` and
-`plugin-input-shifted-rail-900x700` show Pitch -2 with Lowpass off (lit rails and the latency note); the
-plugin's Engine section with Oversampling stays until its own sheet takes it.
+`plugin-input-shifted-rail-900x700` show Pitch -2 with Lowpass off (lit rails and the latency note). Neither
+shell has an Engine section here; the plugin sets oversampling in its ⚙ sheet (CA-3).
 `standalone-effects-empty-rail-800x600` shows EFFECTS with no effect stages (the empty line, Collapse All
 off). `standalone-amp-full-rail-800x600` holds 64 stages, so the add control is the locked `Chain full`
 look-alike.
