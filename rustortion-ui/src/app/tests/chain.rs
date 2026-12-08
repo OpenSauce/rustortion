@@ -3,6 +3,7 @@
 use super::*;
 use crate::components::minimap::BlockState;
 use crate::components::nam_browser::status::table::{CASES, LOADED, rate};
+use crate::components::nam_browser::status::{NamStatus, nam_status};
 use crate::stages::nam::row_tag;
 
 fn nam_stage(model: Option<&str>, bypassed: bool) -> StageConfig {
@@ -13,12 +14,17 @@ fn nam_stage(model: Option<&str>, bypassed: bool) -> StageConfig {
     })
 }
 
+/// The shared status against the fixture registry: `of_config` with `rate` for the registry.
+fn fixture(cfg: &NamConfig, engine_hz: u32) -> NamStatus {
+    nam_status(cfg.model_name.as_deref(), engine_hz, &rate)
+}
+
 /// The NAM word of a one-stage chain, with the backend at `engine` Hz and the fixture registry.
 fn nam_word(stage: StageConfig, engine: u32, tab: Tab) -> BlockState {
     let mut app = app(vec![stage]);
     app.backend.rate = engine;
     app.active_tab = tab;
-    app.chain_blocks_with(&rate)
+    app.chain_blocks_with(&fixture)
         .into_iter()
         .find(|b| b.label == "NAM")
         .expect("a NAM word")
@@ -76,7 +82,7 @@ fn on_the_nam_tab_only_the_focused_nam_stage_is_bright() {
     app.update(Message::Nam(NamTabMessage::StageFocused(2)));
     // Every model loaded at the engine rate, so only the tab and the focus decide.
     let ready = |app: &SharedApp<MockBackend>| -> Vec<BlockState> {
-        app.chain_blocks_with(&|_| Some(48_000))[1..5]
+        app.chain_blocks_with(&|_, _| NamStatus::Ready)[1..5]
             .iter()
             .map(|b| b.state)
             .collect()
@@ -129,6 +135,41 @@ fn a_stage_word_hints_its_card_title_and_a_warning_word_does_not() {
     let cab = app.chain_blocks().pop().expect("CAB");
     assert_eq!((cab.state, cab.hint), (BlockState::Warning, None));
     assert_eq!(cab.tooltip, Some(crate::tr!(no_ir_loaded)));
+}
+
+/// NG and Pre with the pointer resting on the word at `i`, as iced sends it on entry.
+fn hovering(i: usize, text: &'static str) -> SharedApp<MockBackend> {
+    crate::i18n::set_language(crate::i18n::Language::English);
+    let mut app = app(vec![stage(StageType::NoiseGate), stage(StageType::Preamp)]);
+    app.update(Message::Status(StatusMessage::Hint {
+        key: HintKey::Indexed("chain_word", i),
+        text: text.into(),
+    }));
+    assert_eq!(status_text(&app).as_deref(), Some(text));
+    app
+}
+
+#[test]
+fn a_held_chain_word_hint_follows_a_bypass_toggled_under_it() {
+    // M1: a key or MIDI toggle moves no pointer, so iced sends no new hint.
+    let mut app = hovering(2, "Preamp 2");
+    app.update(Message::ToggleStageBypass(1));
+    assert_eq!(status_text(&app).as_deref(), Some("Preamp 2 · bypassed"));
+    // The Pitch word arrives first: the place now holds the Noise Gate.
+    app.update(Message::PitchShiftChanged(2));
+    assert_eq!(status_text(&app).as_deref(), Some("Noise Gate 1"));
+}
+
+#[test]
+fn a_chain_word_hint_goes_with_its_word() {
+    // M1: a shorter chain drops the word at the hint's place with no exit from iced.
+    let mut app = hovering(2, "Preamp 2");
+    app.update(Message::SetStages(Vec::new()));
+    assert_eq!(status_text(&app), None);
+    // The place now holds CAB, a warning word: a tooltip, never a hint.
+    let mut app = hovering(2, "Preamp 2");
+    app.update(Message::SetStages(vec![stage(StageType::NoiseGate)]));
+    assert_eq!(status_text(&app), None);
 }
 
 /// The signal row laid out at 800 px (`render` only: layout needs the headless renderer).
@@ -184,6 +225,47 @@ mod row {
                 "{lang:?}: {at_in} {at_word} {at_out}"
             );
         }
+    }
+
+    #[test]
+    fn the_row_s_right_end_keeps_its_width_while_the_output_clips() {
+        // B1: a 2 s clip hold must not narrow the chain, or a chain near a break rewraps.
+        let t = Translations::for_language(Language::English);
+        let mut app = standalone_app();
+        let out_x = |app: &SharedApp<MockBackend>| {
+            bounds_of(app.signal_row_in(t), t.meter_out).expect("OUT").x
+        };
+        let reading = |is_clipping| rustortion_core::audio::peak_meter::PeakMeterInfo {
+            peak_db: -1.0,
+            peak_linear: 0.9,
+            is_clipping,
+        };
+        app.peak_meter_display.update(reading(false), 0, 0.0);
+        let at_rest = out_x(&app);
+        app.peak_meter_display.update(reading(true), 0, 0.0);
+        assert!(bounds_of(app.signal_row_in(t), "CLIP!").is_some());
+        assert!(
+            (out_x(&app) - at_rest).abs() < 0.5,
+            "{at_rest} → {}",
+            out_x(&app)
+        );
+    }
+
+    #[test]
+    fn the_clip_cell_is_as_wide_as_clip() {
+        // B1: the widest the cell shows, measured at its size; never clipped, never padded.
+        use crate::components::peak_meter::CLIP_WIDTH;
+        use crate::components::widgets::common::TEXT_SIZE_INFO;
+        let natural = bounds_of(
+            iced::widget::text("CLIP!").size(TEXT_SIZE_INFO).into(),
+            "CLIP!",
+        )
+        .expect("CLIP!")
+        .width;
+        assert!(
+            natural <= CLIP_WIDTH && CLIP_WIDTH - natural < 1.0,
+            "{natural} in {CLIP_WIDTH}"
+        );
     }
 
     #[test]

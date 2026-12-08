@@ -8,6 +8,8 @@ use crate::tr;
 use rustortion_core::audio::peak_meter::PeakMeterInfo;
 
 const METER_WIDTH: f32 = 200.0;
+/// `CLIP!`'s cell is always as wide as `CLIP!`, so a clip hold never narrows the chain (B1).
+pub(crate) const CLIP_WIDTH: f32 = 33.0;
 /// The bar spans −60 … 0 dB; above −6 dB it turns hot.
 const METER_FLOOR_DB: f32 = -60.0;
 const HOT_DB: f32 = -6.0;
@@ -89,7 +91,8 @@ impl PeakMeterDisplay {
             text("CLIP!").size(TEXT_SIZE_INFO).style(theme::text_danger)
         } else {
             text("").size(TEXT_SIZE_INFO)
-        };
+        }
+        .width(Length::Fixed(CLIP_WIDTH));
 
         let meter = container(
             container(space().width(level_width).height(METER_HEIGHT))

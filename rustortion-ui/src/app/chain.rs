@@ -4,11 +4,13 @@ use iced::{Alignment, Element, Length, Padding};
 use super::SharedApp;
 use crate::backend::ParamBackend;
 use crate::components::minimap::{self, CHAIN_LINE};
-use crate::components::nam_browser::status;
+use crate::components::nam_browser::status::{self, NamStatus};
+use crate::components::status_slot::HintKey;
 use crate::i18n::Translations;
-use crate::messages::Message;
+use crate::messages::{Message, StatusMessage};
 use crate::theme::{self, SPACE_S, TOP_ROW_HEIGHT};
 use crate::tr;
+use rustortion_core::amp::stages::nam::NamConfig;
 
 /// The chain's first line sits this far below the signal row's top, on the ends' centre line
 /// (SG-9).
@@ -25,13 +27,14 @@ impl<B: ParamBackend> SharedApp<B> {
 
     /// The chain's words, from facts the GUI already holds (T-7).
     pub(super) fn chain_blocks(&self) -> Vec<minimap::Block> {
-        self.chain_blocks_with(&status::registry_rate)
+        self.chain_blocks_with(&status::of_config)
     }
 
-    /// [`Self::chain_blocks`] with `model_rate` standing in for the NAM registry (tests).
+    /// [`Self::chain_blocks`] with `nam_status(cfg, engine_rate)` as the NAM status: the link
+    /// row's [`status::of_config`] in the app, a fixture registry in tests (SG-13).
     pub(super) fn chain_blocks_with(
         &self,
-        model_rate: &dyn Fn(&str) -> Option<u32>,
+        nam_status: &dyn Fn(&NamConfig, u32) -> NamStatus,
     ) -> Vec<minimap::Block> {
         let engine_rate = self.nam_engine_rate();
         minimap::blocks(&minimap::ChainFacts {
@@ -40,12 +43,24 @@ impl<B: ParamBackend> SharedApp<B> {
             pitch_semitones: self.pitch_shift_control.get_semitones(),
             active_tab: self.active_tab,
             focused_nam: self.nam_browser.focused_stage(&self.stages),
-            nam_status: &|cfg| {
-                status::nam_status(cfg.model_name.as_deref(), engine_rate, model_rate)
-            },
+            nam_status: &|cfg| nam_status(cfg, engine_rate),
             ir_loaded: self.ir_cabinet_control.get_selected_ir().is_some(),
             ir_bypassed: self.ir_cabinet_control.is_bypassed(),
         })
+    }
+
+    /// A chain-word hint still up names the word now at its place, or goes with it: iced sends
+    /// no exit when a chain change moves or removes the word under a still pointer (M1).
+    pub(super) fn retext_chain_hint(&mut self) {
+        let Some(key @ HintKey::Indexed(minimap::HINT_KEY, i)) = self.status.hint_key() else {
+            return;
+        };
+        match self.chain_blocks().into_iter().nth(i).and_then(|b| b.hint) {
+            Some(text) => self.status.retext_hint(key, text),
+            None => self
+                .status
+                .update(StatusMessage::HintEnd(key), self.bar_state()),
+        }
     }
 
     /// The signal row, the window's last (FR-1, SG-1): `IN ›`, the chain, `OUT`. Extra chain

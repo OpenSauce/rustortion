@@ -139,6 +139,7 @@ impl<B: ParamBackend> SharedApp<B> {
         if !tick && matches!(result, UpdateResult::Handled(_)) {
             self.refresh_edited();
         }
+        self.retext_chain_hint();
         if !self.gate_poll_wanted() {
             self.gate_meters.stopped();
         }

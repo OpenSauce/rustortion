@@ -26,7 +26,7 @@ pub const CHAIN_LINE: f32 = 18.0;
 /// Space either side of "›".
 const SEPARATOR_PAD: f32 = 5.0;
 /// The status slot's key for the chain word at a position (SS-7).
-const HINT_KEY: &str = "chain_word";
+pub const HINT_KEY: &str = "chain_word";
 
 const fn stage_abbreviation(cfg: &StageConfig) -> &'static str {
     match cfg {
@@ -523,7 +523,7 @@ mod tests {
         let stages = [StageConfig::from(StageType::Preamp)];
         let labels = Rig::new(&stages, Tab::Amp).labels();
         assert_eq!(labels, ["HP/LP", "Pre", "CAB"]);
-        assert!(Rig::new(&[], Tab::Amp).labels() == ["HP/LP", "CAB"]);
+        assert_eq!(Rig::new(&[], Tab::Amp).labels(), ["HP/LP", "CAB"]);
     }
 
     #[test]
