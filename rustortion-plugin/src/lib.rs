@@ -5582,10 +5582,13 @@ mod tests {
             .expect("the future did not resolve in time")
     }
 
-    /// The bootstrap's answer. Every `seed` in this binary queues on one process-wide lock behind
-    /// ~47 fsyncing passes; under build load that wait passed 60 s, so 20 s timed the queue.
+    /// Every `seed` in this binary queues on one process-wide lock behind ~47 fsyncing passes;
+    /// under build load that wait passed 60 s, so anything waiting on a seed gets this bound.
+    const SEED_QUEUE_BOUND: Duration = Duration::from_mins(2);
+
+    /// The bootstrap's answer, bounded by [`SEED_QUEUE_BOUND`].
     fn ready(rx: oneshot::Receiver<ReadyResult>) -> ReadyResult {
-        wait_within(rx, Duration::from_mins(2)).expect("the bootstrap dropped its answer")
+        wait_within(rx, SEED_QUEUE_BOUND).expect("the bootstrap dropped its answer")
     }
 
     /// The messages `task` sends, as the editor's runtime would deliver them.
@@ -6589,7 +6592,7 @@ mod tests {
         });
         drop(answer);
         release.send(()).unwrap();
-        assert!(plugin.shared.preset_threads().join(Duration::from_secs(20)));
+        assert!(plugin.shared.preset_threads().join(SEED_QUEUE_BOUND));
 
         let gui = Arc::new(TestHost::default());
         let (app, _guard) = folder_editor(&plugin, &gui);
@@ -6661,7 +6664,7 @@ mod tests {
         assert!(!shared.preset_threads().join(Duration::from_millis(50)));
         assert!(started.elapsed() < Duration::from_secs(5));
         release.send(()).unwrap();
-        assert!(shared.preset_threads().join(Duration::from_secs(20)));
+        assert!(shared.preset_threads().join(SEED_QUEUE_BOUND));
     }
 
     /// K1: an answer delivered but never handled (the editor closed with `PresetsReady` still
@@ -6709,7 +6712,7 @@ mod tests {
             ),
             "the worker outlived the editor"
         );
-        assert!(plugin.shared.preset_threads().join(Duration::from_secs(20)));
+        assert!(plugin.shared.preset_threads().join(SEED_QUEUE_BOUND));
     }
 
     #[test]
