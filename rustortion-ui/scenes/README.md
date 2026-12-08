@@ -63,17 +63,19 @@ other scene has no stage meters, so no dot): closed at rest (grey ring), open (g
 with the pointer's hint and in Tokyo Night), closing (green ring), collapsed and open, bypassed
 (`BYPASSED`, no dot), and the plugin with no reading (dash, its hint) and open. `zh_cn()` adds
 `standalone-gate-zh-rail-800x600`, closed with its hint.
-The chain is the window's last row, the signal row (RL-3 FR-1, SG-1): `IN ›`, the chain's words, then
-`OUT` with the built meter in the standalone (`OUT` alone in the plugin). `standalone-signal-row-rail-800x600`
-and `plugin-signal-row-rail-900x700` are its end state (`amp-chain-bottom-*.png`): a Graphic EQ before Delay,
-Preamp and Reverb bypassed (struck through). `standalone-chain-wrap-800x600` loads a 23-stage chain shifted
-+2 (`Pitch +2` leads it) so the chain wraps to three lines and the row grows upward (SG-15); it has bypassed
-stages and a NAM stage whose model is not in the registry (warning colour and "!").
+Layout C (user 2026-12-08): row 2 is the levels row, where the engine meters (the standalone today):
+`OUT`, the built bar and its value at its right end, the value's last ink on the column's right edge
+with `CPU 18%` and the ⚙; no `CLIP!` text. The chain is the window's last row, the chain line: `IN ›`,
+the chain's words, `CAB › OUT`, all words. `standalone-signal-row-rail-800x600` and
+`plugin-signal-row-rail-900x700` are its end state: a Graphic EQ before Delay, Preamp and Reverb bypassed
+(struck through); the plugin has no meter, so no row 2. `standalone-chain-wrap-800x600` loads a 40-stage
+chain shifted +2 (`Pitch +2` leads it) so the chain line wraps to three lines and grows upward (SG-15);
+it has bypassed stages and a NAM stage whose model is not in the registry (warning colour and "!").
 `standalone-chain-empty-800x600` has no stages (`IN › HP/LP › CAB › OUT`, SG-16). The two-NAM scene
 (`standalone-nam-two-stages-800x600`) shows only the focused NAM stage's word bright (SG-12).
 `standalone-bar-update-hint-rail-800x600` is a factory preset as loaded from the shared library: `Update` and
 `Revert` off, the pointer's hint on `Update` in the slot (TB-5). `zh_cn()` adds `standalone-amp-zh-800x600`
-(the row's ends as 输入 / 输出).
+(`IN` / `OUT` as 输入 / 输出 in row 2 and the chain line).
 The tabs' content states (RL-3 TR-2, IN, AM-4), all in Rail. Every other scene starts on AMP, as a
 shell restoring a saved tab; `standalone-first-launch-rail-800x600` has no saved tab and opens on
 NAM. `standalone-input-off-rail-800x600` and `plugin-input-off-rail-900x700` show Pitch Off and both
@@ -116,5 +118,5 @@ it tests the widget's clip rectangle (the scrollable's viewport) against the lay
 and draws with no mask, where `Text::Paragraph` (`engine.rs:343-356`) tests the text's own bounds.
 Wrapping the pick list in a clipping container does not help: the clipped viewport is still inside
 the layer. A real window hits it only when iced falls back to tiny-skia (no GPU adapter).
-`standalone-picklist-clip-800x596` is `standalone-chain-wrap-800x600` 4 px shorter, so Tone Stack's
+`standalone-picklist-clip-800x630` is `standalone-chain-wrap-800x600` 30 px taller, so Tone Stack's
 pick list starts just above the list's bottom edge and its "Modern" draws over "+ Add Stage". It shows the bug (iced_tiny_skia draws cached text without the clip mask; wgpu clips) — it does not guard against it: a layout change can move the pick list off the edge.

@@ -248,16 +248,16 @@ pub fn all() -> Vec<Scene> {
             (1700.0, 800.0),
             || tab(Tab::Amp),
         ),
-        // SG-15 (`chain-wrap-bottom-800x600.png`): 23 stages and `Pitch +2` wrap to three
-        // lines that grow the signal row upward; struck words and a NAM warning.
+        // SG-15: 40 stages and `Pitch +2` wrap to three lines that grow the chain line upward;
+        // struck words and a NAM warning.
         Scene::new(
             "standalone-chain-wrap-800x600",
             Standalone,
             (800.0, 600.0),
             chain_wrap,
         ),
-        // RL-3g end state (`amp-chain-bottom-800x600.png`, `…-plugin-900x700.png`): the signal
-        // row at the bottom; the plugin has no meter, so its right end is `OUT` alone.
+        // RL-3g end state, layout C: the OUT meter in row 2 (standalone; the plugin has no
+        // meter, so no row 2), the chain line alone at the bottom.
         Scene::new(
             "standalone-signal-row-rail-800x600",
             Standalone,
@@ -272,7 +272,7 @@ pub fn all() -> Vec<Scene> {
             signal_row,
         )
         .with_theme(ColorTheme::Rail),
-        // SG-16: no stages, so the chain is `HP/LP › CAB ›`.
+        // SG-16: no stages, so the chain line is `IN › HP/LP › CAB › OUT`.
         Scene::new(
             "standalone-chain-empty-800x600",
             Standalone,
@@ -292,12 +292,12 @@ pub fn all() -> Vec<Scene> {
             (800.0, 600.0),
             nam_tags,
         ),
-        // 4 px shorter, so Tone Stack's pick list starts just above the list's bottom edge:
+        // 30 px taller, so Tone Stack's pick list starts just above the list's bottom edge:
         // tiny-skia draws its text past the clip (README, "Known renderer difference").
         Scene::new(
-            "standalone-picklist-clip-800x596",
+            "standalone-picklist-clip-800x630",
             Standalone,
-            (800.0, 596.0),
+            (800.0, 630.0),
             chain_wrap,
         ),
         // The same state in the Rail palette, to prove the switch (and to compare with DS-1).
@@ -1028,7 +1028,8 @@ pub fn zh_cn() -> Vec<Scene> {
             || tab(Tab::Amp),
         )
         .in_zh_cn(),
-        // SG-2: the signal row's ends translated (输入 / 输出); the chain's words are not.
+        // SG-2: `IN` / `OUT` translated (输入 / 输出) in row 2 and the chain line; the chain's
+        // words are not.
         Scene::new(
             "standalone-amp-zh-800x600",
             Shell::Standalone,
@@ -1109,8 +1110,7 @@ const fn status(
         .with_prepare(prepare)
 }
 
-/// The 23-stage chain on the AMP tab, shifted +2, with three stages bypassed
-/// (`chain-wrap-bottom-800x600.png`).
+/// The 40-stage chain on the AMP tab, shifted +2, with three stages bypassed.
 fn chain_wrap() -> Vec<Message> {
     vec![
         Message::SetStages(long_chain()),
@@ -1209,7 +1209,7 @@ pub fn scene_chain() -> Vec<StageConfig> {
 /// A model name that is not in the scene registry: its NAM block shows the warning colour.
 pub const SCENE_MISSING_NAM_MODEL: &str = "Scene Amps/Not On This Machine";
 
-/// Twenty-three stages (26 chain words with Pitch, HP/LP and CAB), amp stages first.
+/// Forty stages (43 chain words with Pitch, HP/LP and CAB), amp stages first.
 fn long_chain() -> Vec<StageConfig> {
     use StageType::{
         Compressor, Delay, Eq, Level, MultibandSaturator, NoiseGate, PowerAmp, Preamp, Reverb,
@@ -1238,6 +1238,7 @@ fn long_chain() -> Vec<StageConfig> {
         Level, ToneStack, PowerAmp, Compressor, Eq, Tremolo, Delay, Delay, Reverb, Eq, Tremolo,
         Reverb,
     ]));
+    chain.extend(typed(&[Eq, Tremolo, Delay, Reverb].repeat(5)[..17]));
     chain
 }
 
@@ -1453,9 +1454,9 @@ mod tests {
     }
 
     #[test]
-    fn the_wrap_scene_has_23_stages_with_a_missing_model() {
+    fn the_wrap_scene_has_40_stages_with_a_missing_model() {
         let chain = long_chain();
-        assert_eq!(chain.len(), 23);
+        assert_eq!(chain.len(), 40);
         let _ = install_nam_models();
         assert!(registry::get(SCENE_MISSING_NAM_MODEL).is_none());
         // Amp stages first, so the chain is in a state the app itself would build.
