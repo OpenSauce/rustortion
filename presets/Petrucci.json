@@ -57,5 +57,6 @@
     "hp_cutoff": 187.0,
     "lp_enabled": true,
     "lp_cutoff": 7469.0
-  }
+  },
+  "ir_enabled": true
 }
