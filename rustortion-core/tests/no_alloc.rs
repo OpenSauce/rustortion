@@ -1543,6 +1543,27 @@ mod message_arms {
     }
 
     #[test]
+    fn plugin_tuner_tap_does_not_allocate_past_a_full_queue() {
+        // TUNER-P: the plugin drives `Tuner::process` itself. A block longer than the queue
+        // (2 × 4096 at 48 kHz) takes the evicting `force_push` path within one call.
+        let (mut tuner, _handle) = Tuner::new(SAMPLE_RATE);
+        let input: Vec<f32> = (0..20_000).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+
+        let violations = check_no_alloc(|| {
+            tuner.set_enabled(true);
+            for _ in 0..4 {
+                tuner.process(&input);
+            }
+            tuner.set_enabled(false);
+            tuner.process(&input);
+        });
+        assert_eq!(
+            violations, 0,
+            "plugin tuner tap allocated {violations} time(s)"
+        );
+    }
+
+    #[test]
     fn input_meter_does_not_allocate_with_tuner_off_or_on() {
         let (mut engine, handle) = full_engine(1.0, None);
         let input_meter = engine.input_meter_handle().expect("Engine::new builds it");
