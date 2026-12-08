@@ -345,7 +345,8 @@ mod tests {
         assert_eq!(fields["fresh_insert"], "true");
         assert_eq!(fields["chain_state"], "null");
         assert_eq!(fields["editor_size"], "null");
-        assert_eq!(fields["color_theme"], r#""tokyo_night""#);
+        // A fresh instance stores the default theme (Sauce Dark since 2026-12-08).
+        assert_eq!(fields["color_theme"], r#""sauce_dark""#);
         assert_eq!(fields["ui_zoom"], "100");
 
         let revision = params.chain_state.revision();

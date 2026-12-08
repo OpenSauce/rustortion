@@ -1358,8 +1358,8 @@ mod tests {
         store_view_state(&a, &first);
         store_view_state(&b, &second);
         assert_eq!(*a.color_theme.lock().unwrap(), ColorTheme::Rail);
-        assert_eq!(*b.color_theme.lock().unwrap(), ColorTheme::TokyoNight);
-        assert_eq!(editor_for(&b).theme, ColorTheme::TokyoNight);
+        assert_eq!(*b.color_theme.lock().unwrap(), ColorTheme::DEFAULT);
+        assert_eq!(editor_for(&b).theme, ColorTheme::DEFAULT);
     }
 
     #[test]
