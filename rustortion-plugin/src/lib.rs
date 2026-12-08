@@ -5566,16 +5566,29 @@ mod tests {
     fn wait_for<T: Send + 'static>(
         future: impl std::future::Future<Output = T> + Send + 'static,
     ) -> T {
+        wait_within(future, Duration::from_secs(20))
+    }
+
+    /// [`wait_for`], bounded by `limit`.
+    fn wait_within<T: Send + 'static>(
+        future: impl std::future::Future<Output = T> + Send + 'static,
+        limit: Duration,
+    ) -> T {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(nice_plug_iced::iced::futures::executor::block_on(future));
         });
-        rx.recv_timeout(Duration::from_secs(20))
+        rx.recv_timeout(limit)
             .expect("the future did not resolve in time")
     }
 
+    /// Every `seed` in this binary queues on one process-wide lock behind ~47 fsyncing passes;
+    /// under build load that wait passed 60 s, so anything waiting on a seed gets this bound.
+    const SEED_QUEUE_BOUND: Duration = Duration::from_mins(2);
+
+    /// The bootstrap's answer, bounded by [`SEED_QUEUE_BOUND`].
     fn ready(rx: oneshot::Receiver<ReadyResult>) -> ReadyResult {
-        wait_for(rx).expect("the bootstrap dropped its answer")
+        wait_within(rx, SEED_QUEUE_BOUND).expect("the bootstrap dropped its answer")
     }
 
     /// The messages `task` sends, as the editor's runtime would deliver them.
@@ -6579,7 +6592,7 @@ mod tests {
         });
         drop(answer);
         release.send(()).unwrap();
-        assert!(plugin.shared.preset_threads().join(Duration::from_secs(20)));
+        assert!(plugin.shared.preset_threads().join(SEED_QUEUE_BOUND));
 
         let gui = Arc::new(TestHost::default());
         let (app, _guard) = folder_editor(&plugin, &gui);
@@ -6594,16 +6607,22 @@ mod tests {
     /// C6(d): a pass that was not clean is run again at the next editor open.
     #[test]
     fn an_unclean_first_pass_is_retried_at_the_next_open() {
+        // The real `seed`, whose per-process memo is what retries, on one file: 2 fsyncs, not 13.
+        let crunch = *FACTORY_MANIFEST
+            .iter()
+            .find(|f| f.stem == "Crunch")
+            .unwrap();
+        let seed_crunch = move |dir: &Path| seed(dir, &[crunch]);
         let dir = ScratchDir::new("retry-seed");
         let plugin = folder_instance(&dir, base_param());
         {
             let Some(_read_only) = ReadOnly::new(&dir) else {
                 return;
             };
-            let first = ready(spawn_bootstrap(&plugin.shared, real_seed));
+            let first = ready(spawn_bootstrap(&plugin.shared, seed_crunch));
             assert!(first.is_ok_and(|r| r.seed_failure.is_some()));
         }
-        let second = ready(spawn_bootstrap(&plugin.shared, real_seed));
+        let second = ready(spawn_bootstrap(&plugin.shared, seed_crunch));
         assert!(second.is_ok_and(|r| r.seed_failure.is_none()));
         assert!(dir.path().join(SEED_RECORD).exists());
         assert!(dir.path().join("Crunch.json").exists());
@@ -6645,7 +6664,7 @@ mod tests {
         assert!(!shared.preset_threads().join(Duration::from_millis(50)));
         assert!(started.elapsed() < Duration::from_secs(5));
         release.send(()).unwrap();
-        assert!(shared.preset_threads().join(Duration::from_secs(20)));
+        assert!(shared.preset_threads().join(SEED_QUEUE_BOUND));
     }
 
     /// K1: an answer delivered but never handled (the editor closed with `PresetsReady` still
@@ -6693,7 +6712,7 @@ mod tests {
             ),
             "the worker outlived the editor"
         );
-        assert!(plugin.shared.preset_threads().join(Duration::from_secs(20)));
+        assert!(plugin.shared.preset_threads().join(SEED_QUEUE_BOUND));
     }
 
     #[test]
