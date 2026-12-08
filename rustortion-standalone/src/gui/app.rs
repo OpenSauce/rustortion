@@ -1868,14 +1868,15 @@ mod tests {
         let id = window::Id::unique();
         let mut zoom = ZoomState::new(UiZoom::P100);
         let mut window = ZoomWindow::default();
-        let _ = opened_at(&mut zoom, &mut window, id, Size::new(1600.0, 1200.0));
+        let _ = opened_at(&mut zoom, &mut window, id, Size::new(1000.0, 750.0));
         zoom.pick(UiZoom::P200);
         let _ = window.on_pick(&mut zoom);
-        assert_eq!(zoom.shown, UiZoom::P200);
-        // A resize converted before the pick reached iced: 1600×1200 OS px at 100 %.
-        let size = Size::new(1600.0, 1200.0);
+        assert_eq!(zoom.shown, UiZoom::P125);
+        // A resize converted before the pick reached iced: 1000×750 OS px at 100 %. Read at
+        // the 125 % shown it would be 1250×937.5 OS px, which holds 150 %.
+        let size = Size::new(1000.0, 750.0);
         let _ = window.on_event(&mut zoom, id, size, UiZoom::P100, false);
-        assert_eq!(zoom.shown, UiZoom::P200, "1600×1200 OS px holds 200 %");
+        assert_eq!(zoom.shown, UiZoom::P125, "1000×750 OS px holds 125 %");
     }
 
     #[test]
