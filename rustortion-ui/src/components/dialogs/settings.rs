@@ -104,6 +104,24 @@ pub fn nam_note_row<'a, M: 'a>(note: NamNote, label_column: f32) -> Element<'a, 
         .into()
 }
 
+/// The 96 px Zoom pick, and at its right the note while the window cannot hold it (ZM-1, ZM-4).
+pub fn zoom_field<'a>(zoom: ZoomState) -> Element<'a, Message> {
+    let pick = field_pick_list(
+        UiZoom::ALL.to_vec(),
+        Some(zoom.chosen),
+        Message::ZoomChanged,
+    )
+    .width(FACTOR_PICK_WIDTH);
+    let mut field = row![pick].align_y(Alignment::Center);
+    if let Some(note) = zoom.note(tr!(zoom_too_small)) {
+        let note = text(note)
+            .wrapping(text::Wrapping::None)
+            .style(theme::text_warning);
+        field = field.push(Space::new().width(SPACE_M)).push(note);
+    }
+    field.into()
+}
+
 /// What the Settings sheet shows: JACK's actual values beside the requested ones.
 #[derive(Debug, Clone)]
 pub struct SettingsView {
@@ -386,27 +404,7 @@ impl SettingsView {
             .band(tr!(controls_section), None)
             .part(words, FIELD_HEIGHT)
     }
-}
 
-/// The 96 px Zoom pick, and at its right the note while the window cannot hold it (ZM-1, ZM-4).
-pub fn zoom_field<'a>(zoom: ZoomState) -> Element<'a, Message> {
-    let pick = field_pick_list(
-        UiZoom::ALL.to_vec(),
-        Some(zoom.chosen),
-        Message::ZoomChanged,
-    )
-    .width(FACTOR_PICK_WIDTH);
-    let mut field = row![pick].align_y(Alignment::Center);
-    if let Some(note) = zoom.note(tr!(zoom_too_small)) {
-        let note = text(note)
-            .wrapping(text::Wrapping::None)
-            .style(theme::text_warning);
-        field = field.push(Space::new().width(SPACE_M)).push(note);
-    }
-    field.into()
-}
-
-impl SettingsView {
     /// SE-10: Language, Theme, Zoom, the models path and the recordings folder.
     fn general_section<'a>(&self, sheet: Sheet<'a, Message>) -> Sheet<'a, Message> {
         // Enter commits like Rescan Models; typing alone stores nothing.
