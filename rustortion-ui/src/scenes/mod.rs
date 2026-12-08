@@ -1200,6 +1200,24 @@ fn edit(app: &mut SharedApp<SceneBackend>) {
 pub fn zh_cn() -> Vec<Scene> {
     let zh = |id, prepare| bar(id, prepare).in_zh_cn();
     vec![
+        // RL-4 SW-8 in ZH: `+ NAM` pressed, the pointer back on it.
+        Scene::new(
+            "standalone-nam-empty-zh-rail-800x600",
+            Shell::Standalone,
+            (800.0, 600.0),
+            || {
+                vec![
+                    Message::TabSelected(Tab::Nam),
+                    add_nam(),
+                    Message::Status(StatusMessage::Hint {
+                        key: HintKey::Named("nam_add_stage"),
+                        text: crate::tr!(nam_hint_add).into(),
+                    }),
+                ]
+            },
+        )
+        .with_theme(ColorTheme::Rail)
+        .in_zh_cn(),
         zh("standalone-bar-zh-rail-800x600", |_| {}),
         zh("standalone-bar-zh-overwrite-rail-800x600", |app| {
             type_name(app, "Scene Lead");

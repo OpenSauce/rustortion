@@ -22,7 +22,8 @@ stage and `+ NAM` at its right end. `standalone-nam-*-rail-800x600` are its stat
 (`+ NAM` alone, S1), `empty` (`+ NAM` pressed: `NAM 4!` selected, an empty stage, NU-6), `hint` (that
 state with the slot's line for the pointer on `NAM 3`, SW-5), `nine` (nine stages wrapping to a second
 line, one bypassed and two that cannot run, S11; `plugin-nam-nine-rail-900x700` fits seven a line) and
-`full` (64 stages: `+ NAM` off, its hint in the slot, SW-8).
+`full` (64 stages: `+ NAM` off, its hint in the slot, SW-8). `zh_cn()` adds
+`standalone-nam-empty-zh-rail-800x600`, the `empty` state with `+ NAM`'s hint in ZH.
 `plugin-settings-900x700` is the plugin's NAM tab with the ⚙ settings sheet open (RL-3 §PL: 480 px,
 General with Language and Theme, Engine with Oversampling and the NAM note); `plugin-settings-mismatch-900x700`
 has the 44.1 kHz model in the NAM stage, so the note warns. `zh_cn()` adds `plugin-settings-zh-900x700`.
