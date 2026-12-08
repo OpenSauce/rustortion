@@ -14,6 +14,7 @@ use crate::messages::{
 };
 use crate::theme;
 
+mod chain;
 mod gate;
 mod undo;
 
@@ -30,6 +31,8 @@ struct MockBackend {
     calls: Mutex<Vec<Call>>,
     capabilities: Capabilities,
     meters: Mutex<MeterFeed>,
+    /// What `sample_rate` returns; 0 is a plugin before the host activates.
+    rate: u32,
 }
 
 /// What `take_stage_meters` returns: the engine's generation and the readings since the last take.
@@ -84,7 +87,7 @@ impl ParamBackend for MockBackend {
     fn set_pitch_shift(&self, _semitones: i32) {}
     fn set_oversampling(&self, _factor: u32) {}
     fn sample_rate(&self) -> u32 {
-        48_000
+        self.rate
     }
     fn oversampling_factor(&self) -> u32 {
         1
@@ -124,6 +127,7 @@ fn app(stages: Vec<StageConfig>) -> SharedApp<MockBackend> {
             calls: Mutex::new(Vec::new()),
             capabilities: Capabilities::plugin(),
             meters: Mutex::new(MeterFeed::default()),
+            rate: 48_000,
         },
         collapsed_stages: vec![false; stages.len()],
         stages,

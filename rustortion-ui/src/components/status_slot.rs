@@ -257,9 +257,9 @@ impl StatusSlot {
     }
 
     /// Replace the text of `key`'s hint while the pointer stays on it; any other hint stays.
-    pub fn retext_hint(&mut self, key: HintKey, text: &'static str) {
+    pub fn retext_hint(&mut self, key: HintKey, text: impl Into<Cow<'static, str>>) {
         if let Some(hint) = self.hint.as_mut().filter(|h| h.key == key) {
-            hint.text = Cow::Borrowed(text);
+            hint.text = text.into();
         }
     }
 

@@ -1,24 +1,32 @@
-//! The footer chain: one word per block with "›" between, wrapping (RL-2 T-6 … T-9).
+//! The chain line: one word per block, each followed by "›", wrapping (RL-2 T-6 … T-9,
+//! RL-3 SG-9 … SG-17).
 
 use std::borrow::Cow;
 
-use iced::widget::{Row, button, container, row, rule, stack, text};
-use iced::{Alignment, Color, Element, Length};
+use iced::widget::text::Span;
+use iced::widget::{Row, button, container, rich_text, row, span, text, tooltip};
+use iced::{Alignment, Color, Element, Font, Length};
 
+use crate::components::nam_browser::status::NamStatus;
+use crate::components::status_slot::HintKey;
+use crate::components::widgets::common::{hint, tip};
 use crate::messages::{Message, NamTabMessage};
-use crate::stages::StageConfig;
+use crate::stages::{StageConfig, stage_type_label};
 use crate::tabs::{Tab, tab_for_stage};
-use crate::theme::{self, HAIRLINE, Palette, SPACE_XXS, TYPE_TITLE};
+use crate::theme::{Palette, SPACE_XXS, TYPE_TITLE};
+use crate::tr;
 use rustortion_core::amp::stages::nam::NamConfig;
 use rustortion_core::preset::InputFilterConfig;
 
-/// One chain line; the footer grows by this plus the line gap per wrapped line (T-8).
+/// One chain line; the footer grows by this plus the line gap per wrapped line (SG-15).
 ///
 /// Words stay 18 px tall and rely on WCAG 2.5.8's spacing exception: "›" and its pads keep
 /// word centres on a line ≥ 24 px apart (wrapped lines are only 20 px apart).
 pub const CHAIN_LINE: f32 = 18.0;
 /// Space either side of "›".
 const SEPARATOR_PAD: f32 = 5.0;
+/// The status slot's key for the chain word at a position (SS-7).
+pub const HINT_KEY: &str = "chain_word";
 
 const fn stage_abbreviation(cfg: &StageConfig) -> &'static str {
     match cfg {
@@ -41,27 +49,28 @@ const fn stage_abbreviation(cfg: &StageConfig) -> &'static str {
 pub struct ChainFacts<'a> {
     pub stages: &'a [StageConfig],
     pub input_filters: &'a InputFilterConfig,
+    /// The pitch shift in semitones; 0 leaves the Pitch word out (SG-10).
+    pub pitch_semitones: i32,
     pub active_tab: Tab,
-    /// Device rate × oversampling, the rate a NAM model must match.
-    pub engine_rate: u32,
-    /// A model's native rate; `None` when no model by that name is loaded.
-    pub model_rate: &'a dyn Fn(&str) -> Option<u32>,
+    /// The stage the NAM tab shows: on that tab only its word is bright (SG-12).
+    pub focused_nam: Option<usize>,
+    /// The shared NAM status (SG-13); the app asks the registry at the engine rate.
+    pub nam_status: &'a dyn Fn(&NamConfig) -> NamStatus,
     pub ir_loaded: bool,
     pub ir_bypassed: bool,
 }
 
-/// How a block is drawn (T-6).
+/// How a word is drawn (T-6, SG-11).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockState {
-    /// IN and OUT: text, not clickable.
-    Fixed,
     /// On the open tab.
     Open,
     /// On another tab.
     Other,
     /// Off, whichever tab: a bypassed stage, or CAB with the IR bypassed.
     Bypassed,
-    /// Cannot run as set: a NAM model missing or at another rate, CAB with no IR.
+    /// Cannot run as set: a NAM stage empty, missing its model or at another rate; CAB with
+    /// no IR.
     Warning,
 }
 
@@ -75,14 +84,14 @@ pub const fn block_state(open_tab: bool, bypassed: bool, warning: bool) -> Block
     }
 }
 
-/// A word's colour; a hovered word of another tab brightens like a tab (T-9).
+/// A word's colour; hovered, a word of another tab or a struck one brightens like a tab
+/// (SG-17). Title and warning words keep theirs.
 pub const fn block_color(state: BlockState, hovered: bool, p: &Palette) -> Color {
     match state {
         BlockState::Open => p.title,
-        BlockState::Other if hovered => p.text,
-        BlockState::Other | BlockState::Fixed => p.meta,
-        // Struck through as well, so "off" is not colour alone (IX-2).
-        BlockState::Bypassed => p.meta,
+        BlockState::Other | BlockState::Bypassed if hovered => p.text,
+        // A bypassed word is struck through as well, so "off" is not colour alone (IX-2).
+        BlockState::Other | BlockState::Bypassed => p.meta,
         BlockState::Warning => p.warning,
     }
 }
@@ -98,34 +107,55 @@ fn block_style(state: BlockState) -> impl Fn(&iced::Theme, button::Status) -> bu
     }
 }
 
-/// A NAM stage warns when its model is not loaded or runs at another rate than the engine.
-pub fn nam_warns(
-    cfg: &NamConfig,
-    engine_rate: u32,
-    model_rate: &dyn Fn(&str) -> Option<u32>,
-) -> bool {
-    // Same tolerance as the NAM tab's rate check.
-    cfg.model_name
-        .as_deref()
-        .is_some_and(|key| model_rate(key).is_none_or(|rate| rate.abs_diff(engine_rate) > 1))
-}
-
 /// One word of the chain.
 #[derive(Debug, Clone)]
 pub struct Block {
-    pub label: &'static str,
+    pub label: Cow<'static, str>,
     pub state: BlockState,
-    /// `None` for IN and OUT, which are text.
-    pub on_press: Option<Message>,
+    pub on_press: Message,
+    /// The status slot's text while the pointer is on the word. `None` on a warning word,
+    /// which has its tooltip instead: a control has one or the other, never both.
+    pub hint: Option<String>,
+    /// A warning word's tooltip: why it cannot run.
+    pub tooltip: Option<&'static str>,
 }
 
-/// Every block, IN to OUT, in signal order.
+impl Block {
+    /// `title` names the word in the slot; `problem` is why it cannot run, if it cannot.
+    fn new(
+        label: impl Into<Cow<'static, str>>,
+        (open_tab, bypassed): (bool, bool),
+        problem: Option<&'static str>,
+        title: String,
+        on_press: Message,
+    ) -> Self {
+        let state = block_state(open_tab, bypassed, problem.is_some());
+        let (hint, tooltip) = match state {
+            BlockState::Warning => (None, problem),
+            BlockState::Bypassed => (
+                Some(format!("{title} · {}", tr!(bypassed).to_lowercase())),
+                None,
+            ),
+            BlockState::Open | BlockState::Other => (Some(title), None),
+        };
+        Self {
+            label: label.into(),
+            state,
+            on_press,
+            hint,
+            tooltip,
+        }
+    }
+}
+
+/// `Pitch +2` / `Pitch -5`: hard-coded English, like the stage abbreviations (SG-10).
+pub fn pitch_label(semitones: i32) -> String {
+    format!("Pitch {semitones:+}")
+}
+
+/// Every word in signal order, Pitch to CAB (SG-9); IN and OUT are the row's ends, not words.
 pub fn blocks(facts: &ChainFacts<'_>) -> Vec<Block> {
-    let tab_block = |label, tab, bypassed, warning, on_press| Block {
-        label,
-        state: block_state(facts.active_tab == tab, bypassed, warning),
-        on_press: Some(on_press),
-    };
+    let on = |tab| facts.active_tab == tab;
     // With both filters off the word is left out (user decision, replacing IN-4's `-`).
     let filter_label = match (
         facts.input_filters.hp_enabled,
@@ -137,56 +167,58 @@ pub fn blocks(facts: &ChainFacts<'_>) -> Vec<Block> {
         (false, false) => None,
     };
 
-    let mut out = Vec::with_capacity(facts.stages.len() + 4);
-    out.push(Block {
-        label: "IN",
-        state: BlockState::Fixed,
-        on_press: None,
-    });
+    let mut out = Vec::with_capacity(facts.stages.len() + 3);
+    if facts.pitch_semitones != 0 {
+        out.push(Block::new(
+            pitch_label(facts.pitch_semitones),
+            (on(Tab::Io), false),
+            None,
+            tr!(pitch_shift).to_owned(),
+            Message::TabSelected(Tab::Io),
+        ));
+    }
     if let Some(label) = filter_label {
-        out.push(tab_block(
+        out.push(Block::new(
             label,
-            Tab::Io,
-            false,
-            false,
+            (on(Tab::Io), false),
+            None,
+            tr!(input_filters).to_owned(),
             Message::TabSelected(Tab::Io),
         ));
     }
     for (idx, stage) in facts.stages.iter().enumerate() {
         let tab = tab_for_stage(stage);
-        // A NAM block opens its own stage; the rest just switch tabs.
-        let (warning, on_press) = match stage {
+        // The stage card's title (`stage_card`).
+        let title = format!("{} {}", stage_type_label(&stage.stage_type()), idx + 1);
+        // A NAM word opens its own stage; on the NAM tab only the focused one is bright.
+        let (open_tab, problem, on_press) = match stage {
             StageConfig::Nam(cfg) => (
-                nam_warns(cfg, facts.engine_rate, facts.model_rate),
+                on(Tab::Nam) && facts.focused_nam == Some(idx),
+                (facts.nam_status)(cfg).reason(),
                 Message::Nam(NamTabMessage::OpenStage(idx)),
             ),
-            _ => (false, Message::TabSelected(tab)),
+            _ => (on(tab), None, Message::TabSelected(tab)),
         };
-        out.push(tab_block(
+        out.push(Block::new(
             stage_abbreviation(stage),
-            tab,
-            stage.bypassed(),
-            warning,
+            (open_tab, stage.bypassed()),
+            problem,
+            title,
             on_press,
         ));
     }
-    out.push(tab_block(
+    out.push(Block::new(
         "CAB",
-        Tab::Cabinet,
-        facts.ir_bypassed,
-        !facts.ir_loaded,
+        (on(Tab::Cabinet), facts.ir_bypassed),
+        (!facts.ir_loaded).then(|| tr!(no_ir_loaded)),
+        tr!(cabinet_ir).to_owned(),
         Message::TabSelected(Tab::Cabinet),
     ));
-    out.push(Block {
-        label: "OUT",
-        state: BlockState::Fixed,
-        on_press: None,
-    });
     out
 }
 
 /// The word a block shows: a warning ends in "!", so it is not colour alone (WCAG 1.4.1).
-pub fn shown_label(label: &'static str, state: BlockState) -> Cow<'static, str> {
+pub fn shown_label(label: &str, state: BlockState) -> Cow<'_, str> {
     if state == BlockState::Warning {
         Cow::Owned(format!("{label}!"))
     } else {
@@ -194,68 +226,78 @@ pub fn shown_label(label: &'static str, state: BlockState) -> Cow<'static, str> 
     }
 }
 
-fn word(label: impl text::IntoFragment<'static>) -> iced::widget::Text<'static> {
+/// A 12 px word on the 18 px chain line (SG-9).
+pub fn word(label: impl text::IntoFragment<'static>) -> iced::widget::Text<'static> {
     text(label)
         .size(TYPE_TITLE)
         .line_height(text::LineHeight::Absolute(CHAIN_LINE.into()))
         .wrapping(text::Wrapping::None)
 }
 
-/// A block's word; a bypassed one with a 1 px line through it, as wide as the word.
-fn block_word(label: &'static str, state: BlockState) -> Element<'static, Message> {
-    let word = word(shown_label(label, state));
+/// A block's word; a bypassed one is struck through in its own colour, so the line brightens
+/// with the word on hover (SG-17).
+fn block_word(label: &str, state: BlockState) -> Element<'static, Message> {
+    let shown = shown_label(label, state).into_owned();
     if state == BlockState::Bypassed {
-        stack![
-            word,
-            container(rule::horizontal(HAIRLINE).style(theme::strike)).center_y(Length::Fill)
-        ]
-        .into()
+        let spans: [Span<'static, (), Font>; 1] = [span(shown).strikethrough(true)];
+        rich_text(spans)
+            .size(TYPE_TITLE)
+            .line_height(text::LineHeight::Absolute(CHAIN_LINE.into()))
+            .wrapping(text::Wrapping::None)
+            .into()
     } else {
-        word.into()
+        word(shown).into()
     }
 }
 
-/// The chain as plain words that wrap (T-8); it fills the width it is given.
-pub fn view(blocks: Vec<Block>) -> Element<'static, Message> {
-    let last = blocks.len().saturating_sub(1);
+/// "›" in the disabled colour, with its pads.
+pub fn separator() -> Element<'static, Message> {
+    container(word("\u{203a}").style(|theme: &iced::Theme| text::Style {
+        color: Some(Palette::of(theme).disabled),
+    }))
+    .padding([0.0, SEPARATOR_PAD])
+    .into()
+}
+
+/// The chain line: `lead ›`, the chain's words, then `tail`, all one row of words that wraps
+/// (SG-15); it fills the width it is given.
+pub fn view(
+    blocks: Vec<Block>,
+    lead: Element<'static, Message>,
+    tail: Element<'static, Message>,
+) -> Element<'static, Message> {
     let units = blocks.into_iter().enumerate().map(|(i, block)| {
         let state = block.state;
-        let label: Element<'static, Message> = match block.on_press {
-            Some(on_press) => button(block_word(block.label, state))
-                .padding(0)
-                .on_press(on_press)
-                .style(block_style(state))
-                .into(),
-            None => word(block.label)
-                .style(move |theme: &iced::Theme| text::Style {
-                    color: Some(block_color(state, false, &Palette::of(theme))),
-                })
-                .into(),
+        let press = button(block_word(&block.label, state))
+            .padding(0)
+            .on_press(block.on_press)
+            .style(block_style(state));
+        let label = match (block.tooltip, block.hint) {
+            (Some(why), _) => tip(press, why, tooltip::Position::Top),
+            (None, Some(text)) => hint(press, HintKey::Indexed(HINT_KEY, i), text),
+            (None, None) => press.into(),
         };
         // "word ›" is one unit, so a line ends with its "›" and the next starts with a word.
-        let mut unit = row![label].align_y(Alignment::Center);
-        if i < last {
-            unit = unit.push(
-                container(word("\u{203a}").style(|theme: &iced::Theme| text::Style {
-                    color: Some(Palette::of(theme).disabled),
-                }))
-                .padding([0.0, SEPARATOR_PAD]),
-            );
-        }
-        unit.into()
+        row![label, separator()].align_y(Alignment::Center).into()
     });
+    let lead = row![lead, separator()].align_y(Alignment::Center).into();
 
-    Row::with_children(units)
-        .width(Length::Fill)
-        .align_y(Alignment::Center)
-        .wrap()
-        .vertical_spacing(SPACE_XXS)
-        .into()
+    Row::with_children(
+        std::iter::once(lead)
+            .chain(units)
+            .chain(std::iter::once(tail)),
+    )
+    .width(Length::Fill)
+    .align_y(Alignment::Center)
+    .wrap()
+    .vertical_spacing(SPACE_XXS)
+    .into()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::components::nam_browser::status::nam_status;
     use crate::stages::StageType;
 
     // Rail roles from DS-1 §3 / RL-2 H-4.
@@ -291,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn block_colours_follow_t6_and_hover_brightens_only_other_tabs() {
+    fn block_colours_follow_t6_and_hover_brightens_other_tabs_and_struck_words() {
         let p = rail();
         for (state, hovered, expected) in [
             (BlockState::Open, false, TITLE),
@@ -300,9 +342,10 @@ mod tests {
             (BlockState::Other, true, TEXT),
             // IX-2: meta (4.5:1), with a strike, instead of the disabled colour (2.5:1).
             (BlockState::Bypassed, false, META),
-            (BlockState::Bypassed, true, META),
+            // SG-17 / §N 24: a struck word brightens on hover too.
+            (BlockState::Bypassed, true, TEXT),
             (BlockState::Warning, false, WARNING),
-            (BlockState::Fixed, false, META),
+            (BlockState::Warning, true, WARNING),
         ] {
             assert_eq!(
                 block_color(state, hovered, &p),
@@ -316,12 +359,7 @@ mod tests {
     fn only_a_warning_word_gets_an_exclamation_mark() {
         // IX-2, WCAG 1.4.1: warning is not colour alone.
         assert_eq!(shown_label("CAB", BlockState::Warning), "CAB!");
-        for state in [
-            BlockState::Open,
-            BlockState::Other,
-            BlockState::Fixed,
-            BlockState::Bypassed,
-        ] {
+        for state in [BlockState::Open, BlockState::Other, BlockState::Bypassed] {
             assert_eq!(shown_label("CAB", state), "CAB", "{state:?}");
         }
     }
@@ -329,15 +367,17 @@ mod tests {
     #[test]
     fn chain_words_have_no_hover_box() {
         let theme = crate::theme::ColorTheme::Rail.theme();
-        let style = block_style(BlockState::Other);
-        for status in [
-            button::Status::Active,
-            button::Status::Hovered,
-            button::Status::Pressed,
-        ] {
-            assert_eq!(style(&theme, status).background, None, "{status:?}");
+        for state in [BlockState::Other, BlockState::Bypassed] {
+            let style = block_style(state);
+            for status in [
+                button::Status::Active,
+                button::Status::Hovered,
+                button::Status::Pressed,
+            ] {
+                assert_eq!(style(&theme, status).background, None, "{status:?}");
+            }
+            assert_eq!(style(&theme, button::Status::Hovered).text_color, TEXT);
         }
-        assert_eq!(style(&theme, button::Status::Hovered).text_color, TEXT);
     }
 
     fn nam(model: Option<&str>) -> StageConfig {
@@ -356,57 +396,79 @@ mod tests {
         }
     }
 
-    fn chain_blocks(
-        stages: &[StageConfig],
-        active_tab: Tab,
+    fn at_48k(cfg: &NamConfig) -> NamStatus {
+        nam_status(cfg.model_name.as_deref(), 48_000, &rates)
+    }
+
+    struct Rig<'a> {
+        stages: &'a [StageConfig],
+        tab: Tab,
+        pitch: i32,
+        focused_nam: Option<usize>,
         ir_loaded: bool,
         ir_bypassed: bool,
-    ) -> Vec<Block> {
-        blocks(&ChainFacts {
-            stages,
-            input_filters: &InputFilterConfig::default(),
-            active_tab,
-            engine_rate: 48_000,
-            model_rate: &rates,
-            ir_loaded,
-            ir_bypassed,
-        })
+    }
+
+    impl<'a> Rig<'a> {
+        const fn new(stages: &'a [StageConfig], tab: Tab) -> Self {
+            Self {
+                stages,
+                tab,
+                pitch: 0,
+                focused_nam: None,
+                ir_loaded: true,
+                ir_bypassed: false,
+            }
+        }
+
+        fn blocks(&self) -> Vec<Block> {
+            blocks(&ChainFacts {
+                pitch_semitones: self.pitch,
+                active_tab: self.tab,
+                focused_nam: self.focused_nam,
+                ir_loaded: self.ir_loaded,
+                ir_bypassed: self.ir_bypassed,
+                ..facts(self.stages)
+            })
+        }
+
+        fn labels(&self) -> Vec<String> {
+            self.blocks().iter().map(|b| b.label.to_string()).collect()
+        }
     }
 
     #[test]
-    fn a_nam_block_warns_when_its_model_is_missing_or_at_another_rate() {
+    fn a_nam_word_warns_when_empty_missing_or_at_another_rate() {
+        // SG-13 (RL-3f review M1): an empty stage that is on warns now.
         let stages = [
             nam(Some("good")),
             nam(Some("gone")),
             nam(Some("slow")),
             nam(None),
         ];
-        let b = chain_blocks(&stages, Tab::Amp, true, false);
-        let states: Vec<_> = b[2..6].iter().map(|b| b.state).collect();
+        let b = Rig::new(&stages, Tab::Amp).blocks();
+        // Words: HP/LP, then the four NAM stages, then CAB.
+        let states: Vec<_> = b[1..5].iter().map(|b| b.state).collect();
         assert_eq!(
             states,
             [
                 BlockState::Other,
                 BlockState::Warning,
                 BlockState::Warning,
-                BlockState::Other
+                BlockState::Warning
             ]
         );
-        // A 1 Hz rounding difference is not a mismatch.
-        assert!(!nam_warns(
-            &NamConfig {
-                model_name: Some("good".into()),
-                ..NamConfig::default()
-            },
-            48_001,
-            &rates
-        ));
     }
 
     #[test]
     fn cab_warns_with_no_ir_and_dims_when_the_ir_is_bypassed() {
-        let cab = |loaded, bypassed, tab| {
-            chain_blocks(&[], tab, loaded, bypassed)
+        let cab = |ir_loaded, ir_bypassed, tab| {
+            let rig = Rig {
+                ir_loaded,
+                ir_bypassed,
+                ..Rig::new(&[], tab)
+            };
+            rig.blocks()
                 .into_iter()
                 .find(|b| b.label == "CAB")
                 .expect("CAB block")
@@ -422,73 +484,176 @@ mod tests {
     fn bypassed_stages_are_dim_on_the_open_tab_too() {
         let mut pre = StageConfig::from(StageType::Preamp);
         pre.set_bypassed(true);
-        let b = chain_blocks(&[pre], Tab::Amp, true, false);
-        assert_eq!(b[2].label, "Pre");
-        assert_eq!(b[2].state, BlockState::Bypassed);
+        let b = Rig::new(&[pre], Tab::Amp).blocks();
+        assert_eq!(b[1].label, "Pre");
+        assert_eq!(b[1].state, BlockState::Bypassed);
     }
 
     #[test]
     fn the_filter_word_names_the_filters_on_and_is_left_out_when_both_are_off() {
         // User decision (supersedes IN-4's `-`): both off → no word, so no extra `›` either.
         let stages = [StageConfig::from(StageType::NoiseGate)];
-        let labels = |hp_enabled, lp_enabled| -> Vec<&str> {
+        let labels = |hp_enabled, lp_enabled| -> Vec<String> {
             let filters = InputFilterConfig {
                 hp_enabled,
                 lp_enabled,
                 ..InputFilterConfig::default()
             };
             blocks(&ChainFacts {
-                stages: &stages,
                 input_filters: &filters,
-                active_tab: Tab::Amp,
-                engine_rate: 48_000,
-                model_rate: &rates,
-                ir_loaded: true,
-                ir_bypassed: false,
+                ..facts(&stages)
             })
             .iter()
-            .map(|b| b.label)
+            .map(|b| b.label.to_string())
             .collect()
         };
-        assert_eq!(labels(true, true), ["IN", "HP/LP", "NG", "CAB", "OUT"]);
-        assert_eq!(labels(true, false), ["IN", "HP", "NG", "CAB", "OUT"]);
-        assert_eq!(labels(false, true), ["IN", "LP", "NG", "CAB", "OUT"]);
-        assert_eq!(labels(false, false), ["IN", "NG", "CAB", "OUT"]);
+        assert_eq!(labels(true, true), ["HP/LP", "NG", "CAB"]);
+        assert_eq!(labels(true, false), ["HP", "NG", "CAB"]);
+        assert_eq!(labels(false, true), ["LP", "NG", "CAB"]);
+        assert_eq!(labels(false, false), ["NG", "CAB"]);
+    }
+
+    /// Both filters on, no pitch shift, AMP open, the IR loaded and on.
+    fn facts(stages: &[StageConfig]) -> ChainFacts<'_> {
+        ChainFacts {
+            stages,
+            input_filters: &InputFilterConfig::DEFAULT,
+            pitch_semitones: 0,
+            active_tab: Tab::Amp,
+            focused_nam: None,
+            nam_status: &at_48k,
+            ir_loaded: true,
+            ir_bypassed: false,
+        }
     }
 
     #[test]
-    fn blocks_run_in_to_out_and_clicks_send_the_same_messages() {
+    fn in_and_out_are_not_chain_words() {
+        // SG-9: they are the row's ends now; the chain runs from its first word to CAB.
+        let stages = [StageConfig::from(StageType::Preamp)];
+        let labels = Rig::new(&stages, Tab::Amp).labels();
+        assert_eq!(labels, ["HP/LP", "Pre", "CAB"]);
+        assert_eq!(Rig::new(&[], Tab::Amp).labels(), ["HP/LP", "CAB"]);
+    }
+
+    #[test]
+    fn words_run_in_signal_order_and_clicks_send_the_same_messages() {
         let stages = [
             StageConfig::from(StageType::NoiseGate),
             nam(Some("good")),
             StageConfig::from(StageType::Delay),
         ];
-        let b = chain_blocks(&stages, Tab::Amp, true, false);
-        let labels: Vec<_> = b.iter().map(|b| b.label).collect();
+        let b = Rig::new(&stages, Tab::Amp).blocks();
+        let labels: Vec<_> = b.iter().map(|b| b.label.as_ref()).collect();
         // Both input filters are on by default.
-        assert_eq!(labels, ["IN", "HP/LP", "NG", "NAM", "Dly", "CAB", "OUT"]);
+        assert_eq!(labels, ["HP/LP", "NG", "NAM", "Dly", "CAB"]);
 
-        assert!(b[0].on_press.is_none() && b[6].on_press.is_none());
-        assert_eq!(b[0].state, BlockState::Fixed);
-        assert!(matches!(b[1].on_press, Some(Message::TabSelected(Tab::Io))));
+        assert!(matches!(b[0].on_press, Message::TabSelected(Tab::Io)));
+        assert!(matches!(b[1].on_press, Message::TabSelected(Tab::Amp)));
         assert!(matches!(
             b[2].on_press,
-            Some(Message::TabSelected(Tab::Amp))
+            Message::Nam(NamTabMessage::OpenStage(1))
         ));
-        assert!(matches!(
-            b[3].on_press,
-            Some(Message::Nam(NamTabMessage::OpenStage(1)))
-        ));
-        assert!(matches!(
-            b[4].on_press,
-            Some(Message::TabSelected(Tab::Effects))
-        ));
-        assert!(matches!(
-            b[5].on_press,
-            Some(Message::TabSelected(Tab::Cabinet))
-        ));
+        assert!(matches!(b[3].on_press, Message::TabSelected(Tab::Effects)));
+        assert!(matches!(b[4].on_press, Message::TabSelected(Tab::Cabinet)));
         // Open tab bright, others quiet.
-        assert_eq!(b[2].state, BlockState::Open);
-        assert_eq!(b[4].state, BlockState::Other);
+        assert_eq!(b[1].state, BlockState::Open);
+        assert_eq!(b[3].state, BlockState::Other);
+    }
+
+    #[test]
+    fn the_pitch_word_leads_the_chain_while_the_pitch_is_shifted() {
+        // SG-10: absent at 0; signed semitones, first word; click → INPUT; bright on INPUT.
+        let stages = [StageConfig::from(StageType::Preamp)];
+        let at = |pitch, tab| Rig {
+            pitch,
+            ..Rig::new(&stages, tab)
+        };
+        assert_eq!(at(0, Tab::Io).labels(), ["HP/LP", "Pre", "CAB"]);
+        assert_eq!(at(2, Tab::Io).labels()[0], "Pitch +2");
+        assert_eq!(at(-5, Tab::Io).labels()[0], "Pitch -5");
+
+        let up = at(2, Tab::Io).blocks();
+        assert!(matches!(up[0].on_press, Message::TabSelected(Tab::Io)));
+        assert_eq!(up[0].state, BlockState::Open);
+        assert_eq!(at(2, Tab::Amp).blocks()[0].state, BlockState::Other);
+    }
+
+    #[test]
+    fn on_the_nam_tab_only_the_focused_nam_word_is_bright() {
+        // SG-12: NAM → the focused stage; AMP / EFFECTS → their own non-NAM stages.
+        let stages = [
+            StageConfig::from(StageType::Preamp),
+            nam(Some("good")),
+            nam(Some("good")),
+            StageConfig::from(StageType::Delay),
+        ];
+        let states = |tab, focused_nam| -> Vec<BlockState> {
+            let rig = Rig {
+                focused_nam,
+                ..Rig::new(&stages, tab)
+            };
+            rig.blocks()[1..5].iter().map(|b| b.state).collect()
+        };
+        use BlockState::{Open, Other};
+        assert_eq!(states(Tab::Nam, Some(2)), [Other, Other, Open, Other]);
+        assert_eq!(states(Tab::Nam, Some(1)), [Other, Open, Other, Other]);
+        assert_eq!(states(Tab::Amp, Some(2)), [Open, Other, Other, Other]);
+        assert_eq!(states(Tab::Effects, Some(2)), [Other, Other, Other, Open]);
+    }
+
+    #[test]
+    fn each_word_hints_its_unit_and_a_warning_word_has_a_tooltip_instead() {
+        // SG-17: the stage card's title and its state; warnings keep a tooltip, no hint.
+        crate::i18n::set_language(crate::i18n::Language::English);
+        let mut off = StageConfig::from(StageType::Preamp);
+        off.set_bypassed(true);
+        let stages = [
+            StageConfig::from(StageType::NoiseGate),
+            off,
+            nam(Some("gone")),
+            StageConfig::from(StageType::Preamp),
+        ];
+        let rig = Rig {
+            pitch: 2,
+            ir_loaded: false,
+            ..Rig::new(&stages, Tab::Amp)
+        };
+        let b = rig.blocks();
+        let hints: Vec<_> = b.iter().map(|b| b.hint.as_deref()).collect();
+        assert_eq!(
+            hints,
+            [
+                Some("Pitch Shift"),
+                Some("Input Filters"),
+                Some("Noise Gate 1"),
+                Some("Preamp 2 · bypassed"),
+                None,
+                Some("Preamp 4"),
+                None,
+            ]
+        );
+        let tips: Vec<_> = b.iter().map(|b| b.tooltip).collect();
+        assert_eq!(
+            tips,
+            [
+                None,
+                None,
+                None,
+                None,
+                Some("Model not found"),
+                None,
+                Some("No IR loaded"),
+            ]
+        );
+        // CAB with the IR bypassed says so, like a stage.
+        let struck = Rig {
+            ir_bypassed: true,
+            ..Rig::new(&[], Tab::Amp)
+        };
+        assert_eq!(
+            struck.blocks()[1].hint.as_deref(),
+            Some("Cabinet IR · bypassed")
+        );
     }
 }

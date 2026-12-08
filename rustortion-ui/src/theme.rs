@@ -802,11 +802,6 @@ pub fn hairline(theme: &Theme) -> rule::Style {
     solid_rule(Palette::of(theme).line)
 }
 
-/// The line through a bypassed chain word, so "off" is not colour alone (IX-2).
-pub fn strike(theme: &Theme) -> rule::Style {
-    solid_rule(Palette::of(theme).meta)
-}
-
 /// The output meter's −6 dB tick, where the hot zone starts (IX-2).
 pub fn meter_tick(theme: &Theme) -> rule::Style {
     solid_rule(Palette::of(theme).meta)
@@ -1203,7 +1198,6 @@ mod tests {
                     4.5,
                     "bypassed chain word",
                 ),
-                (strike(&theme).color, p.window, 3.0, "chain word strike"),
                 (
                     block_color(BlockState::Warning, false, &p),
                     p.window,

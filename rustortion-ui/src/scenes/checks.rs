@@ -1257,3 +1257,149 @@ fn the_undo_keys_do_nothing_while_a_text_field_has_focus() {
         "no field in the window"
     );
 }
+
+// -- Layout C: levels row and chain line (RL-3g rev2) ---------------------------------------
+
+/// Row 1 is 20–45 and row 2 55–80 at 10 px apart, so the 26 px tab row is 90–116: its
+/// hairline is its last line.
+const TAB_HAIRLINE: u32 = 115;
+
+fn tab_hairline(r: &Rendered, line: Color) -> u32 {
+    let edge = r.width - GUTTER as u32 - 1;
+    (0..r.height)
+        .find(|&y| pixel(r, edge, y) == rgb(line))
+        .expect("tab hairline")
+}
+
+/// The rows holding exactly `color` below the preset bar and above the tab row.
+fn bar_rows(r: &Rendered, color: Color) -> Vec<u32> {
+    (46..90)
+        .filter(|&y| (0..r.width).any(|x| pixel(r, x, y) == rgb(color)))
+        .collect()
+}
+
+/// Baselines of the chain line's lines, top first: the bottom row of each ink run in the
+/// first letter's columns (every line starts with a capital), the last `lines` runs.
+fn line_baselines(r: &Rendered, window: [u8; 3], lines: usize) -> Vec<u32> {
+    let x0 = GUTTER as u32;
+    let inked = |y: u32| (x0..x0 + 7).any(|x| pixel(r, x, y) != window);
+    let mut runs: Vec<u32> = Vec::new();
+    let mut y = r.height - 1;
+    while runs.len() < lines && y > r.height / 2 {
+        if inked(y) {
+            runs.push(y);
+            while inked(y) {
+                y -= 1;
+            }
+        }
+        y -= 1;
+    }
+    runs.reverse();
+    runs
+}
+
+#[test]
+fn row_2_holds_the_meter_and_the_chain_line_grows_upward_from_the_bottom() {
+    // Layout C at 800×600 standalone. Row 2 (55–80) holds the 6 px OUT bar centred on it,
+    // 64.5–70.5, so rows 65–69 are wholly green; the tab row is below it.
+    let one = by_id("standalone-signal-row-rail-800x600").expect("scene");
+    let three = by_id("standalone-chain-wrap-800x600").expect("scene");
+    let mut baselines = Vec::new();
+    for (scene, lines) in [(&one, 1), (&three, 3)] {
+        let p = scene.theme.palette();
+        let r = render(scene).expect("render");
+        assert_eq!(tab_hairline(&r, p.line), TAB_HAIRLINE, "{}", scene.id);
+        let bar = bar_rows(&r, p.success);
+        assert_eq!(
+            (bar.first().copied(), bar.last().copied(), bar.len()),
+            (Some(65), Some(69), 5),
+            "{}: bar rows {bar:?}",
+            scene.id
+        );
+        let window = rgb(p.window);
+        let bottom = r.height - GUTTER as u32;
+        assert!(
+            (bottom..r.height).all(|y| (0..r.width).all(|x| pixel(&r, x, y) == window)),
+            "{}: ink below the column's bottom edge",
+            scene.id
+        );
+        baselines.push(line_baselines(&r, window, lines));
+    }
+
+    // One line: `IN` sits in the 18 px line box 562–580, where a lone `IN` word in an 18 px
+    // box puts it.
+    let theme = one.theme.theme();
+    let word = iced::widget::container(
+        crate::components::minimap::word("IN").style(crate::theme::text_meta),
+    )
+    .height(crate::components::minimap::CHAIN_LINE);
+    let lone = render_element(word.into(), Size::new(40.0, 18.0), &theme).expect("render");
+    let lone_window = rgb(one.theme.palette().window);
+    let in_baseline = (0..lone.height)
+        .filter(|&y| (0..lone.width).any(|x| pixel(&lone, x, y) != lone_window))
+        .max()
+        .expect("IN ink");
+    assert_eq!(baselines[0], [562 + in_baseline], "one line");
+    // Three lines 20 px apart (18 + 2), the last where the one line was: the line grows upward.
+    let b = baselines[0][0];
+    assert_eq!(baselines[1], [b - 40, b - 20, b], "three lines");
+
+    // Nothing above the content moves: rows 1–3 are as drawn once the chain is emptied again
+    // (one line), the history and the edited mark being the same.
+    let a = render(&three).expect("render");
+    let emptied = super::Scene {
+        messages: || {
+            let mut messages = super::chain_wrap();
+            messages.push(Message::SetStages(Vec::new()));
+            messages
+        },
+        ..three
+    };
+    let z = render(&emptied).expect("render");
+    assert_eq!(
+        line_baselines(&z, rgb(emptied.theme.palette().window), 1),
+        [b]
+    );
+    let changed = (0..=TAB_HAIRLINE)
+        .flat_map(|y| (0..a.width).map(move |x| (x, y)))
+        .find(|&(x, y)| pixel(&a, x, y) != pixel(&z, x, y));
+    assert_eq!(
+        changed, None,
+        "rows 1–3 differ between one and three chain lines"
+    );
+}
+
+/// The right-most inked x in rows `ys`, from the column's middle.
+fn last_ink(r: &Rendered, ys: std::ops::Range<u32>, window: [u8; 3]) -> u32 {
+    (r.width / 2..r.width)
+        .filter(|&x| ys.clone().any(|y| pixel(r, x, y) != window))
+        .max()
+        .expect("ink")
+}
+
+#[test]
+fn row_2_ends_on_the_column_s_right_edge_with_the_readouts_and_the_gear() {
+    // Layout C rule 3: the value's last ink, `CPU 18%`'s and the ⚙'s share one x (±1 px).
+    // No ZH scene: CJK needs system fonts, and the language is process-wide.
+    let ends: Vec<_> = [
+        "standalone-signal-row-rail-800x600",
+        "standalone-amp-800x600",
+    ]
+    .into_iter()
+    .map(|id| {
+        let scene = by_id(id).expect("scene");
+        let r = render(&scene).expect("render");
+        let window = rgb(scene.theme.palette().window);
+        let gear = last_ink(&r, 20..45, window);
+        let levels = last_ink(&r, 55..80, window);
+        let readouts = last_ink(&r, TAB_HAIRLINE + 1 - TAB_ROW..TAB_HAIRLINE - 6, window);
+        (id, levels, readouts, gear)
+    })
+    .collect();
+    for &(id, levels, readouts, gear) in &ends {
+        assert!(
+            levels.abs_diff(readouts) <= 1 && levels.abs_diff(gear) <= 1,
+            "{id}: row 2 ends at {levels}, readouts at {readouts}, ⚙ at {gear} ({ends:?})"
+        );
+    }
+}

@@ -248,12 +248,41 @@ pub fn all() -> Vec<Scene> {
             (1700.0, 800.0),
             || tab(Tab::Amp),
         ),
-        // T-6 … T-8: 24 chain blocks wrap to a second line at 800; bypassed, warning, dim CAB.
+        // SG-15: 40 stages and `Pitch +2` wrap to three lines that grow the chain line upward;
+        // struck words and a NAM warning.
         Scene::new(
             "standalone-chain-wrap-800x600",
             Standalone,
             (800.0, 600.0),
             chain_wrap,
+        ),
+        // RL-3g end state, layout C: the OUT meter in row 2 (standalone; the plugin has no
+        // meter, so no row 2), the chain line alone at the bottom.
+        Scene::new(
+            "standalone-signal-row-rail-800x600",
+            Standalone,
+            (800.0, 600.0),
+            signal_row,
+        )
+        .with_theme(ColorTheme::Rail),
+        Scene::new(
+            "plugin-signal-row-rail-900x700",
+            Plugin,
+            (900.0, 700.0),
+            signal_row,
+        )
+        .with_theme(ColorTheme::Rail),
+        // SG-16: no stages, so the chain line is `IN › HP/LP › CAB › OUT`.
+        Scene::new(
+            "standalone-chain-empty-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || {
+                vec![
+                    Message::SetStages(Vec::new()),
+                    Message::TabSelected(Tab::Amp),
+                ]
+            },
         ),
         // RL-3 AM-5: NAM link rows loaded, model missing, empty, at another rate, and missing
         // but bypassed (only BYPASSED).
@@ -263,12 +292,12 @@ pub fn all() -> Vec<Scene> {
             (800.0, 600.0),
             nam_tags,
         ),
-        // 12 px taller, so Tone Stack's pick list straddles the list's bottom edge: tiny-skia
-        // draws its text past the clip (README, "Known renderer difference").
+        // 30 px taller, so Tone Stack's pick list starts just above the list's bottom edge:
+        // tiny-skia draws its text past the clip (README, "Known renderer difference").
         Scene::new(
-            "standalone-picklist-clip-800x612",
+            "standalone-picklist-clip-800x630",
             Standalone,
-            (800.0, 612.0),
+            (800.0, 630.0),
             chain_wrap,
         ),
         // The same state in the Rail palette, to prove the switch (and to compare with DS-1).
@@ -897,6 +926,20 @@ fn bar_scenes() -> Vec<Scene> {
         )
         .with_theme(ColorTheme::Rail)
         .with_prepare(undo_and_redo),
+        // TB-5 (RL-3c-f4): a factory preset as loaded: `Update` is off, the pointer on it.
+        bar("standalone-bar-update-hint-rail-800x600", |app| {
+            let factory = rustortion_core::preset::load_factory_presets().expect("factory");
+            let name = factory.first().expect("a factory preset").name.clone();
+            shared_store(app, Some(PresetRef::factory(name)));
+            let preset = app.preset_handler.get_selected_preset().expect("selected");
+            for message in crate::handlers::preset::preset_load_messages(preset) {
+                let _ = app.update(message);
+            }
+            let _ = app.update(Message::Status(StatusMessage::Hint {
+                key: HintKey::Named("update"),
+                text: crate::tr!(hint_nothing_to_save).into(),
+            }));
+        }),
         // UN-6: the pointer on ↩: the hint names the step.
         bar("standalone-bar-undo-hint-rail-800x600", |app| {
             let _ = app.update(scene_bass(1.4));
@@ -985,6 +1028,15 @@ pub fn zh_cn() -> Vec<Scene> {
             || tab(Tab::Amp),
         )
         .in_zh_cn(),
+        // SG-2: `IN` / `OUT` translated (输入 / 输出) in row 2 and the chain line; the chain's
+        // words are not.
+        Scene::new(
+            "standalone-amp-zh-800x600",
+            Shell::Standalone,
+            (800.0, 600.0),
+            || tab(Tab::Amp),
+        )
+        .in_zh_cn(),
     ]
 }
 
@@ -1058,15 +1110,29 @@ const fn status(
         .with_prepare(prepare)
 }
 
-/// The 20-stage chain on the AMP tab, with bypassed stages and the IR bypassed.
+/// The 40-stage chain on the AMP tab, shifted +2, with three stages bypassed.
 fn chain_wrap() -> Vec<Message> {
     vec![
         Message::SetStages(long_chain()),
         Message::TabSelected(Tab::Amp),
+        Message::PitchShiftChanged(2),
         Message::ToggleStageBypass(1),
         Message::ToggleStageBypass(11),
-        Message::ToggleStageBypass(15),
-        Message::IrBypassed(true),
+        Message::ToggleStageBypass(18),
+    ]
+}
+
+/// The scene chain with a Graphic EQ before Delay, Noise Gate collapsed, Preamp and Reverb
+/// bypassed, as `amp-chain-bottom-800x600.png` draws it.
+fn signal_row() -> Vec<Message> {
+    vec![
+        Message::TabSelected(Tab::Amp),
+        Message::AddStage(StageType::Eq),
+        Message::MoveStageUp(7),
+        Message::MoveStageUp(6),
+        Message::ToggleStageCollapse(0),
+        Message::ToggleStageBypass(1),
+        Message::ToggleStageBypass(7),
     ]
 }
 
@@ -1143,7 +1209,7 @@ pub fn scene_chain() -> Vec<StageConfig> {
 /// A model name that is not in the scene registry: its NAM block shows the warning colour.
 pub const SCENE_MISSING_NAM_MODEL: &str = "Scene Amps/Not On This Machine";
 
-/// Twenty stages (24 chain blocks with IN, HP/LP, CAB and OUT), amp stages first.
+/// Forty stages (43 chain words with Pitch, HP/LP and CAB), amp stages first.
 fn long_chain() -> Vec<StageConfig> {
     use StageType::{
         Compressor, Delay, Eq, Level, MultibandSaturator, NoiseGate, PowerAmp, Preamp, Reverb,
@@ -1169,8 +1235,10 @@ fn long_chain() -> Vec<StageConfig> {
     ]));
     chain.push(nam(SCENE_MISSING_NAM_MODEL));
     chain.extend(typed(&[
-        Level, Eq, Tremolo, Delay, Delay, Reverb, Eq, Tremolo, Reverb,
+        Level, ToneStack, PowerAmp, Compressor, Eq, Tremolo, Delay, Delay, Reverb, Eq, Tremolo,
+        Reverb,
     ]));
+    chain.extend(typed(&[Eq, Tremolo, Delay, Reverb].repeat(5)[..17]));
     chain
 }
 
@@ -1386,9 +1454,9 @@ mod tests {
     }
 
     #[test]
-    fn the_wrap_scene_has_24_blocks_with_a_missing_model() {
+    fn the_wrap_scene_has_40_stages_with_a_missing_model() {
         let chain = long_chain();
-        assert_eq!(chain.len() + 4, 24);
+        assert_eq!(chain.len(), 40);
         let _ = install_nam_models();
         assert!(registry::get(SCENE_MISSING_NAM_MODEL).is_none());
         // Amp stages first, so the chain is in a state the app itself would build.

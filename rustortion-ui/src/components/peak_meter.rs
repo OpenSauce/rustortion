@@ -1,13 +1,15 @@
 use iced::widget::{container, row, rule, space, stack, text};
 use iced::{Color, Element, Length, Theme};
 
-use crate::components::widgets::common::{SPACING_NORMAL, TEXT_SIZE_INFO};
+use crate::components::widgets::common::SPACING_NORMAL;
 use crate::messages::Message;
-use crate::theme::{self, HAIRLINE, HEADER_LABEL_COLUMN, METER_HEIGHT, Palette, TYPE_META};
+use crate::theme::{self, HAIRLINE, METER_HEIGHT, Palette, TYPE_META};
 use crate::tr;
 use rustortion_core::audio::peak_meter::PeakMeterInfo;
 
 const METER_WIDTH: f32 = 200.0;
+/// The value's cell; the value is right-aligned in it, so the row ends on its last ink.
+const VALUE_WIDTH: f32 = 60.0;
 /// The bar spans −60 … 0 dB; above −6 dB it turns hot.
 const METER_FLOOR_DB: f32 = -60.0;
 const HOT_DB: f32 = -6.0;
@@ -17,19 +19,6 @@ const TICK_OVERHANG: f32 = 2.0;
 /// Where `db` falls along the bar, from its left edge.
 fn meter_x(db: f32) -> f32 {
     METER_WIDTH * ((db - METER_FLOOR_DB) / -METER_FLOOR_DB).clamp(0.0, 1.0)
-}
-
-/// A label drawn in a label column loses its trailing colon (§L).
-pub fn without_colon(label: &str) -> &str {
-    label.trim_end_matches([':', '\u{ff1a}'])
-}
-
-/// "Output" / "Preset" in the top bar's label column (T-1).
-pub fn header_label(label: &str) -> iced::widget::Text<'_> {
-    text(without_colon(label))
-        .width(HEADER_LABEL_COLUMN)
-        .wrapping(iced::widget::text::Wrapping::None)
-        .style(theme::text_label)
 }
 
 /// Which semantic colour a reading takes.
@@ -80,6 +69,8 @@ impl PeakMeterDisplay {
         self.cpu_load = cpu_load;
     }
 
+    /// The bar and its value, no label: row 2's `OUT` names it. Clipping is the danger colour
+    /// on both; there is no `CLIP!` text (SG-4).
     pub fn view(&self) -> Element<'_, Message> {
         let level_width = meter_x(self.info.peak_db);
 
@@ -95,12 +86,6 @@ impl PeakMeterDisplay {
             format!("{:+.1} {}", self.info.peak_db, tr!(db))
         } else {
             format!("-∞ {}", tr!(db))
-        };
-
-        let status_text = if self.info.is_clipping {
-            text("CLIP!").size(TEXT_SIZE_INFO).style(theme::text_danger)
-        } else {
-            text("").size(TEXT_SIZE_INFO)
         };
 
         let meter = container(
@@ -122,11 +107,13 @@ impl PeakMeterDisplay {
             tick,
         ];
 
-        let readout = row![
+        row![
             meter,
             text(db_text)
                 .size(TYPE_META)
-                .width(Length::Fixed(60.0))
+                .width(Length::Fixed(VALUE_WIDTH))
+                .align_x(iced::Alignment::End)
+                .wrapping(iced::widget::text::Wrapping::None)
                 .style(move |t: &Theme| iced::widget::text::Style {
                     color: Some(if level == Level::Normal {
                         Palette::of(t).meta
@@ -134,15 +121,10 @@ impl PeakMeterDisplay {
                         level.color(t)
                     }),
                 }),
-            status_text,
         ]
         .spacing(SPACING_NORMAL)
-        .align_y(iced::Alignment::Center);
-
-        // T-1: the label column ends where the meter starts (74).
-        row![header_label(tr!(output)), readout]
-            .align_y(iced::Alignment::Center)
-            .into()
+        .align_y(iced::Alignment::Center)
+        .into()
     }
 
     pub fn view_status(&self) -> Element<'_, Message> {
@@ -191,13 +173,5 @@ mod tests {
         assert!((meter_x(HOT_DB) - 180.0).abs() < 1e-4);
         assert!((meter_x(-60.0)).abs() < 1e-4);
         assert!((meter_x(3.0) - 200.0).abs() < 1e-4);
-    }
-
-    #[test]
-    fn header_labels_lose_their_trailing_colon() {
-        assert_eq!(without_colon("Output:"), "Output");
-        assert_eq!(without_colon("预设:"), "预设");
-        assert_eq!(without_colon("输出\u{ff1a}"), "输出");
-        assert_eq!(without_colon("Preset"), "Preset");
     }
 }

@@ -139,6 +139,7 @@ impl<B: ParamBackend> SharedApp<B> {
         if !tick && matches!(result, UpdateResult::Handled(_)) {
             self.refresh_edited();
         }
+        self.retext_chain_hint();
         if !self.gate_poll_wanted() {
             self.gate_meters.stopped();
         }
@@ -701,10 +702,9 @@ impl<B: ParamBackend> SharedApp<B> {
 
     // -- View methods --------------------------------------------------------
 
-    /// Main content view (header, preset bar, tab bar, tab content, footer).
+    /// Main content view: preset bar, levels row, tab row, tab content, chain line (layout C).
     /// Does NOT include dialog overlays — those are added by the outer shell.
     pub fn view(&self) -> Element<'_, Message> {
-        let tab_bar = self.view_tab_bar();
         let tab_content = match self.active_tab {
             Tab::Amp => self.view_amp_tab(),
             Tab::Effects => self.view_effects_tab(),
@@ -712,18 +712,17 @@ impl<B: ParamBackend> SharedApp<B> {
             Tab::Io => self.view_io_tab(),
             Tab::Nam => self.view_nam_tab(),
         };
-        let footer = self.view_footer();
 
-        // Row 1 is the preset bar in both hosts (TB-1); the ⚙ ends on the edge, its cell's
-        // padding past it (TB-6). Row 2 holds the OUT meter where the engine meters (K-1).
+        // The ⚙ ends on the edge, its cell's padding past it (TB-6). The content is the one
+        // Fill, so a wrapping chain line takes its height from the content alone (FR-4).
         let mut main = column![on_word_edge(self.view_header())].spacing(SPACING_NORMAL);
         if let Some(meter_row) = self.view_meter_row() {
             main = main.push(on_list_edge(meter_row));
         }
         let main = main
-            .push(on_list_edge(tab_bar))
+            .push(on_list_edge(self.view_tab_bar()))
             .push(tab_content)
-            .push(on_list_edge(footer));
+            .push(on_list_edge(self.view_chain_line()));
 
         let root = content_column(main);
         if self.show_settings {
