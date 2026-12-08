@@ -70,6 +70,7 @@ fn settings_view(
         nam_dir_dirty: false,
         recording_dir: "~/Music/rustortion".to_owned(),
         theme: app.theme,
+        zoom: app.zoom,
     }
 }
 

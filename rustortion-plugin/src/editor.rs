@@ -767,6 +767,7 @@ pub fn startup(
         status: rustortion_ui::components::status_slot::StatusSlot::default(),
         gate_meters: rustortion_ui::app::gate_meters::GateMeters::default(),
         history: shared_state.open_undo_history(),
+        zoom: rustortion_ui::zoom::ZoomState::default(),
     }
 }
 

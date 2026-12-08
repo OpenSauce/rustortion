@@ -14,6 +14,7 @@ use rustortion_ui::hotkey::HotkeySettings;
 use rustortion_ui::tabs::Tab;
 use rustortion_ui::theme::ColorTheme;
 use rustortion_ui::user_settings;
+use rustortion_ui::zoom::UiZoom;
 
 impl std::fmt::Display for AudioSettings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -109,6 +110,9 @@ pub struct Settings {
     /// The palette; absent or unknown loads as Tokyo Night.
     #[serde(default)]
     pub color_theme: ColorTheme,
+    /// The chosen UI zoom (ZM-1), never the step shown; anything unknown loads as 100 %.
+    #[serde(default)]
+    pub ui_zoom: UiZoom,
     /// Engine input trim in dB, per user, not per preset. Clamped to -30…+12 on use.
     #[serde(default)]
     pub input_trim_db: f32,
@@ -213,6 +217,7 @@ impl std::fmt::Display for Settings {
             writeln!(f, "Language (not yet in user.json): {language}")?;
         }
         writeln!(f, "Theme: {}", self.color_theme.key())?;
+        writeln!(f, "Zoom: {}", self.ui_zoom)?;
         writeln!(f, "Input Trim: {:+.1} dB", self.input_trim_db)?;
         writeln!(f, "Output Trim: {:+.1} dB", self.output_trim_db)?;
         Ok(())
@@ -236,6 +241,7 @@ impl Default for Settings {
             collapsed_stages: HashMap::new(),
             active_tab: Tab::default(),
             color_theme: ColorTheme::DEFAULT,
+            ui_zoom: UiZoom::P100,
             input_trim_db: 0.0,
             output_trim_db: 0.0,
         }
@@ -518,6 +524,53 @@ mod tests {
             Settings::load_from(&path).unwrap().color_theme,
             ColorTheme::TokyoNight
         );
+    }
+
+    #[test]
+    fn ui_zoom_survives_a_save_and_load_as_the_integer_percent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let settings = Settings {
+            ui_zoom: UiZoom::P150,
+            ..Settings::default()
+        };
+        settings.save_to(&path).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(json["ui_zoom"], 150);
+        assert_eq!(Settings::load_from(&path).unwrap().ui_zoom, UiZoom::P150);
+    }
+
+    /// Review C5: a missing or bad `ui_zoom` is 100 % and never costs the rest of the file.
+    #[test]
+    fn a_missing_or_unknown_ui_zoom_loads_as_100_with_the_rest_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut json = serde_json::to_value(Settings {
+            color_theme: ColorTheme::Rail,
+            preset_dir: "./mine".to_owned(),
+            ..Settings::default()
+        })
+        .unwrap();
+        json.as_object_mut().unwrap().remove("ui_zoom");
+        let values = [
+            None,
+            Some(serde_json::json!(137)),
+            Some(serde_json::json!("big")),
+            Some(serde_json::json!(175)),
+            Some(serde_json::json!(125.0)),
+            Some(serde_json::Value::Null),
+        ];
+        for value in values {
+            if let Some(v) = &value {
+                json["ui_zoom"] = v.clone();
+            }
+            fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+            let loaded = Settings::load_from(&path).unwrap();
+            assert_eq!(loaded.ui_zoom, UiZoom::P100, "{value:?}");
+            assert_eq!(loaded.color_theme, ColorTheme::Rail, "{value:?}");
+            assert_eq!(loaded.preset_dir, "./mine", "{value:?}");
+        }
+        assert!(backups_in(dir.path()).is_empty(), "no .corrupt copy");
     }
 
     #[test]

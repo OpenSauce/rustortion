@@ -182,6 +182,7 @@ fn app_with<B: ParamBackend>(backend: B, stages: Vec<StageConfig>) -> SharedApp<
         status: StatusSlot::default(),
         gate_meters: GateMeters::default(),
         history: crate::history::HistoryHandle::default(),
+        zoom: crate::zoom::ZoomState::default(),
     }
 }
 
@@ -541,6 +542,37 @@ fn the_standalone_handles_theme_changed_too() {
         UpdateResult::Handled(_)
     ));
     assert_eq!(app.theme, ColorTheme::Rail);
+}
+
+/// ZM-1: a pick sets both steps; it is no preset edit, no step and no engine call.
+#[test]
+fn zoom_changed_picks_the_zoom_without_a_step() {
+    use crate::zoom::{UiZoom, ZoomState};
+    for mut app in [crunch_app(), standalone_app()] {
+        let before = (calls(&app).len(), app.history.len());
+        assert_eq!(app.zoom, ZoomState::new(UiZoom::P100));
+        assert!(matches!(
+            app.update(Message::ZoomChanged(UiZoom::P150)),
+            UpdateResult::Handled(_)
+        ));
+        assert_eq!(app.zoom, ZoomState::new(UiZoom::P150));
+        assert_eq!(app.history.len(), before.1, "no step");
+        assert!(!edited(&app));
+        assert_eq!(calls(&app).len(), before.0, "no engine call");
+    }
+}
+
+#[test]
+fn window_events_are_left_to_the_shell() {
+    let mut app = standalone_app();
+    let event = Message::WindowResized {
+        id: iced::window::Id::unique(),
+        size: iced::Size::new(800.0, 600.0),
+        zoom: crate::zoom::UiZoom::P100,
+        opened: true,
+    };
+    assert!(matches!(app.update(event), UpdateResult::Unhandled(_)));
+    assert_eq!(app.zoom, crate::zoom::ZoomState::default());
 }
 
 #[test]

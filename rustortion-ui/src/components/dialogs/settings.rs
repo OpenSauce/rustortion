@@ -14,6 +14,7 @@ use crate::theme::{
     TYPE_META,
 };
 use crate::tr;
+use crate::zoom::{UiZoom, ZoomState};
 
 const BUFFER_SIZES: [u32; 7] = [64, 128, 256, 512, 1024, 2048, 4096];
 const SAMPLE_RATES: [u32; 6] = [44100, 48000, 88200, 96000, 176_400, 192_000];
@@ -128,6 +129,8 @@ pub struct SettingsView {
     pub nam_dir_dirty: bool,
     pub recording_dir: String,
     pub theme: ColorTheme,
+    /// The Zoom row's pick and the step drawn; the note shows while they differ (ZM-4).
+    pub zoom: ZoomState,
 }
 
 fn settings<'a>(part: impl Into<Element<'a, SettingsMessage>>) -> Element<'a, Message> {
@@ -383,8 +386,28 @@ impl SettingsView {
             .band(tr!(controls_section), None)
             .part(words, FIELD_HEIGHT)
     }
+}
 
-    /// SE-10 without Zoom: Language, Theme, the models path and the recordings folder.
+/// The 96 px Zoom pick, and at its right the note while the window cannot hold it (ZM-1, ZM-4).
+pub fn zoom_field<'a>(zoom: ZoomState) -> Element<'a, Message> {
+    let pick = field_pick_list(
+        UiZoom::ALL.to_vec(),
+        Some(zoom.chosen),
+        Message::ZoomChanged,
+    )
+    .width(FACTOR_PICK_WIDTH);
+    let mut field = row![pick].align_y(Alignment::Center);
+    if let Some(note) = zoom.note(tr!(zoom_too_small)) {
+        let note = text(note)
+            .wrapping(text::Wrapping::None)
+            .style(theme::text_warning);
+        field = field.push(Space::new().width(SPACE_M)).push(note);
+    }
+    field.into()
+}
+
+impl SettingsView {
+    /// SE-10: Language, Theme, Zoom, the models path and the recordings folder.
     fn general_section<'a>(&self, sheet: Sheet<'a, Message>) -> Sheet<'a, Message> {
         // Enter commits like Rescan Models; typing alone stores nothing.
         let nam_dir = text_input(tr!(nam_models_dir), &self.nam_dir)
@@ -416,6 +439,8 @@ impl SettingsView {
                     Message::ThemeChanged,
                 ),
             )
+            .gap(ROW_GAP)
+            .row(tr!(ui_zoom), zoom_field(self.zoom))
             .gap(ROW_GAP)
             .row_with_action(
                 tr!(nam_models_dir),

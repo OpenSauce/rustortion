@@ -47,3 +47,4 @@ pub mod stages;
 pub mod tabs;
 pub mod theme;
 pub mod user_settings;
+pub mod zoom;
