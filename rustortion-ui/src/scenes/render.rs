@@ -464,10 +464,10 @@ mod tests {
         let pixels = r.rgba.as_chunks::<4>().0;
         let distinct: std::collections::HashSet<&[u8; 4]> = pixels.iter().collect();
         assert!(distinct.len() > 16, "only {} colours", distinct.len());
-        // Tokyo Night's background, #1a1b26 (iced `theme::palette::TOKYO_NIGHT`).
+        // The default theme's window colour: Sauce Dark, #0b0b0b (`theme::SAUCE_DARK.window`).
         assert!(
-            pixels.contains(&[0x1a, 0x1b, 0x26, 0xff]),
-            "no Tokyo Night background"
+            pixels.contains(&[0x0b, 0x0b, 0x0b, 0xff]),
+            "no Sauce Dark background"
         );
     }
 
