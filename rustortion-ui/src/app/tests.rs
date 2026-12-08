@@ -472,6 +472,66 @@ fn plus_nam_on_a_full_chain_does_nothing() {
     assert_eq!(app.history.len(), (0, 0), "no step either");
 }
 
+/// The pointer resting on the switcher control `key`, as its `mouse_area` reports it.
+fn hover(app: &mut SharedApp<MockBackend>, key: HintKey, text: &str) {
+    app.update(Message::Status(StatusMessage::Hint {
+        key,
+        text: text.to_owned().into(),
+    }));
+}
+
+fn shown_hint(app: &SharedApp<MockBackend>) -> Option<String> {
+    match app.status.shown(app.bar_state())? {
+        status_slot::Shown::Hint(text) => Some(text.to_owned()),
+        status_slot::Shown::Line { .. } => None,
+    }
+}
+
+/// SW-8 (RL-4a M2): `+ NAM`'s hint follows its own press: into a full chain, and from "first"
+/// to "after this one" once the new stage is selected.
+#[test]
+fn plus_nam_s_hint_follows_its_own_press() {
+    use crate::components::nam_browser::ADD_HINT;
+    let key = HintKey::Named(ADD_HINT);
+    let mut first = app(vec![stage(StageType::Level)]);
+    hover(&mut first, key, "Add an empty NAM stage");
+    add_nam(&mut first);
+    assert_eq!(
+        shown_hint(&first).as_deref(),
+        Some("Add an empty NAM stage after this one")
+    );
+
+    let mut chain = vec![stage(StageType::Level); DEFAULT_CHAIN_CAPACITY - 2];
+    chain.insert(0, nam(Some("a")));
+    let mut app = app(chain);
+    hover(&mut app, key, "Add an empty NAM stage after this one");
+    add_nam(&mut app);
+    assert_eq!(app.stages.len(), DEFAULT_CHAIN_CAPACITY);
+    assert_eq!(
+        shown_hint(&app).as_deref(),
+        Some("The chain is full. Remove a stage to add NAM.")
+    );
+}
+
+/// SW-5 (RL-4a audit): a word's hint follows its stage while the pointer stays on it, and
+/// goes when the stage does.
+#[test]
+fn a_switcher_word_s_hint_follows_its_stage() {
+    use crate::components::nam_browser::WORD_HINT;
+    let key = HintKey::Indexed(WORD_HINT, 1);
+    let mut app = app(vec![stage(StageType::Level), nam(None)]);
+    hover(&mut app, key, "NAM 2 · No model loaded");
+    app.update(Message::ToggleStageBypass(1));
+    assert_eq!(
+        shown_hint(&app).as_deref(),
+        Some("NAM 2 · No model loaded · Bypassed")
+    );
+    app.update(Message::ToggleStageBypass(1));
+    assert_eq!(shown_hint(&app).as_deref(), Some("NAM 2 · No model loaded"));
+    app.update(Message::RemoveStage(1));
+    assert_eq!(app.status.hint_key(), None, "its stage is gone");
+}
+
 /// AM-3: the picked type is added at once, at the end of its tab's stages.
 #[test]
 fn picking_a_type_adds_it_at_the_end_of_its_tab() {

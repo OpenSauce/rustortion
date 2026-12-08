@@ -149,6 +149,7 @@ impl<B: ParamBackend> SharedApp<B> {
             self.refresh_edited();
         }
         self.retext_chain_hint();
+        self.retext_nam_hints();
         if !self.gate_poll_wanted() {
             self.gate_meters.stopped();
         }

@@ -1738,8 +1738,8 @@ fn a_word_selects_its_stage_and_plus_nam_adds_until_the_chain_is_full() {
 
 #[test]
 fn the_switcher_line_lands_where_the_mockups_draw_it() {
-    // SW-1, SW-2, SW-6 at 800 (`states.png` S11): NAM 2's underline from 373 on 147–148, the
-    // hairline under the second line at 173, no ink of the row past 774.
+    // SW-1, SW-2, SW-6 at 800 (`states.png` S11): NAM 2's underline from 373 on 148–149, where
+    // a one-line row's hairline is; the hairline under the second line at 173; no ink past 774.
     let scene = by_id("standalone-nam-nine-rail-800x600").expect("scene");
     let p = scene.theme.palette();
     let r = render(&scene).expect("render");
@@ -1747,20 +1747,42 @@ fn the_switcher_line_lands_where_the_mockups_draw_it() {
     let under: Vec<u32> = (140..175)
         .filter(|&y| pixel(&r, 373, y) == accent)
         .collect();
-    assert_eq!(under, [147, 148]);
+    assert_eq!(under, [148, 149]);
     assert_ne!(
-        pixel(&r, 372, 147),
+        pixel(&r, 372, 148),
         accent,
         "the underline starts at the pane edge"
     );
     let line = rgb(p.line);
-    let hairline: Vec<u32> = (140..190)
-        .filter(|&y| (373..780).all(|x| pixel(&r, x, y) == line))
-        .collect();
-    assert_eq!(hairline, [173]);
+    let hairline = |r: &Rendered, xs: std::ops::Range<u32>| -> Vec<u32> {
+        (140..190)
+            .filter(|&y| xs.clone().all(|x| pixel(r, x, y) == line))
+            .collect()
+    };
+    assert_eq!(hairline(&r, 373..780), [173]);
     let window = rgb(p.window);
     let ink_end = (373..800)
         .filter(|&x| (129..145).any(|y| pixel(&r, x, y) != window))
         .max();
     assert!(ink_end.is_some_and(|x| x <= 774), "{ink_end:?}");
+    // SW-3: NAM 4's strike is one crisp row in its meta colour (x 488 is between glyphs).
+    let column: Vec<[u8; 3]> = (136..139).map(|y| pixel(&r, 488, y)).collect();
+    assert_eq!(column, [window, rgb(p.meta), window]);
+
+    // SW-9 (RL-4a M1): with no word the row is still 24 px; one word's underline covers the
+    // hairline at 148–149, as the tab underline does.
+    for (id, xs) in [
+        ("standalone-nam-none-rail-800x600", 373..780),
+        ("standalone-nam-empty-rail-800x600", 480..780),
+    ] {
+        let scene = by_id(id).expect("scene");
+        let r = render(&scene).expect("render");
+        assert_eq!(hairline(&r, xs), [149], "{id}");
+    }
+    let one = by_id("standalone-nam-empty-rail-800x600").expect("scene");
+    let r = render(&one).expect("render");
+    let under: Vec<u32> = (140..160)
+        .filter(|&y| pixel(&r, 430, y) == accent)
+        .collect();
+    assert_eq!(under, [148, 149], "NAM 4! underlined over the hairline");
 }

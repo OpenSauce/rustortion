@@ -10,7 +10,7 @@ pub mod status;
 pub mod tree;
 mod view;
 
-pub use pane::STAGE_SCROLL_ID;
+pub use pane::{ADD_HINT, STAGE_SCROLL_ID, WORD_HINT, add_hint, word_hint};
 pub use view::{FILTER_ID, NamViewContext};
 
 #[derive(Debug, Default)]

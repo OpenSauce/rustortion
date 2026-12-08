@@ -48,8 +48,10 @@ const ADD_PADDING: [f32; 2] = [3.0, SPACE_S];
 /// The no-stage message's space above and below (NU-9).
 const NO_STAGE_PAD_Y: f32 = 28.0;
 /// Hint keys of the switcher words (by chain index) and of `+ NAM`.
-const WORD_HINT: &str = "nam_switcher";
-const ADD_HINT: &str = "nam_add_stage";
+pub const WORD_HINT: &str = "nam_switcher";
+pub const ADD_HINT: &str = "nam_add_stage";
+/// A word's line: whole pixels, so the bypassed strike lands on one pixel row (SW-3).
+const WORD_LINE: f32 = 16.0;
 
 /// The switcher row, always drawn, over one scrollable holding the stage (PN-2): the row and
 /// `+ NAM` never scroll away.
@@ -645,7 +647,8 @@ pub(super) fn switcher_hint(
         match status {
             // An empty stage's model words already say it.
             NamStatus::Ready | NamStatus::Empty => None,
-            NamStatus::Missing | NamStatus::RateMismatch { .. } => status.reason(),
+            NamStatus::Missing => status.reason(),
+            NamStatus::RateMismatch { .. } => Some(tr!(nam_rate_mismatch_short)),
         }
     };
     let head = format!("{} {} · {model}", tr!(stage_nam), idx + 1);
@@ -655,8 +658,14 @@ pub(super) fn switcher_hint(
     }
 }
 
+/// The hint of the word for the NAM stage `cfg` at chain index `idx`.
+pub fn word_hint(idx: usize, cfg: &NamConfig, engine_hz: u32) -> String {
+    let status = status::of_config(cfg, engine_hz);
+    switcher_hint(idx, cfg.model_name.as_deref(), cfg.bypassed, status)
+}
+
 /// `+ NAM`'s hint (SW-8).
-pub(super) fn add_hint(chain_full: bool, has_selection: bool) -> &'static str {
+pub fn add_hint(chain_full: bool, has_selection: bool) -> &'static str {
     match (chain_full, has_selection) {
         (true, _) => tr!(nam_chain_full),
         (false, true) => tr!(nam_hint_add),
@@ -675,8 +684,8 @@ fn word_style(state: BlockState) -> impl Fn(&iced::Theme, button::Status) -> but
     }
 }
 
-/// One word: its text, then the 2 px accent underline when selected, on the row's hairline. The
-/// cell is the row's 24 px, so the whole height takes the click (SW-2).
+/// One word: its text, then the 2 px accent underline when selected, drawn over the row's
+/// hairline like the tab underline. The cell is the row's 24 px, so it all takes the click (SW-2).
 fn switcher_button<'a>(
     idx: usize,
     cfg: &NamConfig,
@@ -690,12 +699,14 @@ fn switcher_button<'a>(
         let spans: [Span<'static, (), Font>; 1] = [span(word).strikethrough(true)];
         rich_text(spans)
             .size(TYPE_TITLE)
+            .line_height(LineHeight::Absolute(WORD_LINE.into()))
             .font(HEAD_FONT)
             .wrapping(Wrapping::None)
             .into()
     } else {
         text(word)
             .size(TYPE_TITLE)
+            .line_height(LineHeight::Absolute(WORD_LINE.into()))
             .font(HEAD_FONT)
             .wrapping(Wrapping::None)
             .into()
@@ -712,7 +723,6 @@ fn switcher_button<'a>(
         .height(HEADER_HEIGHT)
         .padding(Padding {
             top: WORD_PAD_TOP,
-            bottom: HAIRLINE,
             ..Padding::ZERO
         })
         .style(word_style(state))
@@ -721,7 +731,7 @@ fn switcher_button<'a>(
     hint(
         press,
         HintKey::Indexed(WORD_HINT, idx),
-        switcher_hint(idx, cfg.model_name.as_deref(), cfg.bypassed, status),
+        word_hint(idx, cfg, engine_hz),
     )
 }
 
@@ -753,11 +763,13 @@ fn switcher<'a>(ctx: &NamViewContext<'a>, selected: Option<usize>) -> Element<'a
     .padding(ADD_PADDING)
     .style(theme::text_button)
     .on_press_maybe((!ctx.chain_full).then_some(Message::Nam(NamTabMessage::AddStage)));
-    let add = hint(
+    // A line's height, so the row is 24 px with no word to hold it (SW-9).
+    let add = container(hint(
         add,
         HintKey::Named(ADD_HINT),
         add_hint(ctx.chain_full, selected.is_some()),
-    );
+    ))
+    .height(HEADER_HEIGHT);
 
     let hairline = container(rule::horizontal(HAIRLINE).style(theme::hairline))
         .width(Length::Fill)
@@ -953,7 +965,7 @@ mod tests {
         );
         assert_eq!(
             hint(plexi, false, NamStatus::RateMismatch { model_hz: 44_100 }),
-            "NAM 3 · Crunch Plexi · BYPASSED: sample rate mismatch"
+            "NAM 3 · Crunch Plexi · Sample rate mismatch"
         );
     }
 
@@ -974,10 +986,11 @@ mod tests {
     }
 
     #[test]
-    fn the_switcher_line_is_24_px_with_the_underline_on_the_hairline() {
-        // SW-1, SW-2: a 21 px word cell (3 px above the text), the 2 px bar, the 1 px hairline.
+    fn a_word_fits_its_24_px_line_on_whole_pixels() {
+        // SW-2: 3 px above the text, a whole-pixel line (a crisp strike), the bar at the foot.
         assert!((WORD_PAD_TOP - 3.0).abs() < f32::EPSILON);
-        assert!((HEADER_HEIGHT - TAB_UNDERLINE - HAIRLINE - 21.0).abs() < f32::EPSILON);
+        assert!((WORD_LINE - WORD_LINE.round()).abs() < f32::EPSILON);
+        const { assert!(WORD_PAD_TOP + WORD_LINE + TAB_UNDERLINE <= HEADER_HEIGHT) };
         assert!((WORD_GAP - 14.0).abs() < f32::EPSILON);
         // SW-7: `+ NAM` (padding 3 × 6) fits the first line and its text ends 6 px in: 774 at 800.
         assert!(2.0f32.mul_add(ADD_PADDING[0], TYPE_BODY * LINE_HEIGHT) <= HEADER_HEIGHT);

@@ -32,7 +32,7 @@ use crate::backend::{ParamBackend, Trim};
 use crate::components::dialogs::common::over;
 use crate::components::dialogs::settings;
 use crate::components::ir_cabinet_control::IrCabinetControl;
-use crate::components::nam_browser::NamBrowser;
+use crate::components::nam_browser::{self, NamBrowser};
 use crate::components::peak_meter::PeakMeterDisplay;
 use crate::components::pitch_shift_control::PitchShiftControl;
 use crate::components::preset_bar::{Recording, ShareLooks};
@@ -497,8 +497,17 @@ pub fn all() -> Vec<Scene> {
                     Message::TabSelected(Tab::Nam),
                     add_nam(),
                     Message::Status(StatusMessage::Hint {
-                        key: HintKey::Indexed("nam_switcher", SCENE_NAM_INDEX),
-                        text: "NAM 3 · Crunch Plexi".into(),
+                        key: HintKey::Indexed(nam_browser::WORD_HINT, SCENE_NAM_INDEX),
+                        // The scene chain's NAM stage at the scene backend's 48 kHz.
+                        text: nam_browser::word_hint(
+                            SCENE_NAM_INDEX,
+                            &NamConfig {
+                                model_name: Some(SCENE_NAM_MODEL.to_owned()),
+                                ..NamConfig::default()
+                            },
+                            48_000,
+                        )
+                        .into(),
                     }),
                 ]
             },
@@ -527,7 +536,7 @@ pub fn all() -> Vec<Scene> {
                     Message::TabSelected(Tab::Nam),
                     Message::SetStages(full_chain()),
                     Message::Status(StatusMessage::Hint {
-                        key: HintKey::Named("nam_add_stage"),
+                        key: HintKey::Named(nam_browser::ADD_HINT),
                         text: crate::tr!(nam_chain_full).into(),
                     }),
                 ]
@@ -856,7 +865,6 @@ fn input_shifted() -> Vec<Message> {
     ]
 }
 
-/// The scene chain padded with Levels to the chain's capacity.
 /// `+ NAM` pressed: an empty stage after the selected one (SW-7, NU-6).
 const fn add_nam() -> Message {
     Message::Nam(NamTabMessage::AddStage)
@@ -893,6 +901,7 @@ fn nine_nam_stages() -> Vec<Message> {
     ]
 }
 
+/// The scene chain padded with Levels to the chain's capacity.
 fn full_chain() -> Vec<StageConfig> {
     let mut chain = scene_chain();
     chain.resize(
@@ -1210,7 +1219,7 @@ pub fn zh_cn() -> Vec<Scene> {
                     Message::TabSelected(Tab::Nam),
                     add_nam(),
                     Message::Status(StatusMessage::Hint {
-                        key: HintKey::Named("nam_add_stage"),
+                        key: HintKey::Named(nam_browser::ADD_HINT),
                         text: crate::tr!(nam_hint_add).into(),
                     }),
                 ]
