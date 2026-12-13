@@ -53,7 +53,7 @@ pub struct ChainFacts<'a> {
     /// The pitch shift in semitones; 0 leaves the Pitch word out (SG-10).
     pub pitch_semitones: i32,
     pub active_tab: Tab,
-    /// The stage the NAM tab shows: on that tab only its word is bright (SG-12).
+    /// The stage the NAM tab shows: on that tab its word and `CAB` are bright (SG-12, CH-1).
     pub focused_nam: Option<usize>,
     /// The shared NAM status (SG-13); the app asks the registry at the engine rate.
     pub nam_status: &'a dyn Fn(&NamConfig) -> NamStatus,
@@ -210,9 +210,10 @@ pub fn blocks(facts: &ChainFacts<'_>) -> Vec<Block> {
             on_press,
         ));
     }
+    // The cabinet is edited on its own tab and on the NAM tab's Cabinet IR unit (RL-4 CH-1).
     out.push(Block::new(
         "CAB",
-        (on(Tab::Cabinet), facts.ir_bypassed),
+        (on(Tab::Cabinet) || on(Tab::Nam), facts.ir_bypassed),
         match facts.ir_status {
             IrStatus::NoneSelected => Some(tr!(no_ir_loaded)),
             IrStatus::Missing => Some(tr!(nam_ir_not_found)),
@@ -501,6 +502,31 @@ mod tests {
             cab(NoneSelected, true, Tab::Amp),
             (BlockState::Bypassed, None)
         );
+    }
+
+    #[test]
+    fn cab_is_bright_on_the_nam_tab_and_still_opens_cabinet() {
+        // RL-4 CH-1: bright where it is edited; SG-11 / SG-14 keep their order (bypassed,
+        // then a warning, then the tab); CH-2: the click opens CABINET.
+        use IrStatus::{Missing, NoneSelected, Present};
+        let cab = |ir_status, ir_bypassed, tab| {
+            let rig = Rig {
+                ir_status,
+                ir_bypassed,
+                ..Rig::new(&[], tab)
+            };
+            let b = rig.blocks().pop().expect("CAB block");
+            assert!(matches!(b.on_press, Message::TabSelected(Tab::Cabinet)));
+            b.state
+        };
+        assert_eq!(cab(Present, false, Tab::Nam), BlockState::Open);
+        assert_eq!(cab(Present, true, Tab::Nam), BlockState::Bypassed);
+        assert_eq!(cab(NoneSelected, false, Tab::Nam), BlockState::Warning);
+        assert_eq!(cab(Missing, false, Tab::Nam), BlockState::Warning);
+        assert_eq!(cab(Missing, true, Tab::Nam), BlockState::Bypassed);
+        for tab in [Tab::Amp, Tab::Effects, Tab::Io] {
+            assert_eq!(cab(Present, false, tab), BlockState::Other, "{tab:?}");
+        }
     }
 
     #[test]

@@ -13,6 +13,7 @@ use super::selection::{PaneState, pane_state};
 use super::status::model_status;
 use super::tree::{ListRow, ir_tree, model_tree, visible_rows};
 use super::{ListMode, NamBrowser};
+use crate::components::ir_cabinet_control::IrCabinetControl;
 use crate::components::widgets::common::{TEXT_BUTTON_PADDING, icon_button, tip};
 use crate::font::EMBEDDED_FONT;
 use crate::i18n::{Translations, translations};
@@ -67,6 +68,10 @@ pub struct NamViewContext<'a> {
     pub irs: &'a [String],
     /// The cabinet's IR, whether or not it is in `irs`.
     pub selected_ir: Option<String>,
+    /// The rig's one cabinet, drawn again as the Cabinet IR unit (CB-1).
+    pub cabinet: &'a IrCabinetControl,
+    /// Where a clicked model's stage lands with no NAM stage (`nam_insert_index`, NU-9).
+    pub nam_insert_at: usize,
 }
 
 impl NamViewContext<'_> {

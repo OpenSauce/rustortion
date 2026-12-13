@@ -273,6 +273,8 @@ impl<B: ParamBackend> SharedApp<B> {
             host_owns_rate: !self.backend.capabilities().has_settings_dialog,
             irs: self.ir_cabinet_control.available_irs(),
             selected_ir: self.ir_cabinet_control.get_selected_ir(),
+            cabinet: &self.ir_cabinet_control,
+            nam_insert_at: self.nam_insert_index(),
         }
     }
 
