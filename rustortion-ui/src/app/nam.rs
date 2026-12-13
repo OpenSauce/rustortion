@@ -1,5 +1,5 @@
 use super::SharedApp;
-use crate::backend::ParamBackend;
+use crate::backend::{NamCatalog, ParamBackend};
 use crate::components::ir_cabinet_control::IrStatus;
 use crate::components::nam_browser::{self, ListMode, selection::ChainEdit};
 use crate::components::status_slot::{HintKey, StatusKind};
@@ -37,6 +37,7 @@ impl<B: ParamBackend> SharedApp<B> {
             NamTabMessage::Rescan => {
                 // The browser reads the registry live each frame, so only the
                 // already-built stages need refreshing.
+                let before = self.backend.nam_catalog();
                 let result = self.backend.rescan_nam_models();
                 match &result {
                     Ok(count) => {
@@ -51,10 +52,15 @@ impl<B: ParamBackend> SharedApp<B> {
                     }
                     Err(e) => log::error!("Failed to rescan NAM models: {e}"),
                 }
+                // The first models: text typed over the how-to block must not blank their list.
+                if before == NamCatalog::Empty && self.backend.nam_catalog() == NamCatalog::Listed {
+                    self.nam_browser.clear_models_filter();
+                }
                 self.report_rescan(
                     nam_browser::RESCAN_STATUS_KEY,
                     &result,
                     tr!(status_models_found),
+                    Some(tr!(status_no_models_found)),
                     tr!(status_models_rescan_failed),
                 );
             }
@@ -103,23 +109,29 @@ impl<B: ParamBackend> SharedApp<B> {
             "ir_rescan",
             &result,
             tr!(status_irs_found),
+            None,
             tr!(status_irs_rescan_failed),
         );
     }
 
     /// What a rescan says in the status slot (N-3): the count it found, or why it failed.
-    /// Finding nothing says nothing.
+    /// Finding nothing says `nothing`, when the rescan has words for it (NE-21).
     /// `key` ties a failure line to its rescan, so the retry that works takes it down.
     fn report_rescan(
         &mut self,
         key: &'static str,
         result: &Result<usize, String>,
         found: &str,
+        nothing: Option<&str>,
         failed: &str,
     ) {
         self.status.withdraw(key);
         match result {
-            Ok(0) => {}
+            Ok(0) => {
+                if let Some(line) = nothing {
+                    self.status.report(StatusKind::Info, line, None);
+                }
+            }
             Ok(count) => {
                 let line = fill(found, &[&count.to_string()]);
                 self.status.report(StatusKind::Info, line, None);

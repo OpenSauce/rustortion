@@ -1,12 +1,15 @@
 //! RL-3h: the IR status on CAB through `SharedApp`, and the one re-fetch of the IR list once
 //! the backend can give all of it (SG-14, C-10, LB-5). RL-4d2: the IR folder rescan (N-1).
 //! NAM-EMPTY-a: what either rescan says in the status slot (N-3).
+//! NAM-EMPTY-b: a models rescan that finds nothing, and the filter after the first models.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
+use crate::backend::NamCatalog;
 use crate::components::ir_cabinet_control::IrStatus;
 use crate::components::minimap::{Block, BlockState};
+use crate::components::nam_browser::ListMode;
 use crate::components::status_slot::Shown;
 
 const FACTORY: &str = "Factory/4x12";
@@ -25,6 +28,8 @@ struct IrBackend {
     loads: Mutex<Vec<String>>,
     /// What a models rescan returns.
     models: Mutex<Result<usize, String>>,
+    /// The backend's word on the model catalog; a rescan that works counts it again.
+    catalog: Mutex<NamCatalog>,
 }
 
 impl IrBackend {
@@ -37,7 +42,12 @@ impl IrBackend {
             folder: Mutex::new(Err("no rescan staged".to_owned())),
             loads: Mutex::new(Vec::new()),
             models: Mutex::new(Ok(0)),
+            catalog: Mutex::new(NamCatalog::Listed),
         }
+    }
+
+    fn catalog_is(&self, catalog: NamCatalog) {
+        *self.catalog.lock().unwrap() = catalog;
     }
 
     fn models_rescan_gives(&self, result: Result<usize, &str>) {
@@ -117,7 +127,14 @@ impl ParamBackend for IrBackend {
         None
     }
     fn rescan_nam_models(&self) -> Result<usize, String> {
-        self.models.lock().unwrap().clone()
+        let result = self.models.lock().unwrap().clone();
+        if let Ok(count) = result {
+            self.catalog_is(NamCatalog::of(true, count));
+        }
+        result
+    }
+    fn nam_catalog(&self) -> NamCatalog {
+        *self.catalog.lock().unwrap()
     }
     fn ir_dir(&self) -> Option<std::path::PathBuf> {
         None
@@ -375,12 +392,98 @@ fn a_models_rescan_says_how_many_it_found() {
     assert_eq!(app.history.len(), steps, "a rescan is not an edit");
 }
 
+/// NE-21, as the task words it: files that fail to parse make "no .nam files" false.
+const NOTHING_LOADED: &str = "No models could be loaded from the models folder.";
+
 #[test]
-fn a_models_rescan_that_finds_nothing_says_nothing() {
+fn a_models_rescan_that_finds_nothing_says_so() {
     let mut app = plain_app();
+    let steps = app.history.len();
     app.backend.models_rescan_gives(Ok(0));
     rescan_models(&mut app);
-    assert_eq!(line(&app), None);
+    assert_eq!(
+        line(&app),
+        Some((StatusKind::Info, NOTHING_LOADED.to_owned()))
+    );
+    assert_eq!(app.history.len(), steps, "a rescan is not an edit");
+}
+
+fn typed(app: &mut SharedApp<IrBackend>, mode: ListMode, filter: &str) {
+    for msg in [
+        NamTabMessage::ListModeChosen(mode),
+        NamTabMessage::FilterChanged(filter.to_owned()),
+    ] {
+        let _ = app.update(Message::Nam(msg));
+    }
+}
+
+/// The Models and the IRs filter text, the open mode left on Models.
+fn filters(app: &mut SharedApp<IrBackend>) -> (String, String) {
+    let mut read = |mode| {
+        let _ = app.update(Message::Nam(NamTabMessage::ListModeChosen(mode)));
+        app.nam_browser.filter().to_owned()
+    };
+    let irs = read(ListMode::Irs);
+    (read(ListMode::Models), irs)
+}
+
+/// An app with `plexi` typed over the models list and `v30` over the IRs.
+fn app_with_filters(catalog: NamCatalog) -> SharedApp<IrBackend> {
+    let mut app = plain_app();
+    app.backend.catalog_is(catalog);
+    typed(&mut app, ListMode::Irs, "v30");
+    typed(&mut app, ListMode::Models, "plexi");
+    app
+}
+
+#[test]
+fn the_first_models_clear_the_models_filter_and_only_it() {
+    // Text typed over the how-to block would leave the first list blank.
+    let mut app = app_with_filters(NamCatalog::Empty);
+    app.backend.models_rescan_gives(Ok(3));
+    rescan_models(&mut app);
+    assert_eq!(app.nam_view_context().catalog, NamCatalog::Listed);
+    assert_eq!(filters(&mut app), (String::new(), "v30".to_owned()));
+}
+
+#[test]
+fn a_rescan_keeps_the_filter_unless_it_brought_the_first_models() {
+    let kept = ("plexi".to_owned(), "v30".to_owned());
+    // Listed before and after.
+    let mut app = app_with_filters(NamCatalog::Listed);
+    app.backend.models_rescan_gives(Ok(3));
+    rescan_models(&mut app);
+    assert_eq!(filters(&mut app), kept);
+
+    // Still empty, and a rescan that failed.
+    let mut app = app_with_filters(NamCatalog::Empty);
+    app.backend.models_rescan_gives(Ok(0));
+    rescan_models(&mut app);
+    assert_eq!(app.nam_view_context().catalog, NamCatalog::Empty);
+    assert_eq!(filters(&mut app), kept);
+    app.backend.models_rescan_gives(Err("x"));
+    rescan_models(&mut app);
+    assert_eq!(filters(&mut app), kept);
+
+    // The models went away: the list was showing, so its filter stays.
+    let mut app = app_with_filters(NamCatalog::Listed);
+    app.backend.models_rescan_gives(Ok(0));
+    rescan_models(&mut app);
+    assert_eq!(filters(&mut app), kept);
+}
+
+/// The NAM tab draws from the backend's word, whatever the process-wide registry holds.
+#[test]
+fn the_nam_tab_reads_the_catalog_from_the_backend() {
+    let app = plain_app();
+    for catalog in [
+        NamCatalog::NotScanned,
+        NamCatalog::Empty,
+        NamCatalog::Listed,
+    ] {
+        app.backend.catalog_is(catalog);
+        assert_eq!(app.nam_view_context().catalog, catalog);
+    }
 }
 
 #[test]
@@ -410,11 +513,15 @@ fn a_rescan_that_works_takes_its_failure_line_down() {
         Some((StatusKind::Info, "Found 7 models".to_owned()))
     );
 
+    // Finding nothing also worked: its own line stands where the failure was.
     app.backend.models_rescan_gives(Err("x"));
     rescan_models(&mut app);
     app.backend.models_rescan_gives(Ok(0));
     rescan_models(&mut app);
-    assert_eq!(line(&app), None);
+    assert_eq!(
+        line(&app),
+        Some((StatusKind::Info, NOTHING_LOADED.to_owned()))
+    );
 }
 
 #[test]
