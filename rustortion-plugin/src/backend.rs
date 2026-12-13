@@ -814,9 +814,10 @@ impl Drop for PluginBackend {
 }
 
 /// The catalog state for a user folder that was `scanned` (or not), counting the registry.
+/// A rescan before the first activation lists models without setting the flag: listed wins.
 pub fn nam_catalog_given(scanned: bool) -> NamCatalog {
     let listed = rustortion_core::nam::registry::available_names().len();
-    NamCatalog::of(scanned, listed)
+    NamCatalog::of(scanned || listed > 0, listed)
 }
 
 /// `stages` as an engine chain at `sample_rate`, bypass flags included.

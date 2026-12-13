@@ -306,9 +306,9 @@ impl Manager {
                 Ok(count)
             }
             Err(e) => {
-                let msg = format!("Failed to rescan NAM directory '{dir}': {e}");
-                error!("{msg}");
-                Err(msg)
+                error!("Failed to rescan NAM directory '{dir}': {e}");
+                // The bare cause: the status line already says what failed.
+                Err(e.to_string())
             }
         }
     }

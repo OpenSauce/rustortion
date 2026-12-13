@@ -4377,6 +4377,8 @@ mod tests {
         activate_from(&mut plugin, SR, &ir_dir, &nam_dir, &scanned);
         assert!(has("ps2_first"));
         assert_eq!(catalog(), NamCatalog::Listed);
+        // Models listed by a rescan before any activation: listed, whatever the flag says.
+        assert_eq!(backend::nam_catalog_given(false), NamCatalog::Listed);
         // A scan in progress holds the flag's lock: not scanned yet, and no wait.
         let scanning = Mutex::new(true);
         let held = scanning.lock().unwrap();
