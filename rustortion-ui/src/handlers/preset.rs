@@ -30,7 +30,7 @@ const SAVING: &str = "preset-saving";
 /// The vanished selection's warning (TB-15a): withdrawn when another preset is selected.
 const DELETED_ELSEWHERE: &str = "preset-deleted-elsewhere";
 /// RL-4 PR-3: the IR is still off after a load that left the switch alone; withdrawn once on.
-const IR_STILL_OFF: &str = "preset-ir-still-off";
+pub(crate) const IR_STILL_OFF: &str = "preset-ir-still-off";
 
 /// A request on its way to the preset I/O worker; resolves to the `Stored` reply.
 pub type StoreFuture = Pin<Box<dyn Future<Output = PresetMessage> + Send>>;

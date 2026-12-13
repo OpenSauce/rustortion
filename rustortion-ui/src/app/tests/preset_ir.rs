@@ -62,6 +62,26 @@ fn an_old_preset_with_the_ir_off_says_so_in_place_of_its_description() {
     assert!(matches!(message, Message::IrBypassed(false)), "{message:?}");
 }
 
+/// RL-4f C2: a switch away from an edited preset posts the IR line and `Edits ... kept`; the
+/// IR line stays, and the step the other line names is recorded all the same.
+#[test]
+fn the_ir_line_outranks_edits_kept_and_undo_still_returns_the_edited_rig() {
+    let mut app = app_on_lead(true);
+    let _ = app.update(Message::PitchShiftChanged(3));
+    assert!(edited(&app));
+    old_loaded_with_ir_off(&mut app);
+    let _ = app.update(Message::Undo);
+    assert_eq!(app.preset_handler.selected_preset_name(), Some("Lead"));
+    assert_eq!(app.pitch_shift_control.get_semitones(), 3, "Lead as edited");
+
+    // The IR on: the same switch posts no IR line, so the edits line shows as before.
+    let mut app = app_on_lead(false);
+    let _ = app.update(Message::PitchShiftChanged(3));
+    load(&mut app, "Old");
+    let kept = "Edits to 'Lead' are kept in Undo";
+    assert_eq!(status_text(&app).as_deref(), Some(kept));
+}
+
 /// PR-3: `Turn On` turns the IR on, clears the line, and the preset shows as edited.
 #[test]
 fn turn_on_turns_the_ir_on_clears_the_line_and_marks_the_preset_edited() {

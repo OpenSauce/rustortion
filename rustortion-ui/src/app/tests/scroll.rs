@@ -42,8 +42,9 @@ fn a_stage_word_returns_the_scroll_and_a_nam_word_does_not() {
     assert_eq!(app.active_tab, Tab::Amp);
     assert_eq!(click_word(&mut app, "Rev"), 1, "a word of another tab too");
     assert_eq!(app.active_tab, Tab::Effects);
-    // SG-17: a NAM word focuses its stage on the NAM tab, as built, and scrolls nothing.
-    assert_eq!(click_word(&mut app, "NAM"), 0);
+    // SG-17: a NAM word focuses its stage on the NAM tab, as built; its one task puts the
+    // NAM list's own offset back (RL-4e LM-2), and no stage header moves.
+    assert_eq!(click_word(&mut app, "NAM"), 1);
     assert_eq!(app.active_tab, Tab::Nam);
     assert_eq!(app.nam_browser.focused_stage(&app.stages), Some(1));
 }
@@ -96,35 +97,135 @@ fn the_message_survives_a_reorder_by_naming_the_stage_at_its_place() {
 
 /// The scroll worked out on the real AMP tab (`render` only: layout needs the headless renderer).
 #[cfg(feature = "render")]
-mod layout {
+pub(super) mod layout {
     use iced::advanced::renderer::Headless;
     use iced::advanced::widget::operation::{Outcome, black_box, scrollable::Scrollable};
     use iced::advanced::widget::{Id, Operation};
-    use iced::{Rectangle, Renderer, Size, Vector};
-    use iced_test::runtime::UserInterface;
+    use iced::futures::{StreamExt, executor::block_on};
+    use iced::{Point, Rectangle, Renderer, Size, Vector, mouse};
     use iced_test::runtime::user_interface::Cache;
+    use iced_test::runtime::{Action, UserInterface, task::into_stream};
     use iced_test::selector::Selector;
 
     use super::*;
     use crate::app::chain::ScrollToStage;
+    use crate::app::layout::LIST_ID;
     use crate::scenes::render::{FontSet, install_fonts};
 
     const WINDOW: Size = Size::new(800.0, 600.0);
 
-    /// `root` laid out at 800 x 600, handed to `f` with its renderer.
-    fn with_ui(
-        root: Element<'_, Message>,
-        f: impl FnOnce(&mut UserInterface<'_, Message, iced::Theme, Renderer>, &Renderer),
-    ) {
+    type Ui<'a> = UserInterface<'a, Message, iced::Theme, Renderer>;
+
+    fn renderer() -> Renderer {
         install_fonts(FontSet::Embedded).unwrap();
-        let mut renderer = iced::futures::executor::block_on(<Renderer as Headless>::new(
+        block_on(<Renderer as Headless>::new(
             crate::font::EMBEDDED_FONT,
             iced::Pixels(crate::theme::TYPE_BODY),
             Some("tiny-skia"),
         ))
-        .expect("headless tiny-skia renderer");
+        .expect("headless tiny-skia renderer")
+    }
+
+    /// `root` laid out at 800 x 600, handed to `f` with its renderer.
+    fn with_ui(root: Element<'_, Message>, f: impl FnOnce(&mut Ui<'_>, &Renderer)) {
+        let mut renderer = renderer();
         let mut ui = UserInterface::build(root, WINDOW, Cache::default(), &mut renderer);
         f(&mut ui, &renderer);
+    }
+
+    /// An 800 x 600 window whose widget state lives across updates, as in both hosts (RL-4e).
+    pub(in crate::app::tests) struct Window {
+        renderer: Renderer,
+        cache: Cache,
+    }
+
+    impl Window {
+        pub(in crate::app::tests) fn new() -> Self {
+            Self {
+                renderer: renderer(),
+                cache: Cache::default(),
+            }
+        }
+
+        /// `app`'s view over the kept widget state.
+        fn ui<T>(
+            &mut self,
+            app: &SharedApp<MockBackend>,
+            f: impl FnOnce(&mut Ui<'_>, &mut Renderer) -> T,
+        ) -> T {
+            let cache = std::mem::take(&mut self.cache);
+            let mut ui = UserInterface::build(app.view(), WINDOW, cache, &mut self.renderer);
+            let out = f(&mut ui, &mut self.renderer);
+            self.cache = ui.into_cache();
+            out
+        }
+
+        /// `message` through `update`, its task run on the rebuilt view as the hosts run one
+        /// (`Outcome::Chain` too), and what the task sends delivered the same way.
+        pub(in crate::app::tests) fn send(
+            &mut self,
+            app: &mut SharedApp<MockBackend>,
+            message: Message,
+        ) {
+            let mut queue = vec![message];
+            // Bounded: a task that keeps sending would otherwise never end.
+            for _ in 0..8 {
+                let Some(message) = queue.pop() else { return };
+                let UpdateResult::Handled(task) = app.update(message) else {
+                    panic!("unhandled");
+                };
+                let actions = into_stream(task);
+                // Every update rebuilds the view, task or not: that is what drops widget state.
+                self.ui(app, |ui, renderer| {
+                    let Some(mut actions) = actions else { return };
+                    while let Some(action) = block_on(actions.next()) {
+                        match action {
+                            Action::Widget(op) => {
+                                let mut next = Some(op);
+                                while let Some(mut op) = next.take() {
+                                    ui.operate(renderer, op.as_mut());
+                                    if let Outcome::Chain(chained) = op.finish() {
+                                        next = Some(chained);
+                                    }
+                                }
+                            }
+                            Action::Output(message) => queue.push(message),
+                            _ => {}
+                        }
+                    }
+                });
+            }
+            panic!("the task never settled");
+        }
+
+        /// A wheel turn of `down` px at `at`: what the widgets send for it.
+        pub(in crate::app::tests) fn wheel(
+            &mut self,
+            app: &SharedApp<MockBackend>,
+            at: Point,
+            down: f32,
+        ) -> Vec<Message> {
+            let delta = mouse::ScrollDelta::Pixels { x: 0.0, y: -down };
+            let event = iced::Event::Mouse(mouse::Event::WheelScrolled { delta });
+            let mut sent = Vec::new();
+            self.ui(app, |ui, renderer| {
+                let mut clipboard = iced::advanced::clipboard::Null;
+                let cursor = mouse::Cursor::Available(at);
+                ui.update(&[event], cursor, renderer, &mut clipboard, &mut sent);
+            });
+            sent
+        }
+
+        /// The scroll range and the scroll of the scrollable `id`.
+        pub(in crate::app::tests) fn range(
+            &mut self,
+            app: &SharedApp<MockBackend>,
+            id: &'static str,
+        ) -> Range {
+            let mut range = Range::of(id);
+            self.ui(app, |ui, renderer| ui.operate(renderer, &mut range));
+            range
+        }
     }
 
     fn operate<T>(root: Element<'_, Message>, op: &mut impl Operation<T>) {
@@ -143,9 +244,14 @@ mod layout {
         }
     }
 
-    /// The scroll range and the scroll of the one scrollable with an id, read from iced.
-    #[derive(Default)]
-    struct Range(Option<f32>, f32);
+    /// The scroll range and the scroll of the scrollable with the id, read from iced.
+    pub(in crate::app::tests) struct Range(pub Option<f32>, pub f32, Id);
+
+    impl Range {
+        fn of(id: &'static str) -> Self {
+            Self(None, 0.0, Id::new(id))
+        }
+    }
 
     impl Operation for Range {
         fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
@@ -159,7 +265,7 @@ mod layout {
             translation: Vector,
             _: &mut dyn Scrollable,
         ) {
-            if id.is_some() {
+            if id == Some(&self.2) {
                 self.0 = Some(content.height - bounds.height);
                 self.1 = translation.y;
             }
@@ -179,7 +285,7 @@ mod layout {
         assert_eq!(op.offset(), Some(top_of(app.view(), "Preamp 4") - first));
 
         // The last header cannot reach the top: the list stops at its end.
-        let mut range = Range::default();
+        let mut range = Range::of(LIST_ID);
         operate(app.view(), &mut range);
         let end = range.0.expect("the list");
         assert!(end > 0.0, "the list must scroll for this test");
@@ -195,7 +301,7 @@ mod layout {
         let mut app = app(vec![stage(StageType::Preamp); 8]);
         app.active_tab = Tab::Amp;
         let mut op = ScrollToStage::new(2);
-        let (mut before, mut after) = (Range::default(), Range::default());
+        let (mut before, mut after) = (Range::of(LIST_ID), Range::of(LIST_ID));
         with_ui(app.view(), |ui, renderer| {
             ui.operate(renderer, &mut before);
             ui.operate(renderer, &mut op);

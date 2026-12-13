@@ -24,4 +24,6 @@ pub enum NamTabMessage {
     OpenIrFolder,
     /// The how-to block's link: open the models site in the browser (NE-13).
     OpenModelSource,
+    /// The player scrolled this mode's list to this offset (LM-1).
+    ListScrolled(ListMode, f32),
 }

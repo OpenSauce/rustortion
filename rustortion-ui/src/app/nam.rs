@@ -1,7 +1,10 @@
+use iced::Task;
+use iced::widget::operation::{AbsoluteOffset, scroll_to};
+
 use super::SharedApp;
 use crate::backend::{NamCatalog, ParamBackend};
 use crate::components::ir_cabinet_control::IrStatus;
-use crate::components::nam_browser::{self, ListMode, selection::ChainEdit};
+use crate::components::nam_browser::{self, LIST_SCROLL_ID, ListMode, selection::ChainEdit};
 use crate::components::status_slot::{HintKey, StatusKind};
 use crate::i18n::fill;
 use crate::messages::{Message, NamTabMessage, StatusMessage};
@@ -14,9 +17,45 @@ use rustortion_core::amp::stages::nam::NamConfig;
 /// Where the how-to block's link goes (NE-13): the only address ever handed to the opener.
 pub(super) const MODELS_URL: &str = "https://www.tone3000.com";
 
+/// What decides whether iced kept the list's scroll, read before and after a message (LM-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ListPicture {
+    /// The NAM tab is the open tab.
+    showing: bool,
+    mode: ListMode,
+    filtering: bool,
+    /// A shared sheet is up: `over` wraps the window, which rebuilds every widget's state.
+    sheet: bool,
+}
+
 impl<B: ParamBackend> SharedApp<B> {
+    pub(super) fn list_picture(&self) -> ListPicture {
+        ListPicture {
+            showing: self.active_tab == Tab::Nam,
+            mode: self.nam_browser.mode(),
+            filtering: self.nam_browser.filtering(),
+            sheet: self.show_settings || self.tuner.is_open(),
+        }
+    }
+
+    /// The list's scroll for the message just applied: the one place that decides it, so no
+    /// path into the tab can forget one. Rebuilt or re-filled since `before` → the stored
+    /// offset goes back (LM-2, LM-3).
+    pub(super) fn list_scroll(&self, before: ListPicture) -> Task<Message> {
+        let now = self.list_picture();
+        if !now.showing || now == before {
+            return Task::none();
+        }
+        let offset = AbsoluteOffset {
+            x: None,
+            y: Some(self.nam_browser.scroll()),
+        };
+        scroll_to(LIST_SCROLL_ID, offset)
+    }
+
     pub(super) fn handle_nam(&mut self, msg: NamTabMessage) {
         match msg {
+            NamTabMessage::ListScrolled(mode, y) => self.nam_browser.scrolled(mode, y),
             NamTabMessage::FilterChanged(filter) => self.nam_browser.set_filter(filter),
             NamTabMessage::FolderToggled(path) => self.nam_browser.toggle_folder(path),
             NamTabMessage::StageFocused(idx) => self.nam_browser.focus_stage(idx),
