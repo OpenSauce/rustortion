@@ -68,6 +68,7 @@ impl IrLoader {
             return Err(anyhow!("IR folder '{}' not found", directory.display()));
         }
         Self::new(directory, target_sample_rate)
+            .with_context(|| format!("Failed to scan IR folder '{}'", directory.display()))
     }
 
     /// A fresh scan of this loader's folder at this loader's rate.
