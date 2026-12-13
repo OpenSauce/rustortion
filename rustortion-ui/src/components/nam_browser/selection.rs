@@ -41,6 +41,14 @@ pub fn resolve_focus(focus: Option<usize>, stages: &[StageConfig]) -> Option<usi
         .or_else(|| nam_stage_indices(stages).first().copied())
 }
 
+/// The cab's stage (nam-cab-mem Terms): the last NAM stage that names a model, bypassed or
+/// not, in the registry or not. An empty NAM stage never is.
+pub fn cab_stage(stages: &[StageConfig]) -> Option<usize> {
+    stages
+        .iter()
+        .rposition(|s| matches!(s, StageConfig::Nam(cfg) if cfg.model_name.is_some()))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaneState {
     /// No NAM stage in the chain.
@@ -140,6 +148,39 @@ mod tests {
         );
         assert_eq!(resolve_focus(Some(0), &[level()]), None);
         assert_eq!(resolve_focus(None, &[]), None);
+    }
+
+    #[test]
+    fn the_cab_s_stage_is_the_last_nam_stage_that_names_a_model() {
+        // nam-cab-mem Terms. `cab_stage` never asks the registry, so an unknown key counts.
+        let bypassed = |model: &str| {
+            let mut stage = nam(Some(model));
+            stage.set_bypassed(true);
+            stage
+        };
+        assert_eq!(
+            cab_stage(&[level(), nam(Some("a")), nam(Some("b")), level()]),
+            Some(2),
+            "the last one wins"
+        );
+        assert_eq!(
+            cab_stage(&[nam(Some("a")), bypassed("b")]),
+            Some(1),
+            "a bypassed stage counts"
+        );
+        assert_eq!(
+            cab_stage(&[nam(Some("a")), nam(None), level()]),
+            Some(0),
+            "an empty stage after it does not take over"
+        );
+        assert_eq!(
+            cab_stage(&[level(), nam(Some("Not/In The Registry"))]),
+            Some(1),
+            "a key the registry lacks counts"
+        );
+        assert_eq!(cab_stage(&[level(), nam(None)]), None, "only empty stages");
+        assert_eq!(cab_stage(&[level()]), None);
+        assert_eq!(cab_stage(&[]), None);
     }
 
     #[test]

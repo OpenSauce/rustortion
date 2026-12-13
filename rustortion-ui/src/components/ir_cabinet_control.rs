@@ -1,14 +1,17 @@
+use std::fmt;
+
 use iced::widget::{column, text};
 use iced::{Alignment, Element};
 use rustortion_core::ir::cabinet::{DEFAULT_IR_GAIN, IR_GAIN_MAX_DB, IR_GAIN_MIN_DB};
 
+use crate::components::nam_browser::tree::ir_label;
 use crate::components::widgets::common::{SliderSpec, labeled_picker, labeled_slider, rail_unit};
 use crate::messages::Message;
 use crate::theme::{self, ColorTheme, ROW_GAP, ROW_HEIGHT};
 use crate::tr;
 
 /// The Level slider, in dB; Ctrl/Cmd-click puts it at the shipped IR gain.
-fn gain_spec() -> SliderSpec {
+pub(crate) fn gain_spec() -> SliderSpec {
     let default_db = 20.0 * DEFAULT_IR_GAIN.log10();
     SliderSpec::new(
         "/ir_gain_db",
@@ -17,6 +20,23 @@ fn gain_spec() -> SliderSpec {
         default_db,
         0.5,
     )
+}
+
+/// An IR as a pick list offers it: shown without a trailing `.wav`, sent as stored (CB-5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrChoice(String);
+
+impl IrChoice {
+    /// What picking it sends: the stored name, ending and all.
+    pub fn message(self) -> Message {
+        Message::IrSelected(self.0)
+    }
+}
+
+impl fmt::Display for IrChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(ir_label(&self.0))
+    }
 }
 
 /// Whether the selected IR is in the list (C-10).
@@ -102,6 +122,31 @@ impl IrCabinetControl {
         }
     }
 
+    /// The note under Level on the NAM tab (CB-7): only for an IR a complete list lacks.
+    pub fn missing_note(&self) -> Option<&'static str> {
+        (self.ir_status() == IrStatus::Missing).then(|| tr!(nam_ir_previous_playing))
+    }
+
+    /// The list and the selection as the pick lists show them (CB-5).
+    pub fn ir_choices(&self) -> Vec<IrChoice> {
+        self.available_irs.iter().cloned().map(IrChoice).collect()
+    }
+
+    pub fn selected_choice(&self) -> Option<IrChoice> {
+        self.selected_ir.clone().map(IrChoice)
+    }
+
+    /// Level in dB over the plugin parameter's range; 0 dB is unity. `max(0.0)`: a negative
+    /// gain from a hand-edited preset would otherwise show as NaN.
+    pub fn gain_db(&self) -> f32 {
+        (20.0 * self.gain.max(0.0).log10()).clamp(IR_GAIN_MIN_DB, IR_GAIN_MAX_DB)
+    }
+
+    /// What the Level slider sends at `db`.
+    pub fn gain_message(db: f32) -> Message {
+        Message::IrGainChanged(10.0_f32.powf(db / 20.0))
+    }
+
     pub fn set_selected_ir(&mut self, ir: Option<String>) {
         self.selected_ir = ir;
     }
@@ -131,24 +176,30 @@ impl IrCabinetControl {
         Message::IrBypassed(!self.bypassed)
     }
 
+    /// ⏻'s tooltip, on CABINET and on the NAM tab's unit (CB-2).
+    pub fn power_tip(&self) -> &'static str {
+        if self.bypassed {
+            tr!(nam_enable_ir)
+        } else {
+            tr!(nam_bypass_ir)
+        }
+    }
+
     /// The cabinet as a rail unit (C-A): ⏻ "Cabinet IR", then the IR and Level rows, and a
     /// warning line when no IR is picked or the picked one is missing.
     pub fn view(&self, theme: ColorTheme) -> Element<'static, Message> {
         let ir_selector = labeled_picker(
             tr!(ir),
-            self.available_irs.clone(),
-            self.selected_ir.clone(),
-            Message::IrSelected,
+            self.ir_choices(),
+            self.selected_choice(),
+            IrChoice::message,
         );
 
-        // Shown in dB over the same range as the plugin's host parameter; 0 dB is unity.
-        // `max(0.0)`: a negative gain from a hand-edited preset would otherwise show as NaN.
-        let gain_db = (20.0 * self.gain.max(0.0).log10()).clamp(IR_GAIN_MIN_DB, IR_GAIN_MAX_DB);
         let gain_control = labeled_slider(
             tr!(level),
             gain_spec(),
-            gain_db,
-            |db| Message::IrGainChanged(10.0_f32.powf(db / 20.0)),
+            self.gain_db(),
+            Self::gain_message,
             |db| format!("{db:+.1} dB"),
         );
 
@@ -163,16 +214,11 @@ impl IrCabinetControl {
             );
         }
 
-        let tip = if self.bypassed {
-            tr!(nam_enable_ir)
-        } else {
-            tr!(nam_bypass_ir)
-        };
         rail_unit(
             tr!(cabinet_ir),
             self.bypassed,
             theme,
-            (self.power_message(), tip),
+            (self.power_message(), self.power_tip()),
             body.into(),
         )
     }
@@ -262,6 +308,61 @@ mod tests {
             control(&list, false, Some("User/Gone")).warning_line(),
             None
         );
+    }
+
+    #[test]
+    fn a_choice_shows_no_wav_ending_and_sends_the_stored_name() {
+        // CB-5: only a trailing `.wav`, in any case, is dropped from what is shown.
+        for (stored, shown) in [
+            ("Foo/Bar.wav", "Foo/Bar"),
+            ("x.WAV", "x"),
+            ("wavy", "wavy"),
+            ("a.wav.txt", "a.wav.txt"),
+        ] {
+            let c = control(&[stored], true, Some(stored));
+            let choice = c.ir_choices().pop().expect("one IR");
+            assert_eq!(choice.to_string(), shown);
+            assert_eq!(c.selected_choice(), Some(choice.clone()), "{stored}");
+            assert!(
+                matches!(choice.message(), Message::IrSelected(name) if name == stored),
+                "{stored}"
+            );
+        }
+        // Two files that read alike stay two choices.
+        let c = control(&["a", "a.wav"], true, Some("a.wav"));
+        assert_ne!(c.ir_choices()[0], c.ir_choices()[1]);
+        assert_eq!(c.selected_choice().as_ref(), c.ir_choices().get(1));
+    }
+
+    #[test]
+    fn the_missing_note_shows_only_for_an_ir_a_complete_list_lacks() {
+        // CB-7 (RL-4 §L): never for no IR, a present one, or against an incomplete list.
+        crate::i18n::set_language(crate::i18n::Language::English);
+        let list = ["Factory/A"];
+        assert_eq!(
+            control(&list, true, Some("User/Gone")).missing_note(),
+            Some("The previous cab may still be playing.")
+        );
+        assert_eq!(control(&list, true, None).missing_note(), None);
+        assert_eq!(control(&list, true, Some("Factory/A")).missing_note(), None);
+        assert_eq!(
+            control(&list, false, Some("User/Gone")).missing_note(),
+            None
+        );
+        assert_eq!(control(&[], false, Some("User/Gone")).missing_note(), None);
+    }
+
+    #[test]
+    fn level_reads_in_db_and_sends_the_linear_gain() {
+        // 0.5 is −6.02 dB; a negative gain shows as the range's floor, not NaN.
+        let db = IrCabinetControl::new(false, 0.5).gain_db();
+        assert!((db + 6.0206).abs() < 1e-3, "{db}");
+        let floor = IrCabinetControl::new(false, -1.0).gain_db();
+        assert!((floor - IR_GAIN_MIN_DB).abs() < f32::EPSILON);
+        let Message::IrGainChanged(gain) = IrCabinetControl::gain_message(-6.0) else {
+            panic!("Level sends IrGainChanged");
+        };
+        assert!((gain - 0.501_187).abs() < 1e-5, "{gain}");
     }
 
     #[test]

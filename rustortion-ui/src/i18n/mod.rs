@@ -372,6 +372,17 @@ pub struct Translations {
     pub nam_ir_not_found: &'static str,
     pub nam_ir_previous_playing: &'static str,
 
+    // NAM tab: Cabinet IR unit (RL-4 CB) and its claim line (nam-cab-mem CM-7)
+    pub ir_choose: &'static str,
+    pub cab_line_stage: &'static str,
+    pub cab_claim_included: &'static str,
+    pub cab_claim_name: &'static str,
+    pub cab_claim_no_cab: &'static str,
+    pub cab_claim_included_two: &'static str,
+    pub cab_claim_name_two: &'static str,
+    pub cab_claim_no_cab_none: &'static str,
+    pub hint_cab_claim: &'static str,
+
     // NAM tab: tooltips (TT-1)
     pub nam_input_gain_tip: &'static str,
     pub nam_output_gain_tip: &'static str,
@@ -807,6 +818,17 @@ pub static EN: Translations = Translations {
     nam_ir_not_found: "IR not found",
     nam_ir_previous_playing: "The previous cab may still be playing.",
 
+    // NAM tab: Cabinet IR unit (RL-4 CB) and its claim line (nam-cab-mem CM-7)
+    ir_choose: "Choose an IR…",
+    cab_line_stage: "{} · {}",
+    cab_claim_included: "The file says: cab included",
+    cab_claim_name: "Its name says: cab included",
+    cab_claim_no_cab: "The file says: no cab",
+    cab_claim_included_two: "The file says: cab included · with the IR on, two cabs",
+    cab_claim_name_two: "Its name says: cab included · with the IR on, two cabs",
+    cab_claim_no_cab_none: "The file says: no cab · with no IR playing, no cab",
+    hint_cab_claim: "The file's claim, often wrong. It never switches the cab.",
+
     // NAM tab: tooltips (TT-1)
     nam_input_gain_tip: "Level going into the model. Higher drives it harder; a capture responds to input level like the real amp.",
     nam_output_gain_tip: "Level of the model's output. The unprocessed signal that Mix blends in is not changed.",
@@ -1232,6 +1254,17 @@ pub static ZH_CN: Translations = Translations {
     nam_ir_not_found: "未找到 IR",
     nam_ir_previous_playing: "之前的箱体可能仍在播放。",
 
+    // NAM tab: Cabinet IR unit (RL-4 CB) and its claim line (nam-cab-mem CM-7)
+    ir_choose: "选择 IR…",
+    cab_line_stage: "{} · {}",
+    cab_claim_included: "文件标注：含箱体",
+    cab_claim_name: "文件名显示：含箱体",
+    cab_claim_no_cab: "文件标注：不含箱体",
+    cab_claim_included_two: "文件标注：含箱体 · IR 开启时为两个箱体",
+    cab_claim_name_two: "文件名显示：含箱体 · IR 开启时为两个箱体",
+    cab_claim_no_cab_none: "文件标注：不含箱体 · 没有 IR 播放时没有箱体",
+    hint_cab_claim: "文件的自述，常有错误，不会据此切换箱体。",
+
     // NAM tab: tooltips (TT-1)
     nam_input_gain_tip: "进入模型的电平。调高会推得更狠；采样会像真实音箱一样对输入电平作出反应。",
     nam_output_gain_tip: "模型输出的电平。通过混合比例混入的未处理信号不受影响。",
@@ -1461,11 +1494,12 @@ mod tests {
         ("nam_rescan_tip", |t| t.nam_rescan_tip),
         ("ir_open_folder_tip", |t| t.ir_open_folder_tip),
         ("ir_rescan_tip", |t| t.ir_rescan_tip),
+        ("hint_cab_claim", |t| t.hint_cab_claim),
     ];
 
     #[test]
     fn tip_keys_are_filled_and_translated() {
-        assert_eq!(TIP_KEYS.len(), 13);
+        assert_eq!(TIP_KEYS.len(), 14);
         for (key, get) in TIP_KEYS {
             for lang in LANGUAGES {
                 let value = get(Translations::for_language(*lang));
@@ -1742,6 +1776,54 @@ mod tests {
                 "No stages on this tab yet. Add one below.",
                 "此页还没有级。请在下方添加。",
             ),
+        ];
+        for (get, en, zh) in keys {
+            assert_eq!((get(&EN), get(&ZH_CN)), (en, zh));
+        }
+    }
+
+    /// nam-cab-mem §L: the claim line (CM-5, CM-7 rows 6–11) and its tooltip (CM-12); RL-4 §L:
+    /// the pick list's placeholder (CB-6).
+    #[test]
+    fn cab_line_keys_match_nam_cab_mem_section_l() {
+        let keys: [(Getter, &str, &str); 9] = [
+            (|t| t.cab_line_stage, "{} · {}", "{} · {}"),
+            (
+                |t| t.cab_claim_included,
+                "The file says: cab included",
+                "文件标注：含箱体",
+            ),
+            (
+                |t| t.cab_claim_name,
+                "Its name says: cab included",
+                "文件名显示：含箱体",
+            ),
+            (
+                |t| t.cab_claim_no_cab,
+                "The file says: no cab",
+                "文件标注：不含箱体",
+            ),
+            (
+                |t| t.cab_claim_included_two,
+                "The file says: cab included · with the IR on, two cabs",
+                "文件标注：含箱体 · IR 开启时为两个箱体",
+            ),
+            (
+                |t| t.cab_claim_name_two,
+                "Its name says: cab included · with the IR on, two cabs",
+                "文件名显示：含箱体 · IR 开启时为两个箱体",
+            ),
+            (
+                |t| t.cab_claim_no_cab_none,
+                "The file says: no cab · with no IR playing, no cab",
+                "文件标注：不含箱体 · 没有 IR 播放时没有箱体",
+            ),
+            (
+                |t| t.hint_cab_claim,
+                "The file's claim, often wrong. It never switches the cab.",
+                "文件的自述，常有错误，不会据此切换箱体。",
+            ),
+            (|t| t.ir_choose, "Choose an IR…", "选择 IR…"),
         ];
         for (get, en, zh) in keys {
             assert_eq!((get(&EN), get(&ZH_CN)), (en, zh));

@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use crate::stages::StageConfig;
 use selection::ChainEdit;
 
+pub mod cab;
 mod look;
 mod pane;
 pub mod selection;
