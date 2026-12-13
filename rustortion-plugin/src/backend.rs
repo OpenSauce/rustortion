@@ -13,7 +13,7 @@ use rustortion_core::ir::loader::IrLoader;
 use rustortion_core::preset::stage_config::StageConfig;
 use rustortion_core::preset::{InputFilterConfig, Preset, PresetRef};
 use rustortion_core::tuner::TunerInfo;
-use rustortion_ui::backend::{Capabilities, ExternalEvent, ParamBackend, Trim};
+use rustortion_ui::backend::{Capabilities, ExternalEvent, NamCatalog, ParamBackend, Trim};
 use rustortion_ui::i18n::Language;
 use rustortion_ui::user_settings;
 
@@ -749,6 +749,12 @@ impl ParamBackend for PluginBackend {
         crate::load_nam_models(&crate::user_nam_dir())
     }
 
+    // The folder is first read on activation: until then an empty registry is not an
+    // empty folder.
+    fn nam_catalog(&self) -> NamCatalog {
+        nam_catalog_given(crate::nam_scanned())
+    }
+
     fn ir_dir(&self) -> Option<std::path::PathBuf> {
         Some(crate::user_ir_dir())
     }
@@ -805,6 +811,12 @@ impl Drop for PluginBackend {
             self.end_trim_gesture(&mut gestures, trim);
         }
     }
+}
+
+/// The catalog state for a user folder that was `scanned` (or not), counting the registry.
+pub fn nam_catalog_given(scanned: bool) -> NamCatalog {
+    let listed = rustortion_core::nam::registry::available_names().len();
+    NamCatalog::of(scanned, listed)
 }
 
 /// `stages` as an engine chain at `sample_rate`, bypass flags included.

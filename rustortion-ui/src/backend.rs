@@ -1,5 +1,6 @@
 use rustortion_core::amp::stages::StageMeter;
 use rustortion_core::audio::peak_meter::PeakMeterInfo;
+use rustortion_core::nam::registry;
 use rustortion_core::preset::InputFilterConfig;
 use rustortion_core::preset::stage_config::StageConfig;
 use rustortion_core::tuner::TunerInfo;
@@ -69,6 +70,33 @@ pub enum Trim {
     Output,
 }
 
+/// What the backend knows of the NAM model catalog (N-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamCatalog {
+    /// The models folder has not been read yet: an empty list says nothing about it.
+    NotScanned,
+    /// Scanned, and it holds no model.
+    Empty,
+    /// Scanned, with at least one model.
+    Listed,
+}
+
+impl NamCatalog {
+    /// The state for a folder that was `scanned` (or not) and the `count` models listed.
+    pub const fn of(scanned: bool, count: usize) -> Self {
+        match (scanned, count) {
+            (false, _) => Self::NotScanned,
+            (true, 0) => Self::Empty,
+            (true, _) => Self::Listed,
+        }
+    }
+
+    /// A scanned folder, counted from the process-wide registry as it is now.
+    pub fn from_registry() -> Self {
+        Self::of(true, registry::available_names().len())
+    }
+}
+
 /// Trait abstracting how the GUI communicates with the audio engine.
 /// Implemented by `StandaloneBackend` (over `Manager`/`Engine`) and
 /// `PluginBackend` (over `GuiContext`).
@@ -116,6 +144,11 @@ pub trait ParamBackend: Send + Sync + 'static {
     /// Re-scan the NAM models directory and re-register the global registry.
     /// Returns the number of models now available, or an error string.
     fn rescan_nam_models(&self) -> Result<usize, String>;
+    /// Whether the model catalog is listed, empty, or not scanned yet. The default is a
+    /// backend that scans at start; the plugin overrides it, scanning on activation.
+    fn nam_catalog(&self) -> NamCatalog {
+        NamCatalog::from_registry()
+    }
 
     /// The folder the player adds IR files to (shown, and opened by Open Folder), if any.
     fn ir_dir(&self) -> Option<std::path::PathBuf>;
@@ -166,7 +199,16 @@ pub trait ParamBackend: Send + Sync + 'static {
 
 #[cfg(test)]
 mod tests {
-    use super::Capabilities;
+    use super::{Capabilities, NamCatalog};
+
+    /// NAM-EMPTY-a: an unscanned folder is not an empty one, whatever the registry holds.
+    #[test]
+    fn the_catalog_state_is_not_scanned_until_the_folder_was_read() {
+        assert_eq!(NamCatalog::of(false, 0), NamCatalog::NotScanned);
+        assert_eq!(NamCatalog::of(false, 3), NamCatalog::NotScanned);
+        assert_eq!(NamCatalog::of(true, 0), NamCatalog::Empty);
+        assert_eq!(NamCatalog::of(true, 3), NamCatalog::Listed);
+    }
 
     /// NG-2 note test 17: both hosts publish stage meters.
     #[test]
