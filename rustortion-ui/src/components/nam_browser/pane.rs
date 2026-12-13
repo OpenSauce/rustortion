@@ -11,12 +11,14 @@ use iced::{Alignment, Element, Font, Length, Padding};
 use rustortion_core::amp::stages::nam::{NamConfig, normalization_offset_db};
 use rustortion_core::nam::{ModelInfo, registry};
 
+use super::ListMode;
 use super::cab::{cab_claim, line_words};
 use super::look::{Look, text_body};
 use super::selection::{PaneState, cab_stage, nam_stage_indices};
 use super::status::{self, NamStatus, RateFix};
 use super::tree::leaf_label;
 use super::view::{LINE_HEIGHT, NamViewContext, format_khz};
+use crate::backend::NamCatalog;
 use crate::components::ir_cabinet_control::{IrCabinetControl, IrChoice, IrStatus, gain_spec};
 use crate::components::minimap::{BlockState, block_color, block_state, shown_label};
 use crate::components::status_slot::HintKey;
@@ -63,15 +65,19 @@ pub const ADD_HINT: &str = "nam_add_stage";
 const WORD_LINE: f32 = 16.0;
 
 /// The switcher row, always drawn, over one scrollable holding the stage and the Cabinet IR
-/// unit (PN-2): the row and `+ NAM` never scroll away.
-pub(super) fn stage_pane<'a>(ctx: &NamViewContext<'a>, pane: &PaneState) -> Element<'a, Message> {
+/// unit (PN-2): the row and `+ NAM` never scroll away. `mode` is what the list beside it shows.
+pub(super) fn stage_pane<'a>(
+    ctx: &NamViewContext<'a>,
+    pane: &PaneState,
+    mode: ListMode,
+) -> Element<'a, Message> {
     let selected = match pane {
         PaneState::NoStage => None,
         PaneState::Empty { idx }
         | PaneState::Loaded { idx, .. }
         | PaneState::Missing { idx, .. } => Some(*idx),
     };
-    let stage = stage_unit(ctx, pane).unwrap_or_else(|| no_stage_message(ctx));
+    let stage = stage_unit(ctx, pane, mode).unwrap_or_else(|| no_stage_message(ctx, mode));
     // The cabinet is the rig's, not a stage's: always drawn, under either (CB-1).
     let body = column![stage, cab_unit(ctx, selected)].spacing(STAGE_GAP);
     column![
@@ -88,7 +94,11 @@ pub(super) fn stage_pane<'a>(ctx: &NamViewContext<'a>, pane: &PaneState) -> Elem
 }
 
 /// The selected NAM stage as a rail unit; `None` with no NAM stage.
-fn stage_unit<'a>(ctx: &NamViewContext<'a>, pane: &PaneState) -> Option<Element<'a, Message>> {
+fn stage_unit<'a>(
+    ctx: &NamViewContext<'a>,
+    pane: &PaneState,
+    mode: ListMode,
+) -> Option<Element<'a, Message>> {
     let (idx, key) = match pane {
         PaneState::NoStage => return None,
         PaneState::Empty { idx } => (*idx, None),
@@ -116,7 +126,7 @@ fn stage_unit<'a>(ctx: &NamViewContext<'a>, pane: &PaneState) -> Option<Element<
     if key.is_none() {
         // NU-6: an empty stage says where its model comes from.
         groups.push(inset(
-            text(tr!(nam_click_to_load))
+            text(empty_stage_hint(ctx.catalog, mode))
                 .style(look.text(theme::text_meta))
                 .wrapping(Wrapping::WordOrGlyph),
             BODY_INSET,
@@ -603,19 +613,42 @@ const fn names_settings(fix: RateFix, host_owns_rate: bool) -> bool {
     !(host_owns_rate && matches!(fix, RateFix::Rate))
 }
 
-/// The hint under "No model loaded": where to click, or why a click would do nothing.
-fn no_stage_hint(chain_full: bool) -> &'static str {
-    if chain_full {
-        tr!(nam_chain_full)
-    } else {
-        tr!(nam_click_to_load)
-    }
+/// With no models at all, how to get some: a line that points at a list would point at
+/// nothing (NE-17, NE-18). In IRs mode the how-to block is behind the list's switch.
+fn add_models_hint(catalog: NamCatalog, mode: ListMode) -> Option<&'static str> {
+    (catalog == NamCatalog::Empty).then(|| match mode {
+        ListMode::Models => tr!(nam_add_models_first),
+        ListMode::Irs => tr!(nam_add_models_first_irs),
+    })
+}
+
+/// An empty stage's first line: where its model comes from (NU-6).
+fn empty_stage_hint(catalog: NamCatalog, mode: ListMode) -> &'static str {
+    add_models_hint(catalog, mode).unwrap_or_else(|| tr!(nam_click_to_load))
+}
+
+/// The hint under "No model loaded": where to click, or why a click would do nothing. With
+/// no models that comes first, also on a full chain (`+ NAM` keeps the chain-full hint).
+fn no_stage_hint(chain_full: bool, catalog: NamCatalog, mode: ListMode) -> &'static str {
+    add_models_hint(catalog, mode).unwrap_or_else(|| {
+        if chain_full {
+            tr!(nam_chain_full)
+        } else {
+            tr!(nam_click_to_load)
+        }
+    })
 }
 
 /// `It will go after: <stage name> <n>` (NU-9): the stage before `insert_at`, where a clicked
-/// model's stage lands. `None` when the chain is full or nothing comes before it.
-fn goes_after(stages: &[StageConfig], insert_at: usize, chain_full: bool) -> Option<String> {
-    if chain_full {
+/// model's stage lands. `None` when the chain is full, nothing comes before it, or there is
+/// no model to click (NE-18).
+fn goes_after(
+    stages: &[StageConfig],
+    insert_at: usize,
+    chain_full: bool,
+    catalog: NamCatalog,
+) -> Option<String> {
+    if chain_full || catalog == NamCatalog::Empty {
         return None;
     }
     let before = insert_at.checked_sub(1)?;
@@ -630,19 +663,20 @@ fn goes_after(stages: &[StageConfig], insert_at: usize, chain_full: bool) -> Opt
     ))
 }
 
-fn no_stage_message<'a>(ctx: &NamViewContext<'a>) -> Element<'a, Message> {
-    let after = goes_after(ctx.stages, ctx.nam_insert_at, ctx.chain_full).map(|line| {
-        text(line)
-            .size(TYPE_META)
-            .style(theme::text_meta)
-            .align_x(Alignment::Center)
-    });
+fn no_stage_message<'a>(ctx: &NamViewContext<'a>, mode: ListMode) -> Element<'a, Message> {
+    let after =
+        goes_after(ctx.stages, ctx.nam_insert_at, ctx.chain_full, ctx.catalog).map(|line| {
+            text(line)
+                .size(TYPE_META)
+                .style(theme::text_meta)
+                .align_x(Alignment::Center)
+        });
     let mut lines = column![
         text(tr!(nam_no_model_loaded))
             .size(theme::TYPE_HEAD)
             .font(HEAD_FONT)
             .style(theme::text_title),
-        text(no_stage_hint(ctx.chain_full))
+        text(no_stage_hint(ctx.chain_full, ctx.catalog, mode))
             .style(theme::text_meta)
             .align_x(Alignment::Center),
     ]
@@ -1136,30 +1170,65 @@ mod tests {
             of(StageType::Level, false),
             of(StageType::Delay, false),
         ];
+        let listed = NamCatalog::Listed;
         assert_eq!(
-            goes_after(&chain, 2, false).as_deref(),
+            goes_after(&chain, 2, false, listed).as_deref(),
             Some("It will go after: Level 2")
         );
         assert_eq!(
-            goes_after(&chain, 3, false).as_deref(),
+            goes_after(&chain, 3, false, listed).as_deref(),
             Some("It will go after: Delay 3")
         );
-        assert_eq!(goes_after(&chain, 0, false), None, "nothing before it");
-        assert_eq!(goes_after(&[], 0, false), None, "an empty chain");
-        assert_eq!(goes_after(&chain, 2, true), None, "chain full");
+        assert_eq!(
+            goes_after(&chain, 0, false, listed),
+            None,
+            "nothing before it"
+        );
+        assert_eq!(goes_after(&[], 0, false, listed), None, "an empty chain");
+        assert_eq!(goes_after(&chain, 2, true, listed), None, "chain full");
+        // NE-18: with no models there is nothing to click, so no place to name.
+        assert_eq!(goes_after(&chain, 2, false, NamCatalog::Empty), None);
+        assert_eq!(
+            goes_after(&chain, 2, false, NamCatalog::NotScanned).as_deref(),
+            Some("It will go after: Level 2"),
+            "a folder not read yet is as built"
+        );
     }
 
     #[test]
     fn no_stage_hint_says_why_a_click_would_not_add_one() {
+        use ListMode::{Irs, Models};
         english();
-        assert_eq!(
-            no_stage_hint(false),
-            "Click a model on the left to load it."
-        );
-        assert_eq!(
-            no_stage_hint(true),
-            "The chain is full. Remove a stage to add NAM."
-        );
+        const CLICK: &str = "Click a model on the left to load it.";
+        // With models, or a folder not read yet: as built, whatever the list shows.
+        for catalog in [NamCatalog::Listed, NamCatalog::NotScanned] {
+            for mode in [Models, Irs] {
+                assert_eq!(no_stage_hint(false, catalog, mode), CLICK);
+                assert_eq!(
+                    no_stage_hint(true, catalog, mode),
+                    "The chain is full. Remove a stage to add NAM."
+                );
+                assert_eq!(empty_stage_hint(catalog, mode), CLICK);
+            }
+        }
+    }
+
+    #[test]
+    fn with_no_models_the_stage_line_says_to_add_some() {
+        use ListMode::{Irs, Models};
+        english();
+        const SEE_LIST: &str = "Add models to get started: see the list on the left.";
+        // The list on the left shows IRs, so the line names the switch instead.
+        const SWITCH: &str = "Add models to get started: switch the list to Models.";
+        let empty = NamCatalog::Empty;
+        // NE-17: the empty stage's first line.
+        assert_eq!(empty_stage_hint(empty, Models), SEE_LIST);
+        assert_eq!(empty_stage_hint(empty, Irs), SWITCH);
+        // NE-18: the no-stage block's second line, winning over the chain-full one.
+        for chain_full in [false, true] {
+            assert_eq!(no_stage_hint(chain_full, empty, Models), SEE_LIST);
+            assert_eq!(no_stage_hint(chain_full, empty, Irs), SWITCH);
+        }
     }
 
     // Rail roles (DS-1 §3), written out so a changed palette or rule fails here.

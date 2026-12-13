@@ -22,4 +22,6 @@ pub enum NamTabMessage {
     /// Re-scan the IR folder and re-fetch the IR list (N-1); the selection stays.
     RescanIrs,
     OpenIrFolder,
+    /// The how-to block's link: open the models site in the browser (NE-13).
+    OpenModelSource,
 }

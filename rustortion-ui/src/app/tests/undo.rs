@@ -319,6 +319,20 @@ fn what_is_not_covered_makes_no_step() {
     }
 }
 
+/// NE-13: the how-to block's link changes nothing, so it plans no step. Asked of the plan
+/// and never sent: its handler opens a browser.
+#[test]
+fn the_models_link_is_not_a_step_and_opens_only_the_models_site() {
+    let app = fresh();
+    let now = app.history.now();
+    let link = Message::Nam(NamTabMessage::OpenModelSource);
+    assert!(app.begin_step(&link, now).is_none());
+    // A message that is a step, so `None` above means something.
+    let click = Message::Nam(NamTabMessage::ModelClicked("a".into()));
+    assert!(app.begin_step(&click, now).is_some());
+    assert_eq!(crate::app::nam::MODELS_URL, "https://www.tone3000.com");
+}
+
 /// NG-4 with UN-3: the gate poll neither adds a step nor closes an open drag.
 #[test]
 fn the_gate_poll_leaves_the_history_alone() {

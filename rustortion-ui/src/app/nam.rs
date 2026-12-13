@@ -11,6 +11,9 @@ use crate::tr;
 use rustortion_core::amp::chain::DEFAULT_CHAIN_CAPACITY;
 use rustortion_core::amp::stages::nam::NamConfig;
 
+/// Where the how-to block's link goes (NE-13): the only address ever handed to the opener.
+pub(super) const MODELS_URL: &str = "https://www.tone3000.com";
+
 impl<B: ParamBackend> SharedApp<B> {
     pub(super) fn handle_nam(&mut self, msg: NamTabMessage) {
         match msg {
@@ -49,7 +52,7 @@ impl<B: ParamBackend> SharedApp<B> {
                     Err(e) => log::error!("Failed to rescan NAM models: {e}"),
                 }
                 self.report_rescan(
-                    "nam_rescan",
+                    nam_browser::RESCAN_STATUS_KEY,
                     &result,
                     tr!(status_models_found),
                     tr!(status_models_rescan_failed),
@@ -70,6 +73,7 @@ impl<B: ParamBackend> SharedApp<B> {
                     log::warn!("No IR folder to open");
                 }
             }
+            NamTabMessage::OpenModelSource => crate::platform::open_url(MODELS_URL),
         }
     }
 

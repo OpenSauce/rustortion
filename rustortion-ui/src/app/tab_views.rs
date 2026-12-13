@@ -275,6 +275,7 @@ impl<B: ParamBackend> SharedApp<B> {
             selected_ir: self.ir_cabinet_control.get_selected_ir(),
             cabinet: &self.ir_cabinet_control,
             nam_insert_at: self.nam_insert_index(),
+            catalog: self.backend.nam_catalog(),
         }
     }
 
