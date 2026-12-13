@@ -75,14 +75,17 @@ Nothing to add in `rustortion-plugin/src/params.rs` — stage parameters are not
 
 ## Pitfalls
 
-- **Preset files** — one JSON per preset in `preset_dir`, which defaults to `./presets` (CWD-relative,
-  and the *shipped* `presets/` is that live writable directory). `~/.config/rustortion/` holds
-  `settings.json`, not presets. Filenames are percent-encoded (`[A-Za-z0-9-_]` kept verbatim), but a
-  preset is identified by the `name` field *inside* the JSON — `Manager` remembers the path each
-  preset was loaded from so saves/deletes reuse legacy filenames, and `path_for` refuses any
-  candidate another preset already occupies (falling back to a digest-suffixed stem). Saves are
-  still not atomic (`fs::write`) and save/delete failures are only logged, never surfaced in the UI
-  (REV-7 remainder).
+- **Preset files** — one JSON per preset in the user folder `~/.config/rustortion/presets/`
+  (`RUSTORTION_PRESET_DIR` overrides it), shared by the standalone and the plugin. The shipped
+  `presets/` are embedded and *seeded* into that folder once each as ordinary, editable files;
+  `.rustortion-seeded` there records every shipped name, so a deleted or renamed one stays gone —
+  shipped names are frozen (renaming one seeds a second copy). An old `./presets` (CWD or beside the
+  exe) is read once by `preset/migrate.rs` and never written. Filenames are percent-encoded
+  (`[A-Za-z0-9-_]` kept verbatim), but a preset is identified by the `name` field *inside* the
+  JSON — `Manager` remembers the path each preset was loaded from so saves/deletes reuse legacy
+  filenames, and `path_for` refuses any candidate another preset already occupies (falling back to
+  a digest-suffixed stem). Saves are crash-safe (`preset/atomic.rs`: a synced temp file, then an
+  atomic placement) and save/delete failures show in the status line.
 - **NAM models** (`.nam`, WaveNet + LSTM via `nam-rs`) load from a user folder with rescan, into a
   process-global registry; stages resolve them **by name**. No rfd file-picker — rfd/gtk3 breaks CI.
   The NAM tab (`rustortion-ui/src/components/nam_browser/`) is a view over the `StageConfig::Nam`
