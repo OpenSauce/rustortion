@@ -26,7 +26,7 @@ use rustortion_ui::app::{SharedApp, UpdateResult};
 use rustortion_ui::backend::ParamBackend;
 use rustortion_ui::components::dialogs;
 use rustortion_ui::components::ir_cabinet_control::IrCabinetControl;
-use rustortion_ui::components::nam_browser::NamBrowser;
+use rustortion_ui::components::nam_browser::{NamBrowser, RESCAN_STATUS_KEY};
 use rustortion_ui::components::peak_meter::PeakMeterDisplay;
 use rustortion_ui::components::pitch_shift_control::PitchShiftControl;
 use rustortion_ui::components::preset_bar::{Recording, elapsed_label};
@@ -1116,8 +1116,10 @@ const fn discards_edits(message: &SettingsMessage, unapplied: Option<Unapplied>)
 }
 
 /// `Found <n> models` after a rescan from Settings (SE-10); a failure is only logged, as built.
+/// A rescan that works takes the NAM tab's own failure line down: it is sticky, and no longer true.
 fn report_rescan(status: &mut StatusSlot, result: Option<Result<usize, String>>) {
     if let Some(Ok(count)) = result {
+        status.withdraw(RESCAN_STATUS_KEY);
         let line = i18n::fill(tr!(status_models_found), &[&count.to_string()]);
         status.report(StatusKind::Info, line, None);
     }
@@ -1919,6 +1921,44 @@ mod tests {
             })
         ));
         assert!(window_message(UiZoom::P100, id, window::Event::Focused).is_none());
+    }
+
+    /// #404 r4: Settings' rescan that works takes down the failure line the NAM tab's rescan
+    /// left, and no other; one that fails, or no rescan at all, leaves it standing.
+    #[test]
+    fn a_settings_rescan_that_works_takes_the_nam_tabs_failure_line_down() {
+        use rustortion_ui::components::status_slot::{BarState, Shown};
+        i18n::set_language(i18n::Language::English);
+        const FAILED: &str = "Could not rescan the models folder: x";
+        let line = |status: &StatusSlot| match status.shown(BarState::default()) {
+            Some(Shown::Line { kind, text, .. }) => Some((kind, text.to_owned())),
+            _ => None,
+        };
+        // The key the NAM tab reports its failure under.
+        assert_eq!(RESCAN_STATUS_KEY, "nam_rescan");
+        let failed_under = |key| {
+            let mut status = StatusSlot::default();
+            status.report_as(key, StatusKind::Error, FAILED, None);
+            status
+        };
+
+        let mut status = failed_under("nam_rescan");
+        report_rescan(&mut status, Some(Ok(3)));
+        assert_eq!(
+            line(&status),
+            Some((StatusKind::Info, "Found 3 models".to_owned()))
+        );
+
+        for result in [None, Some(Err("y".to_owned()))] {
+            let mut status = failed_under("nam_rescan");
+            report_rescan(&mut status, result);
+            assert_eq!(line(&status), Some((StatusKind::Error, FAILED.to_owned())));
+        }
+
+        // Another rescan's failure is not this one's to take down (SS-3 keeps it on top).
+        let mut status = failed_under("ir_rescan");
+        report_rescan(&mut status, Some(Ok(3)));
+        assert_eq!(line(&status), Some((StatusKind::Error, FAILED.to_owned())));
     }
 
     /// The slot's line: kind, text and action label.
