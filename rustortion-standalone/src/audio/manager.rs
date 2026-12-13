@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use jack::{AsyncClient, Client, ClientOptions};
 use log::{error, info, warn};
 
+use crate::audio::ir_folder::IrFolder;
 use crate::audio::jack::{NotificationHandler, ProcessHandler};
 use crate::settings::{AudioSettings, Settings};
 use rustortion_core::amp::stages::{StageMeter, clipper};
@@ -17,8 +18,6 @@ use rustortion_core::audio::rt_drop::RtDropHandle;
 use rustortion_core::audio::samplers::Samplers;
 use rustortion_core::audio::stage_meters::StageMetersHandle;
 use rustortion_core::ir::cabinet::{ConvolverType, DEFAULT_MAX_IR_MS, IrCabinet};
-use rustortion_core::ir::load_service::{self, IrLoadHandle};
-use rustortion_core::ir::loader::IrLoader;
 use rustortion_core::metronome::Metronome;
 use rustortion_core::nam::{NamLoader, registry as nam_registry};
 use rustortion_core::tuner::{Tuner, TunerHandle};
@@ -32,8 +31,7 @@ pub struct Manager {
     input_meter_handle: PeakMeterHandle,
     stage_meters: StageMetersHandle,
     xrun_count: Arc<AtomicU64>,
-    available_irs: Vec<String>,
-    ir_load_handle: Option<IrLoadHandle>,
+    ir_folder: IrFolder,
     /// Live NAM models directory — the single source of truth the NAM tab
     /// displays and rescans. Updated whenever a rescan succeeds (from the
     /// settings dialog or the NAM tab) so the displayed path never drifts.
@@ -66,18 +64,6 @@ impl Manager {
         let convolver_type = ConvolverType::default();
         let max_ir_samples = (sample_rate * DEFAULT_MAX_IR_MS) / 1000;
 
-        let (ir_loader, available_irs) =
-            match IrLoader::new(std::path::Path::new(&settings.ir_dir), sample_rate) {
-                Ok(loader) => {
-                    let names = loader.available_ir_names();
-                    (Some(loader), names)
-                }
-                Err(e) => {
-                    warn!("Failed to load IR directory: {e}");
-                    (None, Vec::new())
-                }
-            };
-
         match load_nam_models(&settings.nam_dir) {
             Ok(count) => info!("Loaded {count} NAM model(s)"),
             Err(e) => warn!("Failed to load NAM directory: {e}"),
@@ -105,9 +91,12 @@ impl Manager {
             .spawn(move || rt_drop_rx.run())
             .expect("Failed to spawn RT drop service thread");
 
-        let ir_load_handle = ir_loader.map(|loader| {
-            load_service::spawn(loader, engine_handle.clone(), sample_rate, convolver_type)
-        });
+        let ir_folder = IrFolder::open(
+            std::path::Path::new(&settings.ir_dir),
+            sample_rate,
+            convolver_type,
+            engine_handle.clone(),
+        );
 
         let jack_handler =
             ProcessHandler::new(&client, engine).context("failed to create process handler")?;
@@ -129,8 +118,7 @@ impl Manager {
             input_meter_handle,
             stage_meters,
             xrun_count,
-            available_irs,
-            ir_load_handle,
+            ir_folder,
         };
 
         manager.connect_ports(&settings.audio);
@@ -235,15 +223,34 @@ impl Manager {
             .collect()
     }
 
-    // Get available IR paths
+    /// The IR names of the last scan of the IR folder.
     pub fn get_available_irs(&self) -> Vec<String> {
-        self.available_irs.clone()
+        self.ir_folder.names()
+    }
+
+    /// The IR folder as an absolute path, resolved at start.
+    pub fn ir_dir(&self) -> &std::path::Path {
+        self.ir_folder.dir()
+    }
+
+    /// Re-scan the IR folder (GUI thread; the audio callback is not involved). Returns the
+    /// number of IRs now listed, or an error string: a missing folder is one.
+    pub fn rescan_irs(&self) -> Result<usize, String> {
+        let dir = self.ir_folder.dir().display();
+        match self.ir_folder.rescan() {
+            Ok(count) => {
+                info!("Rescanned IR folder '{dir}': {count} IR(s) listed");
+                Ok(count)
+            }
+            Err(e) => {
+                error!("Failed to rescan IR folder '{dir}': {e}");
+                Err(e)
+            }
+        }
     }
 
     pub fn request_ir_load(&self, name: &str) {
-        if let Some(ref handle) = self.ir_load_handle {
-            handle.request_load(name);
-        }
+        self.ir_folder.request_load(name);
     }
 
     pub fn clear_ir(&self) {
@@ -251,11 +258,7 @@ impl Manager {
     }
 
     pub fn preload_irs(&self, names: &[String]) {
-        if let Some(ref handle) = self.ir_load_handle {
-            for name in names {
-                handle.preload(name);
-            }
-        }
+        self.ir_folder.preload(names);
     }
 
     pub const fn current_oversampling_factor(&self) -> u32 {

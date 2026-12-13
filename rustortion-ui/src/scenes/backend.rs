@@ -25,6 +25,9 @@ pub const SCENE_IRS: &[&str] = &[
     "Jesterdyne/Engl/sm57-right-01.wav",
 ];
 
+/// The standalone scenes' IR folder: an absolute path, as the standalone resolves its own.
+pub const SCENE_STANDALONE_IR_DIR: &str = "/home/player/rustortion/impulse_responses";
+
 /// An IR a preset names that [`SCENE_IRS`] lacks, as after a rename in the IR folder.
 pub const SCENE_MISSING_IR: &str = "Jesterdyne/AX1500g/4x12-old-name";
 
@@ -48,6 +51,7 @@ pub fn scene_tuner_info() -> TunerInfo {
 pub struct SceneBackend {
     capabilities: Capabilities,
     models_dir: &'static str,
+    ir_dir: &'static str,
     /// Readings every take returns, by chain position (NG-4).
     stage_meters: &'static [Option<StageMeter>],
     /// The IN and OUT peaks every poll reads, in dBFS.
@@ -67,20 +71,30 @@ fn reading(db: f32) -> PeakMeterInfo {
 }
 
 impl SceneBackend {
-    /// The plugin's capabilities and the plugin's NAM folder as a user would see it.
+    /// The plugin's capabilities and the plugin's NAM and IR folders as a user would see them.
     pub const fn plugin() -> Self {
-        Self::new(Capabilities::plugin(), "~/.config/rustortion/nam")
+        Self::new(
+            Capabilities::plugin(),
+            "~/.config/rustortion/nam",
+            "~/.config/rustortion/impulse_responses",
+        )
     }
 
-    /// The standalone's capabilities and its default (CWD-relative) NAM folder.
+    /// The standalone's capabilities, its default (CWD-relative) NAM folder, and its IR folder
+    /// as the standalone shows it: absolute.
     pub const fn standalone() -> Self {
-        Self::new(Capabilities::standalone(), "./nam")
+        Self::new(Capabilities::standalone(), "./nam", SCENE_STANDALONE_IR_DIR)
     }
 
-    const fn new(capabilities: Capabilities, models_dir: &'static str) -> Self {
+    const fn new(
+        capabilities: Capabilities,
+        models_dir: &'static str,
+        ir_dir: &'static str,
+    ) -> Self {
         Self {
             capabilities,
             models_dir,
+            ir_dir,
             stage_meters: &[],
             peaks_db: (SCENE_IN_PEAK_DB, SCENE_PEAK_DB),
             input_trim: AtomicU32::new(0),
@@ -177,6 +191,15 @@ impl ParamBackend for SceneBackend {
 
     fn rescan_nam_models(&self) -> Result<usize, String> {
         Err("scene backend has no models folder".to_owned())
+    }
+
+    fn ir_dir(&self) -> Option<PathBuf> {
+        Some(PathBuf::from(self.ir_dir))
+    }
+
+    /// The list is fixed, so a rescan finds what was there.
+    fn rescan_irs(&self) -> Result<usize, String> {
+        Ok(SCENE_IRS.len())
     }
 
     fn tuner_info(&self) -> Option<TunerInfo> {

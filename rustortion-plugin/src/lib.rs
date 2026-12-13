@@ -38,6 +38,16 @@ pub fn user_nam_dir() -> std::path::PathBuf {
         .join("nam")
 }
 
+/// Directory the plugin lists user IR files from: `~/.config/rustortion/impulse_responses`.
+/// Shared by activation's loader and the editor's Open Folder.
+#[must_use]
+pub fn user_ir_dir() -> std::path::PathBuf {
+    dirs::config_dir()
+        .unwrap_or_default()
+        .join("rustortion")
+        .join("impulse_responses")
+}
+
 /// Set once this process has parsed the user NAM folder: the registry is process-global,
 /// so later activations reuse it and only an explicit rescan parses again.
 static NAM_SCANNED: Mutex<bool> = Mutex::new(false);
@@ -560,6 +570,23 @@ impl SharedState {
     /// The current IR loader (bound to the host rate of the last activation).
     pub(crate) fn ir_loader(&self) -> Option<Arc<IrLoader>> {
         self.ir_loader.lock().ok()?.clone()
+    }
+
+    /// Put `new` in the loader slot if it still holds `current`; true if it did. An activation
+    /// that ran meanwhile stored a loader at its own rate, and that one stays.
+    pub(crate) fn swap_ir_loader_if_current(
+        &self,
+        current: &Arc<IrLoader>,
+        new: Arc<IrLoader>,
+    ) -> bool {
+        let Ok(mut slot) = self.ir_loader.lock() else {
+            return false;
+        };
+        if !slot.as_ref().is_some_and(|held| Arc::ptr_eq(held, current)) {
+            return false;
+        }
+        *slot = Some(new);
+        true
     }
 
     fn lock_ir_requests(&self) -> std::sync::MutexGuard<'_, IrRequests> {
@@ -1634,12 +1661,8 @@ impl RustortionPlugin {
 
     /// Load the IR loader and user NAM models (disk I/O, main thread).
     fn load_resources(&mut self, buffer_config: &BufferConfig) {
-        let ir_dir = dirs::config_dir()
-            .unwrap_or_default()
-            .join("rustortion")
-            .join("impulse_responses");
         self.load_resources_from(
-            &ir_dir,
+            &user_ir_dir(),
             &user_nam_dir(),
             &NAM_SCANNED,
             buffer_config.sample_rate,

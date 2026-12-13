@@ -49,6 +49,8 @@ pub struct NamViewContext<'a> {
     pub device_sample_rate: u32,
     pub oversampling: u32,
     pub models_dir: Option<PathBuf>,
+    /// The folder IR files go in, for the IRs footer (N-1).
+    pub ir_dir: Option<PathBuf>,
     pub ir_bypassed: bool,
     /// The chain is at `DEFAULT_CHAIN_CAPACITY`.
     pub chain_full: bool,
@@ -130,13 +132,13 @@ impl NamBrowser {
         let (list, footer) = match self.mode {
             ListMode::Models => {
                 let catalog = registry::catalog();
-                let dir = ctx.models_dir.as_ref().map(|p| p.display().to_string());
                 let list = if catalog.is_empty() {
+                    let dir = ctx.models_dir.as_ref().map(|p| p.display().to_string());
                     empty_folder_hint(dir.as_deref())
                 } else {
                     lines_view(self.lines(&ListSource::of(ctx, pane, &catalog)))
                 };
-                (list, list_footer(dir.as_deref(), catalog.len()))
+                (list, self.footer_spec(ctx, catalog.len()))
             }
             ListMode::Irs => {
                 let list = if ctx.irs.is_empty() {
@@ -144,14 +146,31 @@ impl NamBrowser {
                 } else {
                     lines_view(self.lines(&ListSource::of(ctx, pane, &[])))
                 };
-                (list, ir_footer(ctx.irs.len()))
+                (list, self.footer_spec(ctx, 0))
             }
         };
+        let footer = list_footer(footer);
 
         column![toolbar, list, footer]
             .spacing(SPACE_M)
             .height(Length::Fill)
             .into()
+    }
+
+    /// The open mode's footer: its folder and count, and what its two words send (LS-6).
+    /// `model_count` is the registry's size, read only in Models mode.
+    pub(crate) fn footer_spec(&self, ctx: &NamViewContext<'_>, model_count: usize) -> FooterSpec {
+        let shown = |dir: &Option<PathBuf>| dir.as_ref().map(|p| p.display().to_string());
+        match self.mode {
+            ListMode::Models => FooterSpec::models(
+                shown(&ctx.models_dir).as_deref(),
+                model_count,
+                translations(),
+            ),
+            ListMode::Irs => {
+                FooterSpec::irs(shown(&ctx.ir_dir).as_deref(), ctx.irs.len(), translations())
+            }
+        }
     }
 
     /// The labels of the IRs rows `ctx` marks, as `view` builds them (the scene tests' check).
@@ -409,13 +428,52 @@ fn empty_folder_hint<'a>(dir: Option<&str>) -> Element<'a, Message> {
     .into()
 }
 
-fn list_footer<'a>(dir: Option<&str>, count: usize) -> Element<'a, Message> {
-    let summary = format!("{} · {count} {}", dir.unwrap_or("—"), tr!(nam_models_count));
-    let word = |label: &'a str, message: Option<Message>| {
+/// What a list footer says and sends; the Models and IRs footers differ only in this (LS-6).
+#[derive(Debug, Clone)]
+pub(crate) struct FooterSpec {
+    /// `<folder> · <count>`, or `—` for no folder.
+    pub summary: String,
+    /// `None` with no folder: there is nothing to open, so the word draws disabled.
+    pub open: Option<NamTabMessage>,
+    pub open_label: &'static str,
+    pub open_tip: &'static str,
+    pub rescan: NamTabMessage,
+    pub rescan_label: &'static str,
+    pub rescan_tip: &'static str,
+}
+
+impl FooterSpec {
+    fn models(dir: Option<&str>, count: usize, t: &Translations) -> Self {
+        Self {
+            summary: format!("{} · {count} {}", dir.unwrap_or("—"), t.nam_models_count),
+            open: dir.is_some().then_some(NamTabMessage::OpenFolder),
+            open_label: t.nam_open_folder,
+            open_tip: t.nam_open_folder_tip,
+            rescan: NamTabMessage::Rescan,
+            rescan_label: t.nam_rescan_models,
+            rescan_tip: t.nam_rescan_tip,
+        }
+    }
+
+    fn irs(dir: Option<&str>, count: usize, t: &Translations) -> Self {
+        Self {
+            summary: format!("{} · {}", dir.unwrap_or("—"), ir_count_text(count, t)),
+            open: dir.is_some().then_some(NamTabMessage::OpenIrFolder),
+            open_label: t.nam_open_folder,
+            open_tip: t.ir_open_folder_tip,
+            rescan: NamTabMessage::RescanIrs,
+            rescan_label: t.ir_rescan,
+            rescan_tip: t.ir_rescan_tip,
+        }
+    }
+}
+
+fn list_footer<'a>(spec: FooterSpec) -> Element<'a, Message> {
+    let word = |label: &'a str, message: Option<NamTabMessage>| {
         button(text(label))
             .padding(TEXT_BUTTON_PADDING)
             .style(theme::text_button)
-            .on_press_maybe(message)
+            .on_press_maybe(message.map(Message::Nam))
     };
     let text_edge = RAIL_WIDTH + RAIL_GAP;
     let from = |left: f32| Padding {
@@ -426,7 +484,7 @@ fn list_footer<'a>(dir: Option<&str>, count: usize) -> Element<'a, Message> {
     // Both start on the text edge; a word's padding overhangs it.
     column![
         container(
-            text(summary)
+            text(spec.summary)
                 .size(TYPE_META)
                 .style(theme::text_meta)
                 .wrapping(Wrapping::WordOrGlyph)
@@ -434,22 +492,14 @@ fn list_footer<'a>(dir: Option<&str>, count: usize) -> Element<'a, Message> {
         )
         .padding(from(text_edge)),
         row![
-            // With no directory there is nothing to open, so the button renders disabled.
             tip(
-                word(
-                    tr!(nam_open_folder),
-                    dir.is_some()
-                        .then_some(Message::Nam(NamTabMessage::OpenFolder)),
-                ),
-                tr!(nam_open_folder_tip),
+                word(spec.open_label, spec.open),
+                spec.open_tip,
                 tooltip::Position::Top,
             ),
             tip(
-                word(
-                    tr!(nam_rescan_models),
-                    Some(Message::Nam(NamTabMessage::Rescan))
-                ),
-                tr!(nam_rescan_tip),
+                word(spec.rescan_label, Some(spec.rescan)),
+                spec.rescan_tip,
                 tooltip::Position::Top,
             ),
         ]
@@ -475,24 +525,9 @@ fn ir_empty_hint<'a>() -> Element<'a, Message> {
     .into()
 }
 
-/// `82 IRs` (LS-6): the count alone, until the IR folder has actions (N-1).
+/// `82 IRs` (LS-6): the count in the IRs footer's summary.
 fn ir_count_text(count: usize, t: &Translations) -> String {
     format!("{count} {}", t.ir_count)
-}
-
-fn ir_footer<'a>(count: usize) -> Element<'a, Message> {
-    container(
-        text(ir_count_text(count, translations()))
-            .size(TYPE_META)
-            .style(theme::text_meta)
-            .wrapping(Wrapping::WordOrGlyph)
-            .width(Length::Fill),
-    )
-    .padding(Padding {
-        left: RAIL_WIDTH + RAIL_GAP,
-        ..Padding::ZERO
-    })
-    .into()
 }
 
 /// ⌄ open, › closed, in Inter (not the icon font's ▾ ▸).
@@ -828,6 +863,67 @@ mod tests {
         assert_eq!(ir_count_text(0, en), "0 IRs");
         assert_eq!(en.ir_empty_hint, "No IRs found.");
         assert_eq!(ir_count_text(82, zh), "82 个 IR");
+    }
+
+    #[test]
+    fn the_irs_footer_names_the_folder_counts_it_and_offers_both_actions() {
+        use crate::i18n::Language::{English, ZhCn};
+        let (en, zh) = (
+            Translations::for_language(English),
+            Translations::for_language(ZhCn),
+        );
+        // N-1 / LS-6: `<ir_dir> · <n> IRs`, then `Open Folder` · `Rescan IRs`, each with a tip.
+        let spec = FooterSpec::irs(Some("/home/player/impulse_responses"), IRS.len(), en);
+        assert_eq!(spec.summary, "/home/player/impulse_responses · 6 IRs");
+        assert_eq!(spec.open_label, "Open Folder");
+        assert_eq!(spec.rescan_label, "Rescan IRs");
+        assert_eq!(spec.open_tip, "Open the IR folder in your file manager.");
+        assert_eq!(
+            spec.rescan_tip,
+            "Look for new or removed IR files in the folder."
+        );
+        assert!(matches!(spec.open, Some(NamTabMessage::OpenIrFolder)));
+        assert!(matches!(spec.rescan, NamTabMessage::RescanIrs));
+
+        let spec = FooterSpec::irs(Some("~/irs"), 82, zh);
+        assert_eq!(spec.summary, "~/irs · 82 个 IR");
+        assert_eq!(spec.open_label, "打开文件夹");
+        assert_eq!(spec.rescan_label, "重新扫描 IR");
+        assert_eq!(spec.open_tip, "在文件管理器中打开 IR 文件夹。");
+        assert_eq!(spec.rescan_tip, "重新查找文件夹中新增或删除的 IR 文件。");
+    }
+
+    #[test]
+    fn a_footer_with_no_folder_has_no_open_press_and_still_rescans() {
+        let en = Translations::for_language(crate::i18n::Language::English);
+        let irs = FooterSpec::irs(None, 0, en);
+        assert_eq!(irs.summary, "— · 0 IRs");
+        assert!(irs.open.is_none());
+        assert!(matches!(irs.rescan, NamTabMessage::RescanIrs));
+
+        let models = FooterSpec::models(None, 0, en);
+        assert_eq!(models.summary, "— · 0 models");
+        assert!(models.open.is_none());
+        assert!(matches!(models.rescan, NamTabMessage::Rescan));
+    }
+
+    #[test]
+    fn the_models_footer_keeps_its_words_and_messages() {
+        let en = Translations::for_language(crate::i18n::Language::English);
+        let spec = FooterSpec::models(Some("./nam"), 13, en);
+        assert_eq!(spec.summary, "./nam · 13 models");
+        assert_eq!(spec.open_label, "Open Folder");
+        assert_eq!(spec.rescan_label, "Rescan Models");
+        assert_eq!(
+            spec.open_tip,
+            "Open the models folder in your file manager."
+        );
+        assert_eq!(
+            spec.rescan_tip,
+            "Look for new or changed .nam files in the folder and reload the models in use."
+        );
+        assert!(matches!(spec.open, Some(NamTabMessage::OpenFolder)));
+        assert!(matches!(spec.rescan, NamTabMessage::Rescan));
     }
 
     #[test]

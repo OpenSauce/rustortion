@@ -1,5 +1,5 @@
 //! RL-3h: the IR status on CAB through `SharedApp`, and the one re-fetch of the IR list once
-//! the backend can give all of it (SG-14, C-10, LB-5).
+//! the backend can give all of it (SG-14, C-10, LB-5). RL-4d2: the IR folder rescan (N-1).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -17,6 +17,10 @@ struct IrBackend {
     complete: Mutex<bool>,
     list: Mutex<Vec<String>>,
     fetches: AtomicUsize,
+    /// What the next rescan finds: the list it leaves and whether that list is complete.
+    folder: Mutex<Result<(Vec<String>, bool), String>>,
+    /// Every `set_ir`, in order.
+    loads: Mutex<Vec<String>>,
 }
 
 impl IrBackend {
@@ -26,7 +30,23 @@ impl IrBackend {
             complete: Mutex::new(complete),
             list: Mutex::new(list.iter().map(|&s| s.to_owned()).collect()),
             fetches: AtomicUsize::new(0),
+            folder: Mutex::new(Err("no rescan staged".to_owned())),
+            loads: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The IR folder as the next rescan will list it.
+    fn folder_holds(&self, list: &[&str], complete: bool) {
+        let list = list.iter().map(|&s| s.to_owned()).collect();
+        *self.folder.lock().unwrap() = Ok((list, complete));
+    }
+
+    fn folder_fails(&self, error: &str) {
+        *self.folder.lock().unwrap() = Err(error.to_owned());
+    }
+
+    fn loads(&self) -> Vec<String> {
+        self.loads.lock().unwrap().clone()
     }
 
     /// A plugin editor opened before activation: factory names only, not complete.
@@ -56,7 +76,9 @@ impl ParamBackend for IrBackend {
     fn add_stage(&self, _idx: usize, _config: &StageConfig) {}
     fn remove_stage(&self, _idx: usize) {}
     fn swap_stages(&self, _a: usize, _b: usize) {}
-    fn set_ir(&self, _path: &str) {}
+    fn set_ir(&self, path: &str) {
+        self.loads.lock().unwrap().push(path.to_owned());
+    }
     fn set_ir_bypass(&self, _bypassed: bool) {}
     fn set_ir_gain(&self, _gain: f32) {}
     fn set_input_filter(&self, _filter: &InputFilterConfig) {}
@@ -87,6 +109,16 @@ impl ParamBackend for IrBackend {
     }
     fn rescan_nam_models(&self) -> Result<usize, String> {
         Ok(0)
+    }
+    fn ir_dir(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+    fn rescan_irs(&self) -> Result<usize, String> {
+        let (list, complete) = self.folder.lock().unwrap().clone()?;
+        let count = list.len();
+        *self.list.lock().unwrap() = list;
+        *self.complete.lock().unwrap() = complete;
+        Ok(count)
     }
 }
 
@@ -220,4 +252,85 @@ fn a_complete_initial_list_is_never_fetched_again() {
         poll(&mut app);
     }
     assert_eq!(app.backend.fetches(), 1);
+}
+
+fn rescan(app: &mut SharedApp<IrBackend>) {
+    let _ = app.update(Message::Nam(NamTabMessage::RescanIrs));
+}
+
+fn selected(app: &SharedApp<IrBackend>) -> Option<String> {
+    app.ir_cabinet_control.get_selected_ir()
+}
+
+#[test]
+fn a_rescan_lists_the_new_ir_and_keeps_the_selection_and_the_history() {
+    let mut app = shell_app(IrBackend::new(&[FACTORY], true), Some(FACTORY));
+    let steps = app.history.len();
+    app.backend.folder_holds(&[FACTORY, USER], true);
+    rescan(&mut app);
+
+    assert_eq!(app.ir_cabinet_control.available_irs(), [FACTORY, USER]);
+    // The IRs list on the NAM tab draws its rows from the same names.
+    assert_eq!(app.nam_view_context().irs, [FACTORY, USER]);
+    assert_eq!(selected(&app).as_deref(), Some(FACTORY));
+    assert_eq!(app.ir_cabinet_control.ir_status(), IrStatus::Present);
+    assert_eq!(app.history.len(), steps, "a rescan is not an edit");
+    assert!(app.backend.loads().is_empty(), "it was playing all along");
+}
+
+#[test]
+fn a_rescan_never_picks_an_ir_and_takes_the_lists_completeness_from_the_backend() {
+    // Empty to non-empty with nothing selected: the initial fetch would pick the first IR here.
+    let mut app = shell_app(IrBackend::new(&[], false), None);
+    app.backend.folder_holds(&[FACTORY], false);
+    rescan(&mut app);
+    assert_eq!(app.ir_cabinet_control.available_irs(), [FACTORY]);
+    assert_eq!(selected(&app), None);
+    assert!(!app.ir_cabinet_control.is_list_complete());
+
+    app.backend.folder_holds(&[FACTORY, USER], true);
+    rescan(&mut app);
+    assert_eq!(app.ir_cabinet_control.available_irs(), [FACTORY, USER]);
+    assert_eq!(selected(&app), None);
+    assert!(app.ir_cabinet_control.is_list_complete());
+    assert!(app.backend.loads().is_empty());
+    assert_eq!(app.ir_cabinet_control.ir_status(), IrStatus::NoneSelected);
+}
+
+#[test]
+fn a_failed_rescan_leaves_the_list_and_the_selection_as_they_were() {
+    let mut app = shell_app(IrBackend::new(&[FACTORY, USER], true), Some(USER));
+    app.backend
+        .folder_fails("IR folder './impulse_responses' not found");
+    rescan(&mut app);
+    assert_eq!(app.ir_cabinet_control.available_irs(), [FACTORY, USER]);
+    assert_eq!(selected(&app).as_deref(), Some(USER));
+    assert!(app.ir_cabinet_control.is_list_complete());
+    assert!(app.backend.loads().is_empty());
+}
+
+#[test]
+fn a_rescan_that_finds_the_missing_ir_loads_it_once() {
+    // C1: the load failed while the file was missing, so the engine kept the old cab.
+    let mut app = shell_app(IrBackend::new(&[FACTORY], true), Some(GONE));
+    assert_eq!(app.ir_cabinet_control.ir_status(), IrStatus::Missing);
+    let steps = app.history.len();
+
+    // Still not there: nothing to load.
+    app.backend.folder_holds(&[FACTORY, USER], true);
+    rescan(&mut app);
+    assert_eq!(app.ir_cabinet_control.ir_status(), IrStatus::Missing);
+    assert!(app.backend.loads().is_empty());
+
+    app.backend.folder_holds(&[FACTORY, USER, GONE], true);
+    rescan(&mut app);
+    assert_eq!(app.ir_cabinet_control.ir_status(), IrStatus::Present);
+    assert_eq!(warns(&app), None);
+    assert_eq!(app.backend.loads(), [GONE]);
+    assert_eq!(selected(&app).as_deref(), Some(GONE));
+
+    // Present before and after: it is playing, so it is not loaded again.
+    rescan(&mut app);
+    assert_eq!(app.backend.loads(), [GONE]);
+    assert_eq!(app.history.len(), steps, "a rescan is not an edit");
 }

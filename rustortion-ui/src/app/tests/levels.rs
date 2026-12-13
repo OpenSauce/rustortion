@@ -132,6 +132,12 @@ impl ParamBackend for LevelsBackend {
     fn rescan_nam_models(&self) -> Result<usize, String> {
         Ok(0)
     }
+    fn ir_dir(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+    fn rescan_irs(&self) -> Result<usize, String> {
+        Ok(0)
+    }
     fn set_input_trim_db(&self, db: f32) {
         self.set(Trim::Input, db);
     }

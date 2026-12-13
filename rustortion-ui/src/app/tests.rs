@@ -124,6 +124,12 @@ impl ParamBackend for MockBackend {
         self.record(Call::Rescan);
         Ok(0)
     }
+    fn ir_dir(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+    fn rescan_irs(&self) -> Result<usize, String> {
+        Ok(0)
+    }
     fn take_stage_meters(
         &self,
         out: &mut [Option<rustortion_core::amp::stages::StageMeter>],

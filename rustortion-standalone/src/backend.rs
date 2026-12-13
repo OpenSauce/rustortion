@@ -177,6 +177,14 @@ impl ParamBackend for StandaloneBackend {
         self.manager.rescan_nam_models(&dir)
     }
 
+    fn ir_dir(&self) -> Option<std::path::PathBuf> {
+        Some(self.manager.ir_dir().to_path_buf())
+    }
+
+    fn rescan_irs(&self) -> Result<usize, String> {
+        self.manager.rescan_irs()
+    }
+
     fn set_input_trim_db(&self, db: f32) {
         if let Some(db) = accept_trim_db(db) {
             self.input_trim_db.store(db.to_bits(), Ordering::Relaxed);

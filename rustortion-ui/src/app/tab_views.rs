@@ -263,6 +263,7 @@ impl<B: ParamBackend> SharedApp<B> {
             device_sample_rate: self.backend.sample_rate(),
             oversampling: self.backend.oversampling_factor(),
             models_dir: self.backend.nam_models_dir(),
+            ir_dir: self.backend.ir_dir(),
             ir_bypassed: self.ir_cabinet_control.is_bypassed(),
             chain_full: self.stages.len() >= DEFAULT_CHAIN_CAPACITY,
             input_filters_on: self.input_filter_config.hp_enabled
