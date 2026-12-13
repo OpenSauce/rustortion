@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -138,6 +138,9 @@ pub struct PluginBackend {
     seen_revision: AtomicU64,
     sync: Mutex<EditorSync>,
     gestures: Mutex<TrimGestures>,
+    /// This editor's Rescan Models read the folder. Its own, not the process's flag: that one
+    /// makes the first activation skip its scan.
+    nam_rescanned: AtomicBool,
 }
 
 impl PluginBackend {
@@ -159,7 +162,22 @@ impl PluginBackend {
             seen_revision,
             sync,
             gestures: Mutex::new(TrimGestures::default()),
+            nam_rescanned: AtomicBool::new(false),
         }
+    }
+
+    /// Remember a rescan that read the folder, so one that found nothing before the first
+    /// activation shows an empty folder, not one still to be read.
+    fn note_nam_rescan(&self, result: Result<usize, String>) -> Result<usize, String> {
+        if result.is_ok() {
+            self.nam_rescanned.store(true, Ordering::Relaxed);
+        }
+        result
+    }
+
+    /// The models folder was read: by an activation in this process, or by this editor's rescan.
+    fn nam_folder_read(&self) -> bool {
+        crate::nam_scanned() || self.nam_rescanned.load(Ordering::Relaxed)
     }
 
     pub(crate) const fn params(&self) -> &Arc<RustortionParams> {
@@ -746,13 +764,13 @@ impl ParamBackend for PluginBackend {
     }
 
     fn rescan_nam_models(&self) -> Result<usize, String> {
-        crate::load_nam_models(&crate::user_nam_dir())
+        self.note_nam_rescan(crate::load_nam_models(&crate::user_nam_dir()))
     }
 
-    // The folder is first read on activation: until then an empty registry is not an
-    // empty folder.
+    // The folder is first read on activation, or by a rescan from this editor: until then
+    // an empty registry is not an empty folder.
     fn nam_catalog(&self) -> NamCatalog {
-        nam_catalog_given(crate::nam_scanned())
+        nam_catalog_given(self.nam_folder_read())
     }
 
     fn ir_dir(&self) -> Option<std::path::PathBuf> {
@@ -814,9 +832,14 @@ impl Drop for PluginBackend {
 }
 
 /// The catalog state for a user folder that was `scanned` (or not), counting the registry.
-/// A rescan before the first activation lists models without setting the flag: listed wins.
+/// Another editor's rescan lists models without this one knowing of a scan: listed wins.
 pub fn nam_catalog_given(scanned: bool) -> NamCatalog {
     let listed = rustortion_core::nam::registry::available_names().len();
+    catalog_of(scanned, listed)
+}
+
+/// [`nam_catalog_given`] for a registry holding `listed` models.
+const fn catalog_of(scanned: bool, listed: usize) -> NamCatalog {
     NamCatalog::of(scanned || listed > 0, listed)
 }
 
@@ -920,6 +943,34 @@ mod tests {
         let loader = Arc::new(IrLoader::new(dir.path(), rate).unwrap());
         *shared.ir_loader.lock().unwrap() = Some(loader.clone());
         loader
+    }
+
+    /// NAM-EMPTY-b (#404 M1): a Rescan Models pressed before the first activation that finds
+    /// nothing leaves `NotScanned`, so the how-to block can show. The scan itself is not run
+    /// here: it would read this machine's models folder into the process-wide registry.
+    #[test]
+    fn a_rescan_that_read_the_folder_counts_as_a_scan_for_this_editor_only() {
+        let shared = Arc::new(SharedState::default());
+        let backend = backend_over(&shared);
+        // No test sets the process's flag (only the ignored bench does).
+        let activated = crate::nam_scanned();
+        assert_eq!(backend.nam_folder_read(), activated);
+        assert_eq!(catalog_of(false, 0), NamCatalog::NotScanned);
+
+        // A rescan that failed read nothing.
+        let failed = backend.note_nam_rescan(Err("no folder".to_owned()));
+        assert_eq!(failed, Err("no folder".to_owned()));
+        assert_eq!(backend.nam_folder_read(), activated);
+
+        assert_eq!(backend.note_nam_rescan(Ok(0)), Ok(0));
+        assert!(backend.nam_folder_read());
+        assert_eq!(catalog_of(backend.nam_folder_read(), 0), NamCatalog::Empty);
+        // The editor's own read counts the process-wide registry, which another test may
+        // fill: `Empty` or `Listed`, never `NotScanned`.
+        assert_ne!(backend.nam_catalog(), NamCatalog::NotScanned);
+        // The process's flag is activation's: the first activation must still scan.
+        assert_eq!(crate::nam_scanned(), activated);
+        assert_eq!(backend_over(&shared).nam_folder_read(), activated);
     }
 
     #[test]
