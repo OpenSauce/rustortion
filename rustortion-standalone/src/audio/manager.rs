@@ -306,9 +306,9 @@ impl Manager {
                 Ok(count)
             }
             Err(e) => {
-                error!("Failed to rescan NAM directory '{dir}': {e}");
-                // The bare cause: the status line already says what failed.
-                Err(e.to_string())
+                error!("Failed to rescan NAM directory '{dir}': {e:#}");
+                // The root cause alone: the status line already says what failed.
+                Err(e.root_cause().to_string())
             }
         }
     }

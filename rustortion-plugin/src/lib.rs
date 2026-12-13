@@ -68,7 +68,8 @@ fn is_scanned(scanned: &Mutex<bool>) -> bool {
 
 /// Parse every `.nam` in `dir` into the global registry; the body of an explicit rescan.
 pub(crate) fn load_nam_models(dir: &Path) -> Result<usize, String> {
-    let loader = rustortion_core::nam::NamLoader::new(dir).map_err(|e| e.to_string())?;
+    let loader =
+        rustortion_core::nam::NamLoader::new(dir).map_err(|e| e.root_cause().to_string())?;
     rustortion_core::nam::registry::init_from_loader(&loader);
     Ok(loader.available_names().len())
 }

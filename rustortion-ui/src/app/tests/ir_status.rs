@@ -397,6 +397,26 @@ fn a_failed_models_rescan_says_why() {
     );
 }
 
+/// A failure line is sticky; the rescan that then works must not leave it standing.
+#[test]
+fn a_rescan_that_works_takes_its_failure_line_down() {
+    let mut app = plain_app();
+    app.backend.models_rescan_gives(Err("x"));
+    rescan_models(&mut app);
+    app.backend.models_rescan_gives(Ok(7));
+    rescan_models(&mut app);
+    assert_eq!(
+        line(&app),
+        Some((StatusKind::Info, "Found 7 models".to_owned()))
+    );
+
+    app.backend.models_rescan_gives(Err("x"));
+    rescan_models(&mut app);
+    app.backend.models_rescan_gives(Ok(0));
+    rescan_models(&mut app);
+    assert_eq!(line(&app), None);
+}
+
 #[test]
 fn an_ir_rescan_says_how_many_it_found() {
     let mut app = plain_app();

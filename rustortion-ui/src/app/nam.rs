@@ -49,6 +49,7 @@ impl<B: ParamBackend> SharedApp<B> {
                     Err(e) => log::error!("Failed to rescan NAM models: {e}"),
                 }
                 self.report_rescan(
+                    "nam_rescan",
                     &result,
                     tr!(status_models_found),
                     tr!(status_models_rescan_failed),
@@ -95,6 +96,7 @@ impl<B: ParamBackend> SharedApp<B> {
             Err(e) => log::error!("Failed to rescan IR folder: {e}"),
         }
         self.report_rescan(
+            "ir_rescan",
             &result,
             tr!(status_irs_found),
             tr!(status_irs_rescan_failed),
@@ -103,13 +105,26 @@ impl<B: ParamBackend> SharedApp<B> {
 
     /// What a rescan says in the status slot (N-3): the count it found, or why it failed.
     /// Finding nothing says nothing.
-    fn report_rescan(&mut self, result: &Result<usize, String>, found: &str, failed: &str) {
-        let (kind, line) = match result {
-            Ok(0) => return,
-            Ok(count) => (StatusKind::Info, fill(found, &[&count.to_string()])),
-            Err(e) => (StatusKind::Error, fill(failed, &[e])),
-        };
-        self.status.report(kind, line, None);
+    /// `key` ties a failure line to its rescan, so the retry that works takes it down.
+    fn report_rescan(
+        &mut self,
+        key: &'static str,
+        result: &Result<usize, String>,
+        found: &str,
+        failed: &str,
+    ) {
+        self.status.withdraw(key);
+        match result {
+            Ok(0) => {}
+            Ok(count) => {
+                let line = fill(found, &[&count.to_string()]);
+                self.status.report(StatusKind::Info, line, None);
+            }
+            Err(e) => {
+                self.status
+                    .report_as(key, StatusKind::Error, fill(failed, &[e]), None);
+            }
+        }
     }
 
     /// Load `key` into the selected NAM stage, or add a NAM stage holding it.
