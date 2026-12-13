@@ -2,10 +2,12 @@ use super::SharedApp;
 use crate::backend::ParamBackend;
 use crate::components::ir_cabinet_control::IrStatus;
 use crate::components::nam_browser::{self, ListMode, selection::ChainEdit};
-use crate::components::status_slot::HintKey;
+use crate::components::status_slot::{HintKey, StatusKind};
+use crate::i18n::fill;
 use crate::messages::{Message, NamTabMessage, StatusMessage};
 use crate::stages::{NamMessage, StageCategory, StageConfig, StageMessage, StageType};
 use crate::tabs::Tab;
+use crate::tr;
 use rustortion_core::amp::chain::DEFAULT_CHAIN_CAPACITY;
 use rustortion_core::amp::stages::nam::NamConfig;
 
@@ -32,7 +34,8 @@ impl<B: ParamBackend> SharedApp<B> {
             NamTabMessage::Rescan => {
                 // The browser reads the registry live each frame, so only the
                 // already-built stages need refreshing.
-                match self.backend.rescan_nam_models() {
+                let result = self.backend.rescan_nam_models();
+                match &result {
                     Ok(count) => {
                         log::info!("Rescanned NAM models: {count} found");
                         // Built NamStages own their model: rebuild them so an
@@ -45,6 +48,11 @@ impl<B: ParamBackend> SharedApp<B> {
                     }
                     Err(e) => log::error!("Failed to rescan NAM models: {e}"),
                 }
+                self.report_rescan(
+                    &result,
+                    tr!(status_models_found),
+                    tr!(status_models_rescan_failed),
+                );
             }
             NamTabMessage::OpenFolder => {
                 if let Some(dir) = self.backend.nam_models_dir() {
@@ -67,7 +75,8 @@ impl<B: ParamBackend> SharedApp<B> {
     /// Rescan the IR folder and re-fetch the list (N-1). The selection stays as it is.
     fn rescan_irs(&mut self) {
         let before = self.ir_cabinet_control.ir_status();
-        match self.backend.rescan_irs() {
+        let result = self.backend.rescan_irs();
+        match &result {
             Ok(count) => {
                 log::info!("Rescanned IR folder: {count} found");
                 // The flag before the list, as every fetch reads them (C-10).
@@ -85,6 +94,22 @@ impl<B: ParamBackend> SharedApp<B> {
             }
             Err(e) => log::error!("Failed to rescan IR folder: {e}"),
         }
+        self.report_rescan(
+            &result,
+            tr!(status_irs_found),
+            tr!(status_irs_rescan_failed),
+        );
+    }
+
+    /// What a rescan says in the status slot (N-3): the count it found, or why it failed.
+    /// Finding nothing says nothing.
+    fn report_rescan(&mut self, result: &Result<usize, String>, found: &str, failed: &str) {
+        let (kind, line) = match result {
+            Ok(0) => return,
+            Ok(count) => (StatusKind::Info, fill(found, &[&count.to_string()])),
+            Err(e) => (StatusKind::Error, fill(failed, &[e])),
+        };
+        self.status.report(kind, line, None);
     }
 
     /// Load `key` into the selected NAM stage, or add a NAM stage holding it.
