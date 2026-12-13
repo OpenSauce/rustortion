@@ -444,6 +444,13 @@ fn the_first_models_clear_the_models_filter_and_only_it() {
     rescan_models(&mut app);
     assert_eq!(app.nam_view_context().catalog, NamCatalog::Listed);
     assert_eq!(filters(&mut app), (String::new(), "v30".to_owned()));
+
+    // The plugin before its first scan: the same, the list was not there either.
+    let mut app = app_with_filters(NamCatalog::NotScanned);
+    app.backend.models_rescan_gives(Ok(3));
+    rescan_models(&mut app);
+    assert_eq!(app.nam_view_context().catalog, NamCatalog::Listed);
+    assert_eq!(filters(&mut app), (String::new(), "v30".to_owned()));
 }
 
 #[test]

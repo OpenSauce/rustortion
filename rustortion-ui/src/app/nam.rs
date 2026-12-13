@@ -52,8 +52,10 @@ impl<B: ParamBackend> SharedApp<B> {
                     }
                     Err(e) => log::error!("Failed to rescan NAM models: {e}"),
                 }
-                // The first models: text typed over the how-to block must not blank their list.
-                if before == NamCatalog::Empty && self.backend.nam_catalog() == NamCatalog::Listed {
+                // The first models (after none, or before the plugin's first scan): text typed
+                // while there was no list must not blank it.
+                if before != NamCatalog::Listed && self.backend.nam_catalog() == NamCatalog::Listed
+                {
                     self.nam_browser.clear_models_filter();
                 }
                 self.report_rescan(
