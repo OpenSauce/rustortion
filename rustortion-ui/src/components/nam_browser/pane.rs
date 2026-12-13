@@ -1,4 +1,5 @@
-//! The NAM tab's right pane: the selected NAM stage, drawn as a stage (rail + band, N-6 to N-9).
+//! The NAM tab's right pane: the selected NAM stage, drawn as a stage (rail + band, N-6 to N-9),
+//! and under it the rig's Cabinet IR unit (RL-4 CB).
 
 use iced::widget::text::{LineHeight, Span, Style as TextStyle, Wrapping};
 use iced::widget::{
@@ -10,24 +11,27 @@ use iced::{Alignment, Element, Font, Length, Padding};
 use rustortion_core::amp::stages::nam::{NamConfig, normalization_offset_db};
 use rustortion_core::nam::{ModelInfo, registry};
 
+use super::cab::{cab_claim, line_words};
 use super::look::{Look, text_body};
-use super::selection::{PaneState, nam_stage_indices};
+use super::selection::{PaneState, cab_stage, nam_stage_indices};
 use super::status::{self, NamStatus, RateFix};
 use super::tree::leaf_label;
 use super::view::{LINE_HEIGHT, NamViewContext, format_khz};
+use crate::components::ir_cabinet_control::{IrCabinetControl, IrChoice, IrStatus, gain_spec};
 use crate::components::minimap::{BlockState, block_color, block_state, shown_label};
 use crate::components::status_slot::HintKey;
 use crate::components::widgets::common::{
-    SliderSpec, TEXT_BUTTON_PADDING, hint, nam_pane_header, tip,
+    HEADER_LEAD, SliderSpec, TEXT_BUTTON_PADDING, hint, locked_pick, nam_pane_header, power_button,
+    styled_pick_list, tip,
 };
 use crate::font::HEAD_FONT;
-use crate::i18n::fill;
+use crate::i18n::{fill, translations};
 use crate::messages::{Message, NamTabMessage};
 use crate::stages::nam::{INPUT_GAIN, MIX, OUTPUT_GAIN};
 use crate::stages::{NamMessage, StageConfig, StageMessage, stage_type_label};
 use crate::theme::{
     self, BODY_INSET, HAIRLINE, HEADER_HEIGHT, PANE_LABEL_COLUMN, Palette, RAIL_GAP, RAIL_WIDTH,
-    ROW_GAP, ROW_HEIGHT, SLIDER_HEIGHT, SPACE_L, SPACE_M, SPACE_S, SPACE_XS, SPACE_XXS,
+    ROW_GAP, ROW_HEIGHT, SLIDER_HEIGHT, SPACE_L, SPACE_M, SPACE_S, SPACE_XS, SPACE_XXS, STAGE_GAP,
     TAB_UNDERLINE, TARGET_CELL, TYPE_BODY, TYPE_HEAD, TYPE_META, TYPE_TITLE, VALUE_COLUMN,
 };
 use crate::tr;
@@ -58,8 +62,8 @@ pub const ADD_HINT: &str = "nam_add_stage";
 /// A word's line: whole pixels, so the bypassed strike lands on one pixel row (SW-3).
 const WORD_LINE: f32 = 16.0;
 
-/// The switcher row, always drawn, over one scrollable holding the stage (PN-2): the row and
-/// `+ NAM` never scroll away.
+/// The switcher row, always drawn, over one scrollable holding the stage and the Cabinet IR
+/// unit (PN-2): the row and `+ NAM` never scroll away.
 pub(super) fn stage_pane<'a>(ctx: &NamViewContext<'a>, pane: &PaneState) -> Element<'a, Message> {
     let selected = match pane {
         PaneState::NoStage => None,
@@ -67,7 +71,9 @@ pub(super) fn stage_pane<'a>(ctx: &NamViewContext<'a>, pane: &PaneState) -> Elem
         | PaneState::Loaded { idx, .. }
         | PaneState::Missing { idx, .. } => Some(*idx),
     };
-    let body = stage_unit(ctx, pane).unwrap_or_else(|| no_stage_message(ctx.chain_full));
+    let stage = stage_unit(ctx, pane).unwrap_or_else(|| no_stage_message(ctx));
+    // The cabinet is the rig's, not a stage's: always drawn, under either (CB-1).
+    let body = column![stage, cab_unit(ctx, selected)].spacing(STAGE_GAP);
     column![
         switcher(ctx, selected),
         scrollable(body)
@@ -134,8 +140,6 @@ fn stage_unit<'a>(ctx: &NamViewContext<'a>, pane: &PaneState) -> Option<Element<
             .wrapping(Wrapping::WordOrGlyph),
         BODY_INSET,
     ));
-    // RL-4c moves this into the Cabinet IR unit (NU-3).
-    groups.push(cab_line(info.as_deref(), ctx.ir_bypassed, look));
     groups.push(gain_sliders(idx, cfg, look));
     groups.push(normalize_row(
         idx,
@@ -318,107 +322,27 @@ fn inset<'a>(content: impl Into<Element<'a, Message>>, right: f32) -> Element<'a
         .into()
 }
 
-/// What the model says about its cab, set against the live IR state, and whether the
-/// pairing is one of the two that need attention (two cabs, or none).
-fn cab_status(info: Option<&ModelInfo>, ir_bypassed: bool) -> (String, bool) {
-    // `gear_type` is never displayed — only the conclusion drawn from it and the live IR
-    // state. Always shown: hiding it when the model says nothing leaves the IR state a mystery.
-    match info.map(|info| (info.includes_cab, info.cab_from_name)) {
-        Some((Some(true), from_name)) => {
-            // A name-derived conclusion is a guess; don't present it as fact.
-            let source = if from_name {
-                format!(" ({})", tr!(nam_cab_from_name))
-            } else {
-                String::new()
-            };
-            let cab = format!("{}{source}", tr!(nam_cab_included));
-            if ir_bypassed {
-                (format!("{cab} · {}", tr!(nam_cab_ir_bypassed)), false)
-            } else {
-                (format!("{cab} · {}", tr!(nam_cab_ir_conflict)), true)
-            }
-        }
-        Some((Some(false), _)) => {
-            let cab = tr!(nam_cab_not_included);
-            if ir_bypassed {
-                (format!("{cab} · {}", tr!(nam_ir_recommended)), true)
-            } else {
-                (format!("{cab} · {}", tr!(nam_ir_active)), false)
-            }
-        }
-        // Nothing known about the model: report the IR state without judging it.
-        Some((None, _)) | None => (
-            if ir_bypassed {
-                tr!(nam_cab_ir_bypassed).to_owned()
-            } else {
-                tr!(nam_ir_active).to_owned()
-            },
-            false,
-        ),
-    }
-}
-
-/// The cab line, with the one button that toggles the IR at the value edge. It may wrap to
-/// two lines; the button stays on the first (N-9).
-fn cab_line<'a>(info: Option<&ModelInfo>, ir_bypassed: bool, look: Look) -> Element<'a, Message> {
-    let (cab_text, needs_attention) = cab_status(info, ir_bypassed);
-    let line = row![
-        tip(
-            container(
-                text(cab_text)
-                    .style(look.text(if needs_attention {
-                        theme::text_warning
-                    } else {
-                        theme::text_meta
-                    }))
-                    .wrapping(Wrapping::WordOrGlyph)
-            )
-            .width(Length::Fill)
-            .padding([TEXT_BUTTON_PADDING[0], 0.0]),
-            tr!(nam_cab_line_tip),
-            tooltip::Position::Bottom,
-        ),
-        // The IR bypass is never changed automatically; this button is the only NAM control
-        // that touches it, so the write is always a real user gesture — which is what a
-        // plugin host records as automation.
-        tip(
-            button(text(if ir_bypassed {
-                tr!(nam_enable_ir)
-            } else {
-                tr!(nam_bypass_ir)
-            }))
-            .padding(TEXT_BUTTON_PADDING)
-            .style(look.widget(theme::text_button))
-            .on_press(Message::IrBypassed(!ir_bypassed)),
-            tr!(nam_ir_button_tip),
-            tooltip::Position::Bottom,
-        ),
-    ]
-    .spacing(SPACE_M)
-    .align_y(Alignment::Start);
-    inset(line, BODY_INSET - TEXT_BUTTON_PADDING[1])
-}
-
 /// `label` | slider | value on the pane's 96 px label column (N-7). Only the label carries
-/// `label_tip`, so the tooltip never covers a slider being dragged. Ctrl/Cmd-click resets
-/// to `spec.default`.
+/// `label_tip`, if any, so the tooltip never covers a slider being dragged. Ctrl/Cmd-click
+/// resets to `spec.default`.
 fn pane_slider<'a>(
-    (label, label_tip): (&'a str, &'a str),
+    (label, label_tip): (&'a str, Option<&'a str>),
     spec: SliderSpec,
     value: f32,
     on_change: impl Fn(f32) -> Message + 'a,
     shown: String,
     look: Look,
 ) -> Element<'a, Message> {
+    let label = text(label.trim_end_matches([':', '：']))
+        .width(PANE_LABEL_COLUMN)
+        .wrapping(Wrapping::None)
+        .style(look.text(theme::text_label));
+    let label: Element<'a, Message> = match label_tip {
+        Some(label_tip) => tip(label, label_tip, tooltip::Position::Top),
+        None => label.into(),
+    };
     row![
-        tip(
-            text(label.trim_end_matches([':', '：']))
-                .width(PANE_LABEL_COLUMN)
-                .wrapping(Wrapping::None)
-                .style(look.text(theme::text_label)),
-            label_tip,
-            tooltip::Position::Top,
-        ),
+        label,
         slider(spec.range(), value, on_change)
             .width(Length::Fill)
             .height(SLIDER_HEIGHT)
@@ -442,7 +366,7 @@ fn gain_sliders<'a>(idx: usize, cfg: &NamConfig, look: Look) -> Element<'a, Mess
     inset(
         column![
             pane_slider(
-                (tr!(nam_input_gain), tr!(nam_input_gain_tip)),
+                (tr!(nam_input_gain), Some(tr!(nam_input_gain_tip))),
                 INPUT_GAIN,
                 cfg.input_gain_db,
                 move |v| nam(NamMessage::InputGainChanged(v)),
@@ -450,7 +374,7 @@ fn gain_sliders<'a>(idx: usize, cfg: &NamConfig, look: Look) -> Element<'a, Mess
                 look,
             ),
             pane_slider(
-                (tr!(nam_output_gain), tr!(nam_output_gain_tip)),
+                (tr!(nam_output_gain), Some(tr!(nam_output_gain_tip))),
                 OUTPUT_GAIN,
                 cfg.output_gain_db,
                 move |v| nam(NamMessage::OutputGainChanged(v)),
@@ -458,7 +382,7 @@ fn gain_sliders<'a>(idx: usize, cfg: &NamConfig, look: Look) -> Element<'a, Mess
                 look,
             ),
             pane_slider(
-                (tr!(nam_mix), tr!(nam_mix_tip)),
+                (tr!(nam_mix), Some(tr!(nam_mix_tip))),
                 MIX,
                 cfg.mix,
                 move |v| nam(NamMessage::MixChanged(v)),
@@ -688,24 +612,176 @@ fn no_stage_hint(chain_full: bool) -> &'static str {
     }
 }
 
-fn no_stage_message<'a>(chain_full: bool) -> Element<'a, Message> {
-    container(
-        column![
-            text(tr!(nam_no_model_loaded))
-                .size(theme::TYPE_HEAD)
-                .font(HEAD_FONT)
-                .style(theme::text_title),
-            text(no_stage_hint(chain_full))
-                .style(theme::text_meta)
-                .align_x(Alignment::Center),
-        ]
-        .spacing(SPACE_XXS)
-        .align_x(Alignment::Center),
+/// `It will go after: <stage name> <n>` (NU-9): the stage before `insert_at`, where a clicked
+/// model's stage lands. `None` when the chain is full or nothing comes before it.
+fn goes_after(stages: &[StageConfig], insert_at: usize, chain_full: bool) -> Option<String> {
+    if chain_full {
+        return None;
+    }
+    let before = insert_at.checked_sub(1)?;
+    let stage = stages.get(before)?;
+    let lead = tr!(nam_goes_after);
+    // ZH ends in a full-width colon, which carries its own space.
+    let gap = if lead.ends_with('：') { "" } else { " " };
+    Some(format!(
+        "{lead}{gap}{} {}",
+        stage_type_label(&stage.stage_type()),
+        before + 1
+    ))
+}
+
+fn no_stage_message<'a>(ctx: &NamViewContext<'a>) -> Element<'a, Message> {
+    let after = goes_after(ctx.stages, ctx.nam_insert_at, ctx.chain_full).map(|line| {
+        text(line)
+            .size(TYPE_META)
+            .style(theme::text_meta)
+            .align_x(Alignment::Center)
+    });
+    let mut lines = column![
+        text(tr!(nam_no_model_loaded))
+            .size(theme::TYPE_HEAD)
+            .font(HEAD_FONT)
+            .style(theme::text_title),
+        text(no_stage_hint(ctx.chain_full))
+            .style(theme::text_meta)
+            .align_x(Alignment::Center),
+    ]
+    .spacing(SPACE_XXS)
+    .align_x(Alignment::Center);
+    if let Some(after) = after {
+        lines = lines.push(after);
+    }
+    container(lines)
+        // In the scrollable: a fixed band, not centred on a height the scrollable cannot give.
+        .center_x(Length::Fill)
+        .padding([NO_STAGE_PAD_Y, 0.0])
+        .into()
+}
+
+/// The unit's first line and whether it warns; `None` with no cab's stage, a model the
+/// registry lacks, or a file that says nothing.
+fn cab_line(ctx: &NamViewContext<'_>, selected: Option<usize>) -> Option<(String, bool)> {
+    let at = cab_stage(ctx.stages)?;
+    let StageConfig::Nam(cfg) = ctx.stages.get(at)? else {
+        return None;
+    };
+    let info = registry::info(cfg.model_name.as_deref()?)?;
+    let claim = cab_claim(
+        info.includes_cab,
+        info.cab_from_name,
+        ctx.cabinet.is_bypassed(),
+        ctx.cabinet.ir_status(),
+    )?;
+    Some((
+        line_words(translations(), claim, at, selected),
+        claim.warns(),
+    ))
+}
+
+/// `[⏻] Cabinet IR [BYPASSED]` on the NAM unit's header columns, with no ↑ ↓ × (CB-2).
+fn cab_header<'a>(cab: &IrCabinetControl, look: Look) -> Element<'a, Message> {
+    let bypassed = cab.is_bypassed();
+    let title = text(tr!(cabinet_ir))
+        .size(TYPE_HEAD)
+        .font(HEAD_FONT)
+        .style(look.text(theme::text_title))
+        .wrapping(Wrapping::None);
+    let tag = bypassed_tag(bypassed).map(|tag| {
+        text(tag)
+            .size(TYPE_META)
+            .style(theme::text_meta)
+            .wrapping(Wrapping::None)
+    });
+    let cells = row![
+        power_button(bypassed, cab.power_message(), cab.power_tip()),
+        Space::new().width(SPACE_S),
+        row![title, tag].spacing(SPACE_M).align_y(Alignment::Center),
+    ]
+    .align_y(Alignment::Center);
+    container(cells)
+        .padding(Padding {
+            left: HEADER_LEAD - RAIL_WIDTH,
+            ..Padding::ZERO
+        })
+        .width(Length::Fill)
+        .height(HEADER_HEIGHT)
+        .align_y(Alignment::Center)
+        .style(theme::band_on_rail)
+        .into()
+}
+
+/// The IR pick list across the body (CB-5, CB-6): a missing IR's name in the warning colour,
+/// the locked look-alike with no IR files at all.
+fn ir_pick<'a>(cab: &IrCabinetControl, look: Look) -> Element<'a, Message> {
+    if cab.available_irs().is_empty() {
+        return locked_pick(tr!(ir_empty_hint), Length::Fill);
+    }
+    let missing = cab.ir_status() == IrStatus::Missing;
+    styled_pick_list(cab.ir_choices(), cab.selected_choice(), IrChoice::message)
+        .placeholder(tr!(ir_choose))
+        .width(Length::Fill)
+        .style(move |theme: &iced::Theme, status| {
+            let theme = look.of(theme);
+            let mut style = theme::pick_list(theme, status);
+            if missing {
+                style.text_color = Palette::of(theme).warning;
+            }
+            style
+        })
+        .into()
+}
+
+/// The Cabinet IR unit (CB-1…CB-7): its rail, title and dim follow the IR switch only, and
+/// the claim line is never dimmed (CM-6). `selected` is the pane's NAM stage, if any.
+fn cab_unit<'a>(ctx: &NamViewContext<'a>, selected: Option<usize>) -> Element<'a, Message> {
+    let cab = ctx.cabinet;
+    let look = Look::new(cab.is_bypassed());
+    let line = cab_line(ctx, selected).map(|(words, warns)| {
+        tip(
+            text(words)
+                .size(TYPE_BODY)
+                .style(if warns {
+                    theme::text_warning
+                } else {
+                    theme::text_meta
+                })
+                .wrapping(Wrapping::WordOrGlyph),
+            tr!(hint_cab_claim),
+            tooltip::Position::Bottom,
+        )
+    });
+    let gain_db = cab.gain_db();
+    let level = pane_slider(
+        (tr!(level), None),
+        gain_spec(),
+        gain_db,
+        IrCabinetControl::gain_message,
+        format!("{gain_db:+.1} dB"),
+        look,
+    );
+    // Pushed one by one: an absent line must not leave its 6 px gap behind.
+    let mut rows = column![].spacing(SPACE_S);
+    if let Some(line) = line {
+        rows = rows.push(line);
+    }
+    rows = rows.push(ir_pick(cab, look)).push(level);
+    if let Some(note) = cab.missing_note() {
+        rows = rows.push(
+            text(note)
+                .size(TYPE_META)
+                .style(look.text(theme::text_warning))
+                .wrapping(Wrapping::WordOrGlyph),
+        );
+    }
+    let body = container(inset(rows, BODY_INSET)).padding(Padding {
+        top: BODY_TOP,
+        left: RAIL_GAP,
+        ..Padding::ZERO
+    });
+    with_rail(
+        cab.is_bypassed(),
+        column![cab_header(cab, look), body].width(Length::Fill),
     )
-    // In the scrollable: a fixed band, not centred on a height the scrollable cannot give.
-    .center_x(Length::Fill)
-    .padding([NO_STAGE_PAD_Y, 0.0])
-    .into()
 }
 
 /// A switcher word, `NAM <n>` with `!` when the stage cannot run, and how it is drawn: the
@@ -873,20 +949,11 @@ fn switcher<'a>(ctx: &NamViewContext<'a>, selected: Option<usize>) -> Element<'a
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::components::widgets::common::HEADER_LEAD;
     use crate::stages::StageType;
     use crate::theme::{ICON_CELL, REMOVE_GAP};
 
     fn english() {
         crate::i18n::set_language(crate::i18n::Language::English);
-    }
-
-    fn info(includes_cab: Option<bool>, cab_from_name: bool) -> ModelInfo {
-        ModelInfo {
-            includes_cab,
-            cab_from_name,
-            ..ModelInfo::default()
-        }
     }
 
     #[test]
@@ -913,9 +980,8 @@ mod tests {
     }
 
     #[test]
-    fn the_cab_word_and_open_settings_end_on_the_value_edge() {
-        // N-7, RM-1: `Bypass IR` and `Open Settings` end on 773 at 800; their padding
-        // overhangs into the inset.
+    fn open_settings_ends_on_the_value_edge() {
+        // RM-1: `Open Settings` ends on 773 at 800; its padding overhangs into the inset.
         let word_end = 780.0 - (BODY_INSET - TEXT_BUTTON_PADDING[1]) - TEXT_BUTTON_PADDING[1];
         assert!((word_end - 773.0).abs() < f32::EPSILON);
     }
@@ -1061,33 +1127,26 @@ mod tests {
     }
 
     #[test]
-    fn cab_status_flags_two_cabs_and_no_cab() {
+    fn the_no_stage_block_names_the_stage_a_click_goes_after() {
+        // NU-9 (nam-none-800x600.png: `It will go after: Level 7`): the stage before the
+        // insert place, counted as the chain counts it; no line on a full or empty chain.
         english();
+        let chain = [
+            of(StageType::NoiseGate, false),
+            of(StageType::Level, false),
+            of(StageType::Delay, false),
+        ];
         assert_eq!(
-            cab_status(Some(&info(Some(true), true)), false),
-            (
-                "Cab included (from name) · IR also active: two cabs in series".to_owned(),
-                true
-            )
+            goes_after(&chain, 2, false).as_deref(),
+            Some("It will go after: Level 2")
         );
         assert_eq!(
-            cab_status(Some(&info(Some(true), false)), true),
-            ("Cab included · IR bypassed".to_owned(), false)
+            goes_after(&chain, 3, false).as_deref(),
+            Some("It will go after: Delay 3")
         );
-        assert_eq!(
-            cab_status(Some(&info(Some(false), false)), false),
-            ("No cab · IR active".to_owned(), false)
-        );
-        assert_eq!(
-            cab_status(Some(&info(Some(false), false)), true),
-            ("No cab · IR recommended".to_owned(), true)
-        );
-        // A missing model, or one that says nothing: the IR state, unjudged.
-        assert_eq!(cab_status(None, false), ("IR active".to_owned(), false));
-        assert_eq!(
-            cab_status(Some(&info(None, false)), true),
-            ("IR bypassed".to_owned(), false)
-        );
+        assert_eq!(goes_after(&chain, 0, false), None, "nothing before it");
+        assert_eq!(goes_after(&[], 0, false), None, "an empty chain");
+        assert_eq!(goes_after(&chain, 2, true), None, "chain full");
     }
 
     #[test]

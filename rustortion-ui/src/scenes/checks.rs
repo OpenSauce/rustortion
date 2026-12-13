@@ -1695,9 +1695,10 @@ fn nam_tab_sent(sent: &[Message]) -> Vec<String> {
 #[test]
 fn the_switcher_and_plus_nam_stay_put_while_the_stage_scrolls() {
     // PN-2: the switcher row (126–150) is outside the scrollable; a short window makes the
-    // rate notice's unit scroll under it.
+    // rate notice's unit scroll under it. 460 high: scrolled to the end, Normalize's tick is
+    // inside the viewport (tiny-skia draws it unclipped, so just above it would land on the row).
     let mut scene = by_id("standalone-nam-rate-800x600").expect("scene");
-    scene.size = Size::new(800.0, 420.0);
+    scene.size = Size::new(800.0, 460.0);
     let top = render(&scene).expect("render");
     scene.scrolled_to_end = Some(crate::components::nam_browser::STAGE_SCROLL_ID);
     let end = render(&scene).expect("render");

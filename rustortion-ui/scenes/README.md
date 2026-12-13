@@ -30,6 +30,17 @@ lines), and the rate notice's fix sentence with `Open Settings` (`standalone-nam
 the plugin's wording without it (`plugin-nam-rate-900x700`). `SceneBackend` is fixed at 48 kHz and 1×,
 so the oversampling and both-settings sentences are covered by unit tests only. `zh_cn()` adds
 `standalone-nam-rate-zh-800x600`.
+Under the NAM stage unit (or the no-stage block) every NAM scene draws the Cabinet IR unit (RL-4 CB):
+⏻, the IR pick list (names without `.wav`) and Level, and as its first line what the file of the cab's
+stage's model claims (nam-cab-mem CM-7 rows 6–11; the scene chain's Crunch Plexi says no cab, so
+`The file says: no cab`). `standalone-nam-cab-*-800x600` are its states: `two` (a cab-included model
+with the IR on, the line warning; the 44.1 kHz fixture, so the pane is scrolled to its end), `bypassed`
+(the IR off under a no-cab model: grey rail, `BYPASSED`, the line warning at full contrast), `noir` (no
+IR chosen: the placeholder, `CAB!`), `missing` (the name in the warning colour, the note under Level),
+`nofiles` (the locked `No IRs found.`) and `other-stage` (two NAM stages, the first selected, the line
+led by `NAM 6 · `). `zh_cn()` adds `standalone-nam-cab-bypassed-zh-800x600`. With no NAM stage the
+block's third line names the stage a clicked model goes after (NU-9). On the NAM tab the chain's `CAB`
+is bright with the selected NAM word (CH-1).
 Every NAM scene's list carries the `Models | IRs` switch right of the filter (RL-4 LS-1).
 `standalone-nam-irs-{rail-,}800x600` are the list in IRs mode in Rail and the default theme (Sauce Dark),
 the `.wav` IR picked from it (its row marked, its folders open, `6 IRs`); `standalone-nam-irs-filtered-800x600` has
@@ -111,7 +122,7 @@ the chain's words, `CAB › OUT`, all words. `standalone-signal-row-rail-800x600
 chain shifted +2 (`Pitch +2` leads it) so the chain line wraps to three lines and grows upward (SG-15);
 it has bypassed stages and a NAM stage whose model is not in the registry (warning colour and "!").
 `standalone-chain-empty-800x600` has no stages (`IN › HP/LP › CAB › OUT`, SG-16). The two-NAM scene
-(`standalone-nam-two-stages-800x600`) shows only the focused NAM stage's word bright (SG-12).
+(`standalone-nam-two-stages-800x600`) shows only the focused NAM stage's word and `CAB` bright (SG-12, CH-1).
 `standalone-bar-update-hint-rail-800x600` is a factory preset as loaded from the shared library: `Update` and
 `Revert` off, the pointer's hint on `Update` in the slot (TB-5). `standalone-cabinet-missing-800x600` is
 CABINET with the presets naming an IR the list lacks: the picker shows the name, the line under Level reads

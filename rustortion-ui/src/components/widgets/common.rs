@@ -407,7 +407,7 @@ fn bypass_button<'a>(idx: usize, bypassed: bool) -> Element<'a, Message> {
 }
 
 /// ⏻ in a 22 px cell: the accent while on, the meta colour when bypassed.
-fn power_button(bypassed: bool, message: Message, label: &str) -> Element<'_, Message> {
+pub fn power_button(bypassed: bool, message: Message, label: &str) -> Element<'_, Message> {
     let style = if bypassed {
         theme::bypass_off_button
     } else {
@@ -881,7 +881,7 @@ where
 
 /// A [`styled_pick_list`] that takes no input, drawn by hand (F-5: `pick_list` has no
 /// disabled state): the same box, `label` and the handle in the disabled colour.
-pub fn locked_pick<'a>(label: &str, width: f32) -> Element<'a, Message> {
+pub fn locked_pick<'a>(label: &str, width: impl Into<Length>) -> Element<'a, Message> {
     container(
         row![
             text(label.to_owned())

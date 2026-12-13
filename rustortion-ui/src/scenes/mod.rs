@@ -591,6 +591,68 @@ pub fn all() -> Vec<Scene> {
             },
         )
         .with_theme(ColorTheme::Rail),
+        // RL-4 CB, nam-cab-mem CM-7: the Cabinet IR unit under the NAM stage unit and its
+        // claim line. Row 6: a cab-included model with the IR on (the 44.1 kHz fixture, so the
+        // pane is scrolled past the rate notice).
+        Scene::new(
+            "standalone-nam-cab-two-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || {
+                vec![
+                    Message::TabSelected(Tab::Nam),
+                    Message::Nam(NamTabMessage::ModelClicked(SCENE_RATE_MODEL.into())),
+                ]
+            },
+        )
+        .scrolled_to_end(nam_browser::STAGE_SCROLL_ID),
+        // Row 8: a no-cab model with the IR switched off; the line keeps its contrast (CM-6).
+        Scene::new(
+            "standalone-nam-cab-bypassed-800x600",
+            Standalone,
+            (800.0, 600.0),
+            cab_bypassed,
+        ),
+        // CB-6: no IR chosen, the pick list on its placeholder (row 8 again, `CAB!`).
+        Scene::new(
+            "standalone-nam-cab-noir-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || tab(Tab::Nam),
+        )
+        .with_prepare(|app| app.ir_cabinet_control.set_selected_ir(None)),
+        // CB-6, CB-7: the preset's IR is not in the list: its name warns, the note under Level.
+        Scene::new(
+            "standalone-nam-cab-missing-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || tab(Tab::Nam),
+        )
+        .with_prepare(preset_names_a_missing_ir),
+        // CB-6: no IR files at all, the locked look-alike.
+        Scene::new(
+            "standalone-nam-cab-nofiles-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || tab(Tab::Nam),
+        )
+        .with_prepare(no_ir_files),
+        // CM-5: the cab's stage is the second NAM stage (cab included), the first is selected,
+        // so the line names it: `NAM 6 · …`.
+        Scene::new(
+            "standalone-nam-cab-other-stage-800x600",
+            Standalone,
+            (800.0, 600.0),
+            || {
+                vec![
+                    Message::AddStage(StageType::Nam),
+                    Message::TabSelected(Tab::Nam),
+                    Message::Nam(NamTabMessage::StageFocused(SCENE_SECOND_NAM_INDEX)),
+                    Message::Nam(NamTabMessage::ModelClicked(SCENE_RATE_MODEL.into())),
+                    Message::Nam(NamTabMessage::StageFocused(SCENE_NAM_INDEX)),
+                ]
+            },
+        ),
         // RL-4 LS: the list in IRs mode, the `.wav` IR picked from it (its folders open).
         Scene::new(
             "standalone-nam-irs-rail-800x600",
@@ -951,6 +1013,18 @@ fn input_shifted() -> Vec<Message> {
         Message::PitchShiftChanged(-2),
         Message::InputFilterLowpassToggle(false),
     ]
+}
+
+/// The NAM tab with the IR switched off (CB-2, CM-7 row 8).
+fn cab_bypassed() -> Vec<Message> {
+    vec![Message::TabSelected(Tab::Nam), Message::IrBypassed(true)]
+}
+
+/// A start-up with an empty IR folder: a complete list of none, and no IR picked.
+fn no_ir_files(app: &mut SharedApp<SceneBackend>) {
+    app.ir_cabinet_control
+        .replace_available_irs(Vec::new(), true);
+    app.ir_cabinet_control.set_selected_ir(None);
 }
 
 /// `+ NAM` pressed: an empty stage after the selected one (SW-7, NU-6).
@@ -1350,6 +1424,14 @@ pub fn zh_cn() -> Vec<Scene> {
                     Message::Nam(NamTabMessage::ModelClicked(SCENE_RATE_MODEL.into())),
                 ]
             },
+        )
+        .in_zh_cn(),
+        // RL-4 CB, CM-7 row 8 in ZH: the IR off under a no-cab model.
+        Scene::new(
+            "standalone-nam-cab-bypassed-zh-800x600",
+            Shell::Standalone,
+            (800.0, 600.0),
+            cab_bypassed,
         )
         .in_zh_cn(),
         // RL-4 LS-1 in ZH: the narrower switch, `模型 | IR` (Z-1, L11).
@@ -1838,7 +1920,10 @@ mod tests {
     fn only_the_missing_ir_scenes_show_a_missing_ir() {
         use crate::components::ir_cabinet_control::IrStatus;
         assert!(!backend::SCENE_IRS.contains(&backend::SCENE_MISSING_IR));
-        let expected = ["standalone-cabinet-missing-800x600"];
+        let expected = [
+            "standalone-cabinet-missing-800x600",
+            "standalone-nam-cab-missing-800x600",
+        ];
         for s in all() {
             let missing = s.app().ir_cabinet_control.ir_status() == IrStatus::Missing;
             assert_eq!(missing, expected.contains(&s.id), "{}", s.id);
@@ -1986,6 +2071,70 @@ mod tests {
             pane_state(&app.stages, focus, registered),
             PaneState::NoStage
         );
+    }
+
+    #[test]
+    fn cab_unit_scenes_put_the_cabinet_in_the_state_they_name() {
+        use crate::components::ir_cabinet_control::IrStatus::{Missing, NoneSelected, Present};
+        use crate::components::nam_browser::cab::{CabClaim, cab_claim};
+        use crate::components::nam_browser::selection::cab_stage;
+        use CabClaim::{IncludedTwo, NoCab, NoCabNone};
+        assert_eq!(install_nam_models(), Ok(SCENE_NAM_MODEL_COUNT));
+        let (first, second) = (SCENE_NAM_INDEX, SCENE_SECOND_NAM_INDEX);
+        let files = backend::SCENE_IRS.len();
+        // The fixtures: Crunch Plexi is `amp` (no cab), Lead 5150 Full Rig `amp_cab`.
+        // (scene, the cab's stage, the selected stage, IR off, IR, IR files, CM-7's row)
+        for (id, cab_at, selected, bypassed, ir, irs, claim) in [
+            ("two", first, first, false, Present, files, IncludedTwo),
+            ("bypassed", first, first, true, Present, files, NoCabNone),
+            ("noir", first, first, false, NoneSelected, files, NoCabNone),
+            ("missing", first, first, false, Missing, files, NoCab),
+            ("nofiles", first, first, false, NoneSelected, 0, NoCabNone),
+            (
+                "other-stage",
+                second,
+                first,
+                false,
+                Present,
+                files,
+                IncludedTwo,
+            ),
+        ] {
+            let id = format!("standalone-nam-cab-{id}-800x600");
+            let app = by_id(&id)
+                .unwrap_or_else(|| panic!("missing scene {id}"))
+                .app();
+            let cab = &app.ir_cabinet_control;
+            assert_eq!(app.active_tab, Tab::Nam, "{id}");
+            assert_eq!(cab_stage(&app.stages), Some(cab_at), "{id}");
+            assert_eq!(
+                app.nam_browser.focused_stage(&app.stages),
+                Some(selected),
+                "{id}"
+            );
+            assert_eq!(
+                (
+                    cab.is_bypassed(),
+                    cab.ir_status(),
+                    cab.available_irs().len()
+                ),
+                (bypassed, ir, irs),
+                "{id}"
+            );
+            let Some(StageConfig::Nam(cfg)) = app.stages.get(cab_at) else {
+                panic!("{id}: the cab's stage is a NAM stage");
+            };
+            let info =
+                registry::info(cfg.model_name.as_deref().expect("a model")).expect("fixture");
+            assert_eq!(
+                cab_claim(info.includes_cab, info.cab_from_name, bypassed, ir),
+                Some(claim),
+                "{id}"
+            );
+        }
+        // The ZH scene is the bypassed one's messages (its `app()` would switch the language).
+        let zh = by_id("standalone-nam-cab-bypassed-zh-800x600").expect("scene");
+        assert_eq!(zh.language, Language::ZhCn);
     }
 
     #[test]
