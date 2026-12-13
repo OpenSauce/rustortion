@@ -14,6 +14,9 @@ mod view;
 pub use pane::{ADD_HINT, STAGE_SCROLL_ID, WORD_HINT, add_hint, word_hint};
 pub use view::{FILTER_ID, NamViewContext};
 
+/// The status slot key of a failed models rescan, so the rescan that works takes it down.
+pub const RESCAN_STATUS_KEY: &str = "nam_rescan";
+
 /// What the left list shows (LS-1). The window's, never stored; starts on Models (LS-2).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum ListMode {
@@ -68,6 +71,11 @@ impl NamBrowser {
     /// Sets the open mode's filter.
     pub fn set_filter(&mut self, filter: String) {
         self.list_mut().filter = filter;
+    }
+
+    /// Clears the Models filter, whichever mode is open.
+    pub fn clear_models_filter(&mut self) {
+        self.models.filter.clear();
     }
 
     /// Whether the open mode's list has `path` opened by hand.
@@ -147,6 +155,21 @@ mod tests {
             browser.models.open_folders.is_empty(),
             "toggling twice closes it again"
         );
+    }
+
+    #[test]
+    fn clearing_the_models_filter_leaves_the_irs_filter_and_the_folders() {
+        let mut browser = NamBrowser::default();
+        browser.set_filter("plexi".into());
+        browser.toggle_folder("Scene Amps".into());
+        browser.set_mode(ListMode::Irs);
+        browser.set_filter("v30".into());
+
+        browser.clear_models_filter();
+        assert_eq!(browser.filter(), "v30", "the IRs filter");
+        browser.set_mode(ListMode::Models);
+        assert_eq!(browser.filter(), "");
+        assert!(browser.folder_open("Scene Amps"));
     }
 
     #[test]

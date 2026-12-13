@@ -2,26 +2,30 @@
 
 use std::path::PathBuf;
 
-use iced::widget::text::{LineHeight, Wrapping};
-use iced::widget::{Space, button, column, container, row, scrollable, text, text_input, tooltip};
-use iced::{Alignment, Background, Border, Element, Length, Padding, Theme, border};
+use iced::widget::text::{LineHeight, Span, Wrapping};
+use iced::widget::{
+    Space, button, column, container, rich_text, row, scrollable, span, text, text_input, tooltip,
+};
+use iced::{Alignment, Background, Border, Element, Font, Length, Padding, Theme, border};
 
 use rustortion_core::nam::registry;
 
+use super::look::text_body;
 use super::pane::stage_pane;
 use super::selection::{PaneState, pane_state};
 use super::status::model_status;
 use super::tree::{ListRow, ir_tree, model_tree, visible_rows};
 use super::{ListMode, NamBrowser};
+use crate::backend::NamCatalog;
 use crate::components::ir_cabinet_control::IrCabinetControl;
 use crate::components::widgets::common::{TEXT_BUTTON_PADDING, icon_button, tip};
-use crate::font::EMBEDDED_FONT;
+use crate::font::{EMBEDDED_FONT, HEAD_FONT};
 use crate::i18n::{Translations, translations};
 use crate::messages::{Message, NamTabMessage};
 use crate::stages::StageConfig;
 use crate::theme::{
     self, FIELD_HEIGHT, GLYPH_SIZE, GUTTER, HEADER_HEIGHT, Palette, RADIUS, RAIL_GAP, RAIL_WIDTH,
-    ROW_PITCH, SPACE_M, SPACE_S, SPACE_XS, TYPE_BODY, TYPE_META,
+    ROW_PITCH, SPACE_M, SPACE_S, SPACE_XS, TYPE_BODY, TYPE_HEAD, TYPE_META,
 };
 use crate::tr;
 
@@ -72,6 +76,9 @@ pub struct NamViewContext<'a> {
     pub cabinet: &'a IrCabinetControl,
     /// Where a clicked model's stage lands with no NAM stage (`nam_insert_index`, NU-9).
     pub nam_insert_at: usize,
+    /// The backend's word on the model catalog: the list's place and the stage line follow
+    /// it, never the registry (NE-1).
+    pub catalog: NamCatalog,
 }
 
 impl NamViewContext<'_> {
@@ -88,7 +95,7 @@ impl NamBrowser {
             container(self.list_pane(ctx, &pane))
                 .width(Length::FillPortion(LIST_PORTION))
                 .height(Length::Fill),
-            container(stage_pane(ctx, &pane))
+            container(stage_pane(ctx, &pane, self.mode))
                 .width(Length::FillPortion(STAGE_PORTION))
                 .height(Length::Fill),
         ]
@@ -134,27 +141,26 @@ impl NamBrowser {
         .height(HEADER_HEIGHT)
         .align_y(Alignment::Center);
 
-        let (list, footer) = match self.mode {
-            ListMode::Models => {
-                let catalog = registry::catalog();
-                let list = if catalog.is_empty() {
-                    let dir = ctx.models_dir.as_ref().map(|p| p.display().to_string());
-                    empty_folder_hint(dir.as_deref())
-                } else {
-                    lines_view(self.lines(&ListSource::of(ctx, pane, &catalog)))
-                };
-                (list, self.footer_spec(ctx, catalog.len()))
+        let place = list_place(self.mode, ctx.catalog);
+        // Read once per frame, and only where the rows or the count are models.
+        let models = match self.mode {
+            ListMode::Models => registry::catalog(),
+            ListMode::Irs => Vec::new(),
+        };
+        let list = match place {
+            ListPlace::HowTo => {
+                let dir = ctx.models_dir.as_ref().map(|p| p.display().to_string());
+                how_to_block(how_to_steps(dir.as_deref(), translations()))
             }
-            ListMode::Irs => {
-                let list = if ctx.irs.is_empty() {
-                    ir_empty_hint()
-                } else {
-                    lines_view(self.lines(&ListSource::of(ctx, pane, &[])))
-                };
-                (list, self.footer_spec(ctx, 0))
+            ListPlace::NotScanned => list_note(tr!(nam_not_scanned)),
+            ListPlace::Irs if ctx.irs.is_empty() => list_note(tr!(ir_empty_hint)),
+            ListPlace::Models | ListPlace::Irs => {
+                lines_view(self.lines(&ListSource::of(ctx, pane, &models)))
             }
         };
-        let footer = list_footer(footer);
+        let footer = place
+            .has_footer()
+            .then(|| list_footer(self.footer_spec(ctx, models.len())));
 
         column![toolbar, list, footer]
             .spacing(SPACE_M)
@@ -415,21 +421,166 @@ fn row_inset(depth: usize) -> f32 {
     (depth as f32).mul_add(INDENT_PER_LEVEL, RAIL_WIDTH + RAIL_GAP)
 }
 
-fn empty_folder_hint<'a>(dir: Option<&str>) -> Element<'a, Message> {
-    container(
-        column![
-            text(tr!(nam_empty_folder_hint)).wrapping(Wrapping::WordOrGlyph),
-            text(dir.unwrap_or("—").to_owned())
-                .style(theme::text_title)
-                .wrapping(Wrapping::WordOrGlyph),
-        ]
-        .spacing(theme::SPACE_XXS),
-    )
-    .padding(Padding {
+/// What the list's place holds (NE-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListPlace {
+    /// A scanned folder with no model: the how-to block.
+    HowTo,
+    /// The folder is not read yet: one line saying so.
+    NotScanned,
+    Models,
+    Irs,
+}
+
+impl ListPlace {
+    /// The how-to block holds the path and both actions itself, so it has no footer (NE-16).
+    const fn has_footer(self) -> bool {
+        !matches!(self, Self::HowTo)
+    }
+}
+
+/// The IRs list never depends on the model catalog (NE-27).
+const fn list_place(mode: ListMode, catalog: NamCatalog) -> ListPlace {
+    match (mode, catalog) {
+        (ListMode::Irs, _) => ListPlace::Irs,
+        (ListMode::Models, NamCatalog::Empty) => ListPlace::HowTo,
+        (ListMode::Models, NamCatalog::NotScanned) => ListPlace::NotScanned,
+        (ListMode::Models, NamCatalog::Listed) => ListPlace::Models,
+    }
+}
+
+/// The link's label: the host it opens, the same in every language (NE-12).
+const LINK_HOST: &str = "tone3000.com";
+
+/// What a step's action word shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WordLabel {
+    /// [`LINK_HOST`] underlined, then ↗: it leaves the app.
+    Link,
+    Plain(&'static str),
+}
+
+/// One step of the how-to block as data (NE-4): its sentence, what it needs, its action word.
+#[derive(Debug, Clone)]
+struct Step {
+    sentence: &'static str,
+    /// The models folder, under the step that names it.
+    path: Option<String>,
+    word: WordLabel,
+    tip: &'static str,
+    /// `None` draws the word disabled.
+    on_press: Option<NamTabMessage>,
+}
+
+/// Get models, put them in `dir`, rescan (NE-5…NE-7). With no folder known there is no
+/// path line and nothing to open (NE-24).
+fn how_to_steps(dir: Option<&str>, t: &Translations) -> [Step; 3] {
+    [
+        Step {
+            sentence: t.nam_empty_step_get,
+            path: None,
+            word: WordLabel::Link,
+            tip: t.nam_models_link_tip,
+            on_press: Some(NamTabMessage::OpenModelSource),
+        },
+        Step {
+            sentence: t.nam_empty_step_put,
+            path: dir.map(str::to_owned),
+            word: WordLabel::Plain(t.nam_open_folder),
+            tip: t.nam_open_folder_tip,
+            on_press: dir.is_some().then_some(NamTabMessage::OpenFolder),
+        },
+        Step {
+            sentence: t.nam_empty_step_scan,
+            path: None,
+            word: WordLabel::Plain(t.nam_rescan_models),
+            tip: t.nam_rescan_tip,
+            on_press: Some(NamTabMessage::Rescan),
+        },
+    ]
+}
+
+/// `No models yet.` over the numbered steps, on the list's text edge and in its scrollable,
+/// so a long path can never clip it (NE-2…NE-4).
+fn how_to_block<'a>(steps: [Step; 3]) -> Element<'a, Message> {
+    let rows = steps
+        .into_iter()
+        .zip(1..)
+        .map(|(step, number)| step_row(number, step));
+    let block = column![
+        text(tr!(nam_empty_head))
+            .size(TYPE_HEAD)
+            .font(HEAD_FONT)
+            .style(theme::text_title),
+        column(rows).spacing(SPACE_S),
+    ]
+    .spacing(SPACE_M)
+    .width(Length::Fill);
+    scrollable(container(block).padding(Padding {
+        top: SPACE_XS,
+        right: SPACE_M,
+        bottom: 0.0,
         left: RAIL_WIDTH + RAIL_GAP,
-        ..Padding::ZERO
-    })
+    }))
+    .direction(theme::scrollbar(SPACE_XS))
+    .style(theme::scrollable)
     .height(Length::Fill)
+    .into()
+}
+
+/// A step: its number in the folder caret's cell, then sentence, path and word on the
+/// folder-name edge; the word's box overhangs that edge by its padding (NE-4, NE-9).
+fn step_row<'a>(number: u8, step: Step) -> Element<'a, Message> {
+    let label: Element<'a, Message> = match step.word {
+        WordLabel::Link => {
+            // The arrow is Inter's in both hosts; the host name keeps the body face.
+            let spans: [Span<'static, (), Font>; 2] = [
+                span(LINK_HOST).underline(true),
+                span(" \u{2197}").font(EMBEDDED_FONT),
+            ];
+            rich_text(spans)
+                .size(TYPE_BODY)
+                .wrapping(Wrapping::None)
+                .into()
+        }
+        WordLabel::Plain(word) => text(word).size(TYPE_BODY).wrapping(Wrapping::None).into(),
+    };
+    let word = tip(
+        button(label)
+            .padding(TEXT_BUTTON_PADDING)
+            .style(theme::confirm_button)
+            .on_press_maybe(step.on_press.map(Message::Nam)),
+        step.tip,
+        tooltip::Position::Bottom,
+    );
+    let from = |left: f32| Padding {
+        left,
+        ..Padding::ZERO
+    };
+    let path = step.path.map(|path| {
+        container(
+            text(path)
+                .size(TYPE_META)
+                .style(text_body)
+                .wrapping(Wrapping::WordOrGlyph),
+        )
+        .padding(from(INDENT_PER_LEVEL))
+    });
+    column![
+        row![
+            text(number.to_string())
+                .size(TYPE_BODY)
+                .style(theme::text_meta)
+                .width(INDENT_PER_LEVEL),
+            text(step.sentence)
+                .size(TYPE_BODY)
+                .style(text_body)
+                .wrapping(Wrapping::Word)
+                .width(Length::Fill),
+        ],
+        path,
+        container(word).padding(from(INDENT_PER_LEVEL - TEXT_BUTTON_PADDING[1])),
+    ]
     .into()
 }
 
@@ -514,10 +665,11 @@ fn list_footer<'a>(spec: FooterSpec) -> Element<'a, Message> {
     .into()
 }
 
-/// `No IRs found.` at the list's top (LS-7).
-fn ir_empty_hint<'a>() -> Element<'a, Message> {
+/// One meta line at the list's top, on its text edge: `No IRs found.` (LS-7), or that the
+/// models folder is not read yet.
+fn list_note(words: &str) -> Element<'_, Message> {
     container(
-        text(tr!(ir_empty_hint))
+        text(words)
             .size(TYPE_BODY)
             .style(theme::text_meta)
             .wrapping(Wrapping::WordOrGlyph),
@@ -855,6 +1007,65 @@ mod tests {
         };
         assert!(leaf.on_press.is_none());
         assert_eq!(leaf.marker, Some(44_100), "models keep their rate marker");
+    }
+
+    #[test]
+    fn the_lists_place_follows_the_mode_and_the_backends_catalog() {
+        use ListMode::{Irs, Models};
+        use NamCatalog::{Empty, Listed, NotScanned};
+        // NE-1, and the ruling for a folder not read yet.
+        assert_eq!(list_place(Models, Empty), ListPlace::HowTo);
+        assert_eq!(list_place(Models, NotScanned), ListPlace::NotScanned);
+        assert_eq!(list_place(Models, Listed), ListPlace::Models);
+        for catalog in [Empty, NotScanned, Listed] {
+            // NE-27: the IRs list and its footer never depend on the model catalog.
+            assert_eq!(list_place(Irs, catalog), ListPlace::Irs, "{catalog:?}");
+            assert!(list_place(Irs, catalog).has_footer(), "{catalog:?}");
+        }
+        // NE-16 (Q2 B): no Models footer while the block shows; as built otherwise.
+        assert!(!list_place(Models, Empty).has_footer());
+        assert!(list_place(Models, NotScanned).has_footer());
+        assert!(list_place(Models, Listed).has_footer());
+    }
+
+    #[test]
+    fn the_how_to_steps_are_get_put_and_scan_each_with_its_action() {
+        let en = Translations::for_language(crate::i18n::Language::English);
+        let [get, put, scan] = how_to_steps(Some("/home/player/rustortion/nam"), en);
+        // NE-5: the link, the same in every language.
+        assert_eq!(get.sentence, "Get .nam models from TONE3000");
+        assert_eq!(get.word, WordLabel::Link);
+        assert_eq!(LINK_HOST, "tone3000.com");
+        assert!(matches!(get.on_press, Some(NamTabMessage::OpenModelSource)));
+        assert_eq!(get.path, None);
+        // NE-6: the path, then `Open Folder`.
+        assert_eq!(put.sentence, "Put the files in your models folder");
+        assert_eq!(put.path.as_deref(), Some("/home/player/rustortion/nam"));
+        assert_eq!(put.word, WordLabel::Plain("Open Folder"));
+        assert_eq!(put.tip, "Open the models folder in your file manager.");
+        assert!(matches!(put.on_press, Some(NamTabMessage::OpenFolder)));
+        // NE-7.
+        assert_eq!(scan.sentence, "Then scan the folder");
+        assert_eq!(scan.word, WordLabel::Plain("Rescan Models"));
+        assert!(matches!(scan.on_press, Some(NamTabMessage::Rescan)));
+        assert_eq!(scan.path, None);
+
+        let zh = Translations::for_language(crate::i18n::Language::ZhCn);
+        let [get, put, _] = how_to_steps(Some("~/nam"), zh);
+        assert_eq!(get.word, WordLabel::Link, "not translated");
+        assert_eq!(put.word, WordLabel::Plain("打开文件夹"));
+    }
+
+    #[test]
+    fn open_folder_in_the_block_has_no_press_without_a_folder() {
+        // NE-24: no path line, the word disabled; the link and the rescan are unchanged.
+        let en = Translations::for_language(crate::i18n::Language::English);
+        let [get, put, scan] = how_to_steps(None, en);
+        assert!(put.on_press.is_none());
+        assert_eq!(put.path, None);
+        assert_eq!(put.word, WordLabel::Plain("Open Folder"));
+        assert!(matches!(get.on_press, Some(NamTabMessage::OpenModelSource)));
+        assert!(matches!(scan.on_press, Some(NamTabMessage::Rescan)));
     }
 
     #[test]

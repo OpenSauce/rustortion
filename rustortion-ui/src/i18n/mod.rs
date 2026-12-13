@@ -221,7 +221,14 @@ pub struct Translations {
     pub nam_no_model_loaded: &'static str,
     pub nam_click_to_load: &'static str,
     pub nam_chain_full: &'static str,
-    pub nam_empty_folder_hint: &'static str,
+    // NAM-EMPTY: the how-to block in the empty list's place, and the stage line beside it.
+    pub nam_empty_head: &'static str,
+    pub nam_empty_step_get: &'static str,
+    pub nam_empty_step_put: &'static str,
+    pub nam_empty_step_scan: &'static str,
+    pub nam_add_models_first: &'static str,
+    pub nam_add_models_first_irs: &'static str,
+    pub nam_not_scanned: &'static str,
     pub nam_models_count: &'static str,
     pub nam_open: &'static str,
     pub stage_bypass: &'static str,
@@ -386,6 +393,7 @@ pub struct Translations {
     pub nam_remove_stage_tip: &'static str,
     pub nam_open_folder_tip: &'static str,
     pub nam_rescan_tip: &'static str,
+    pub nam_models_link_tip: &'static str,
     pub ir_open_folder_tip: &'static str,
     pub ir_rescan_tip: &'static str,
 
@@ -447,6 +455,7 @@ pub struct Translations {
     pub status_record_failed: &'static str,
     pub status_models_found: &'static str,
     pub status_models_rescan_failed: &'static str,
+    pub status_no_models_found: &'static str,
     pub status_irs_found: &'static str,
     pub status_irs_rescan_failed: &'static str,
     pub status_settings_discarded: &'static str,
@@ -658,7 +667,13 @@ pub static EN: Translations = Translations {
     nam_no_model_loaded: "No model loaded",
     nam_click_to_load: "Click a model on the left to load it.",
     nam_chain_full: "The chain is full. Remove a stage to add NAM.",
-    nam_empty_folder_hint: "No models found. Put .nam files in this folder, then press Rescan Models:",
+    nam_empty_head: "No models yet.",
+    nam_empty_step_get: "Get .nam models from TONE3000",
+    nam_empty_step_put: "Put the files in your models folder",
+    nam_empty_step_scan: "Then scan the folder",
+    nam_add_models_first: "Add models to get started: see the list on the left.",
+    nam_add_models_first_irs: "Add models to get started: switch the list to Models.",
+    nam_not_scanned: "Models are read when the host starts the plugin. Rescan Models reads them now.",
     nam_models_count: "models",
     nam_open: "Open",
     stage_bypass: "Bypass",
@@ -823,6 +838,7 @@ pub static EN: Translations = Translations {
     nam_remove_stage_tip: "Remove this NAM stage from the chain.",
     nam_open_folder_tip: "Open the models folder in your file manager.",
     nam_rescan_tip: "Look for new or changed .nam files in the folder and reload the models in use.",
+    nam_models_link_tip: "Opens tone3000.com in your web browser. TONE3000 is a separate site that hosts NAM captures.",
     ir_open_folder_tip: "Open the IR folder in your file manager.",
     ir_rescan_tip: "Look for new or removed IR files in the folder.",
 
@@ -883,6 +899,7 @@ pub static EN: Translations = Translations {
     status_record_failed: "Could not start recording: {}",
     status_models_found: "Found {} models",
     status_models_rescan_failed: "Could not rescan the models folder: {}",
+    status_no_models_found: "No models could be loaded from the models folder.",
     status_irs_found: "Found {} IRs",
     status_irs_rescan_failed: "Could not rescan the IR folder: {}",
     status_settings_discarded: "Changes were not applied",
@@ -1085,7 +1102,13 @@ pub static ZH_CN: Translations = Translations {
     nam_no_model_loaded: "未加载模型",
     nam_click_to_load: "点击左侧的模型即可加载。",
     nam_chain_full: "信号链已满。请先移除一个级，再添加 NAM。",
-    nam_empty_folder_hint: "未找到模型。请将 .nam 文件放入此文件夹，然后点击“重新扫描模型”：",
+    nam_empty_head: "还没有模型。",
+    nam_empty_step_get: "从 TONE3000 获取 .nam 模型",
+    nam_empty_step_put: "将文件放入模型文件夹",
+    nam_empty_step_scan: "然后扫描该文件夹",
+    nam_add_models_first: "先添加模型即可开始：参见左侧列表中的说明。",
+    nam_add_models_first_irs: "先添加模型即可开始：请将列表切换到“模型”。",
+    nam_not_scanned: "宿主启动插件时会读取模型。点击“重新扫描模型”可立即读取。",
     nam_models_count: "个模型",
     nam_open: "打开",
     stage_bypass: "旁路",
@@ -1250,6 +1273,7 @@ pub static ZH_CN: Translations = Translations {
     nam_remove_stage_tip: "从链路中移除这个 NAM 模块。",
     nam_open_folder_tip: "在文件管理器中打开模型文件夹。",
     nam_rescan_tip: "重新扫描文件夹中新增或修改的 .nam 文件，并重新加载正在使用的模型。",
+    nam_models_link_tip: "在浏览器中打开 tone3000.com。TONE3000 是提供 NAM 采样的独立网站。",
     ir_open_folder_tip: "在文件管理器中打开 IR 文件夹。",
     ir_rescan_tip: "重新查找文件夹中新增或删除的 IR 文件。",
 
@@ -1310,6 +1334,7 @@ pub static ZH_CN: Translations = Translations {
     status_record_failed: "无法开始录音：{}",
     status_models_found: "找到 {} 个模型",
     status_models_rescan_failed: "无法重新扫描模型文件夹：{}",
+    status_no_models_found: "未能从模型文件夹加载任何模型。",
     status_irs_found: "找到 {} 个 IR",
     status_irs_rescan_failed: "无法重新扫描 IR 文件夹：{}",
     status_settings_discarded: "更改未应用",
@@ -1463,6 +1488,7 @@ mod tests {
         ("nam_remove_stage_tip", |t| t.nam_remove_stage_tip),
         ("nam_open_folder_tip", |t| t.nam_open_folder_tip),
         ("nam_rescan_tip", |t| t.nam_rescan_tip),
+        ("nam_models_link_tip", |t| t.nam_models_link_tip),
         ("ir_open_folder_tip", |t| t.ir_open_folder_tip),
         ("ir_rescan_tip", |t| t.ir_rescan_tip),
         ("hint_cab_claim", |t| t.hint_cab_claim),
@@ -1470,7 +1496,7 @@ mod tests {
 
     #[test]
     fn tip_keys_are_filled_and_translated() {
-        assert_eq!(TIP_KEYS.len(), 12);
+        assert_eq!(TIP_KEYS.len(), 13);
         for (key, get) in TIP_KEYS {
             for lang in LANGUAGES {
                 let value = get(Translations::for_language(*lang));
@@ -1671,6 +1697,58 @@ mod tests {
                 |t| t.status_irs_rescan_failed,
                 "Could not rescan the IR folder: {}",
                 "无法重新扫描 IR 文件夹：{}",
+            ),
+        ];
+        for (get, en, zh) in keys {
+            assert_eq!((get(&EN), get(&ZH_CN)), (en, zh));
+        }
+    }
+
+    /// NAM-EMPTY-b: the how-to block, the stage line beside it and the slot's line, as the
+    /// design's §L and the task's rulings give them.
+    #[test]
+    fn no_models_keys_match_the_nam_empty_spec() {
+        let keys: [(Getter, &str, &str); 9] = [
+            (|t| t.nam_empty_head, "No models yet.", "还没有模型。"),
+            (
+                |t| t.nam_empty_step_get,
+                "Get .nam models from TONE3000",
+                "从 TONE3000 获取 .nam 模型",
+            ),
+            (
+                |t| t.nam_empty_step_put,
+                "Put the files in your models folder",
+                "将文件放入模型文件夹",
+            ),
+            (
+                |t| t.nam_empty_step_scan,
+                "Then scan the folder",
+                "然后扫描该文件夹",
+            ),
+            (
+                |t| t.nam_models_link_tip,
+                "Opens tone3000.com in your web browser. TONE3000 is a separate site that hosts NAM captures.",
+                "在浏览器中打开 tone3000.com。TONE3000 是提供 NAM 采样的独立网站。",
+            ),
+            (
+                |t| t.nam_add_models_first,
+                "Add models to get started: see the list on the left.",
+                "先添加模型即可开始：参见左侧列表中的说明。",
+            ),
+            (
+                |t| t.nam_add_models_first_irs,
+                "Add models to get started: switch the list to Models.",
+                "先添加模型即可开始：请将列表切换到“模型”。",
+            ),
+            (
+                |t| t.nam_not_scanned,
+                "Models are read when the host starts the plugin. Rescan Models reads them now.",
+                "宿主启动插件时会读取模型。点击“重新扫描模型”可立即读取。",
+            ),
+            (
+                |t| t.status_no_models_found,
+                "No models could be loaded from the models folder.",
+                "未能从模型文件夹加载任何模型。",
             ),
         ];
         for (get, en, zh) in keys {

@@ -46,6 +46,16 @@ Every NAM scene's list carries the `Models | IRs` switch right of the filter (RL
 the `.wav` IR picked from it (its row marked, its folders open, `6 IRs`); `standalone-nam-irs-filtered-800x600` has
 `4x12` typed (flat rows with their folder), `standalone-nam-irs-none-800x600` no IR files (`No IRs
 found.`, `0 IRs`; the empty list is set in `prepare`). `zh_cn()` adds `standalone-nam-irs-zh-rail-800x600`.
+`standalone-nam-nomodels-800x600` and `plugin-nam-nomodels-900x700` are the NAM tab with no models
+(NAM-EMPTY): the how-to block in the list's place (`No models yet.`, three numbered steps with the
+`tone3000.com ↗` link, the models folder with `Open Folder`, and `Rescan Models`), no Models footer,
+and the stage line `Add models to get started: see the list on the left.` They draw the first-launch
+rig, the shipped NAM Starter's: one empty NAM stage, no IR picked, the IR off. The state is the
+backend's word (`SceneBackend::set_nam_catalog(Some(NamCatalog::Empty))` in `prepare`), not the
+registry's, which keeps the fixtures every other scene lists. `standalone-nam-nomodels-longpath-800x600`
+has a models folder too long for one line (`SceneBackend::set_models_dir`), wrapping in the block.
+`zh_cn()` adds `standalone-nam-nomodels-zh-800x600`. The standalone scenes show absolute models and IR
+folders, as the standalone does.
 `plugin-settings-900x700` is the plugin's NAM tab with the ⚙ settings sheet open (RL-3 §PL: 480 px,
 General with Language, Theme and Zoom, Engine with Oversampling and the NAM note); `plugin-settings-mismatch-900x700`
 has the 44.1 kHz model in the NAM stage, so the note warns. `zh_cn()` adds `plugin-settings-zh-900x700`.

@@ -28,7 +28,7 @@ use rustortion_core::preset::{
 
 use crate::app::SharedApp;
 use crate::app::gate_meters::GateMeters;
-use crate::backend::{ParamBackend, Trim};
+use crate::backend::{NamCatalog, ParamBackend, Trim};
 use crate::components::dialogs::common::over;
 use crate::components::dialogs::settings;
 use crate::components::ir_cabinet_control::IrCabinetControl;
@@ -693,6 +693,33 @@ pub fn all() -> Vec<Scene> {
                 .replace_available_irs(Vec::new(), true);
             app.ir_cabinet_control.set_selected_ir(None);
         }),
+        // NAM-EMPTY: no models, on NAM Starter's rig (the first-launch screen): the how-to
+        // block in the list's place with no footer, the stage line pointing at it (NE-1…NE-17).
+        Scene::new(
+            "standalone-nam-nomodels-800x600",
+            Standalone,
+            (800.0, 600.0),
+            nam_starter_rig,
+        )
+        .with_prepare(no_models),
+        Scene::new(
+            "plugin-nam-nomodels-900x700",
+            Plugin,
+            (900.0, 700.0),
+            nam_starter_rig,
+        )
+        .with_prepare(no_models),
+        // NE-25: a path too long for one line wraps and moves the words under it down.
+        Scene::new(
+            "standalone-nam-nomodels-longpath-800x600",
+            Standalone,
+            (800.0, 600.0),
+            nam_starter_rig,
+        )
+        .with_prepare(|app| {
+            no_models(app);
+            app.backend.set_models_dir(backend::SCENE_LONG_NAM_DIR);
+        }),
         // RL-2 I-2/I-3: Lowpass off (dim slider and value, full-contrast checkbox and name).
         Scene::new(
             "standalone-input-800x600",
@@ -1025,6 +1052,23 @@ fn no_ir_files(app: &mut SharedApp<SceneBackend>) {
     app.ir_cabinet_control
         .replace_available_irs(Vec::new(), true);
     app.ir_cabinet_control.set_selected_ir(None);
+}
+
+/// The backend says the models folder was read and holds no model; the registry keeps the
+/// fixtures the other scenes list. No IR is picked, as NAM Starter stores none.
+fn no_models(app: &mut SharedApp<SceneBackend>) {
+    app.backend.set_nam_catalog(Some(NamCatalog::Empty));
+    app.ir_cabinet_control.set_selected_ir(None);
+}
+
+/// The NAM tab on the shipped NAM Starter's rig: one empty NAM stage, the IR switched off
+/// (the scene's input filters are already its HP 100 Hz and LP 8 kHz).
+fn nam_starter_rig() -> Vec<Message> {
+    vec![
+        Message::SetStages(vec![StageConfig::from(StageType::Nam)]),
+        Message::IrBypassed(true),
+        Message::TabSelected(Tab::Nam),
+    ]
 }
 
 /// `+ NAM` pressed: an empty stage after the selected one (SW-7, NU-6).
@@ -1433,6 +1477,15 @@ pub fn zh_cn() -> Vec<Scene> {
             (800.0, 600.0),
             cab_bypassed,
         )
+        .in_zh_cn(),
+        // NAM-EMPTY NE-34: the how-to block and the stage line in ZH.
+        Scene::new(
+            "standalone-nam-nomodels-zh-800x600",
+            Shell::Standalone,
+            (800.0, 600.0),
+            nam_starter_rig,
+        )
+        .with_prepare(no_models)
         .in_zh_cn(),
         // RL-4 LS-1 in ZH: the narrower switch, `模型 | IR` (Z-1, L11).
         Scene::new(
@@ -2073,6 +2126,54 @@ mod tests {
         );
     }
 
+    /// NAM-EMPTY: the no-models scenes show the state on the backend's word, on NAM Starter's
+    /// rig, while the registry keeps the fixtures every other scene lists.
+    #[test]
+    fn no_models_scenes_have_an_empty_catalog_on_one_empty_nam_stage() {
+        use crate::components::nam_browser::selection::{PaneState, pane_state};
+        assert_eq!(install_nam_models(), Ok(SCENE_NAM_MODEL_COUNT));
+        let ids = [
+            "standalone-nam-nomodels-800x600",
+            "plugin-nam-nomodels-900x700",
+            "standalone-nam-nomodels-longpath-800x600",
+        ];
+        for id in ids {
+            let app = by_id(id)
+                .unwrap_or_else(|| panic!("missing scene {id}"))
+                .app();
+            assert_eq!(app.active_tab, Tab::Nam, "{id}");
+            assert_eq!(app.nam_browser.mode(), ListMode::Models, "{id}");
+            let ctx = app.nam_view_context();
+            assert_eq!(ctx.catalog, NamCatalog::Empty, "{id}");
+            assert!(matches!(ctx.stages, [StageConfig::Nam(cfg)] if cfg.model_name.is_none()));
+            assert!(ctx.ir_bypassed && ctx.selected_ir.is_none(), "{id}");
+            let focus = app.nam_browser.focused_stage(&app.stages);
+            assert_eq!(
+                pane_state(&app.stages, focus, |k| registry::get(k).is_some()),
+                PaneState::Empty { idx: 0 },
+                "{id}"
+            );
+        }
+        let dir = |id: &str| by_id(id).expect("scene").app().backend.nam_models_dir();
+        assert_eq!(
+            dir(ids[0]).as_deref(),
+            Some(Path::new("/home/player/rustortion/nam"))
+        );
+        assert_eq!(
+            dir(ids[2]).as_deref(),
+            Some(Path::new(backend::SCENE_LONG_NAM_DIR))
+        );
+        // The ZH twin is the same scene; it is not built here (the language is process-wide).
+        let zh = by_id("standalone-nam-nomodels-zh-800x600").expect("scene");
+        assert_eq!(zh.language, Language::ZhCn);
+        assert!(zh.prepare.is_some());
+
+        for scene in all().iter().filter(|s| !ids.contains(&s.id)) {
+            let catalog = scene.app().nam_view_context().catalog;
+            assert_eq!(catalog, NamCatalog::Listed, "{}", scene.id);
+        }
+    }
+
     #[test]
     fn cab_unit_scenes_put_the_cabinet_in_the_state_they_name() {
         use crate::components::ir_cabinet_control::IrStatus::{Missing, NoneSelected, Present};
@@ -2504,9 +2605,15 @@ mod tests {
         assert!(matches!(spec.open, Some(NamTabMessage::OpenIrFolder)));
         assert!(matches!(spec.rescan, NamTabMessage::RescanIrs));
 
+        // Absolute, as the standalone hands its models folder over since NAM-EMPTY-a.
         let app = by_id("standalone-nam-800x600").expect("scene").app();
         let spec = app.nam_browser.footer_spec(&app.nam_view_context(), 13);
-        assert!(spec.summary.starts_with("./nam · 13 "), "{}", spec.summary);
+        assert!(
+            spec.summary
+                .starts_with("/home/player/rustortion/nam · 13 "),
+            "{}",
+            spec.summary
+        );
         assert!(matches!(spec.open, Some(NamTabMessage::OpenFolder)));
         assert!(matches!(spec.rescan, NamTabMessage::Rescan));
     }
