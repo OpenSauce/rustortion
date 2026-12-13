@@ -1692,6 +1692,50 @@ fn nam_tab_sent(sent: &[Message]) -> Vec<String> {
         .collect()
 }
 
+/// CB-2, CB-3: the NAM tab's Cabinet IR unit sends what the CABINET tab's does. The no-stage
+/// scenes need no NAM fixtures, so the unit sits where the PNG shows it in any test order.
+#[test]
+fn the_nam_tabs_cabinet_unit_sends_the_cabinets_messages() {
+    let bypass = |sent: &[Message]| {
+        sent.iter().find_map(|m| match m {
+            Message::IrBypassed(b) => Some(*b),
+            _ => None,
+        })
+    };
+    let gain = |sent: &[Message]| {
+        sent.iter().find_map(|m| match m {
+            Message::IrGainChanged(g) => Some(*g),
+            _ => None,
+        })
+    };
+    let none = "standalone-nam-none-rail-800x600";
+    // The power glyph: the IR is on, so a click bypasses it.
+    assert_eq!(
+        bypass(&nam_click(none, Point::new(388.0, 297.0))),
+        Some(true)
+    );
+    assert_eq!(
+        bypass(&nam_click(
+            "plugin-nam-none-900x700",
+            Point::new(433.0, 297.0)
+        )),
+        Some(true)
+    );
+    // Level: a click on the track sends the gain there, lower to the left, never a fixed value.
+    let low = gain(&nam_click(none, Point::new(500.0, 351.0))).expect("level click");
+    let high = gain(&nam_click(none, Point::new(650.0, 351.0))).expect("level click");
+    assert!((low - 0.0473).abs() < 0.005, "-26.5 dB, got {low}");
+    assert!((high - 0.794).abs() < 0.02, "-2 dB, got {high}");
+
+    // Bypassed: the glyph turns the IR back on. A loaded scene, so the fixtures go in first.
+    crate::scenes::install_nam_models().expect("fixtures");
+    let bypassed = "standalone-nam-cab-bypassed-800x600";
+    assert_eq!(
+        bypass(&nam_click(bypassed, Point::new(388.0, 436.0))),
+        Some(false)
+    );
+}
+
 #[test]
 fn the_switcher_and_plus_nam_stay_put_while_the_stage_scrolls() {
     // PN-2: the switcher row (126–150) is outside the scrollable; a short window makes the
