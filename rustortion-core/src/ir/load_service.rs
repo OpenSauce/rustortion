@@ -14,6 +14,8 @@ enum IrRequest {
     Load(String),
     /// Load an IR into the cache only (no convolver sent).
     Preload(String),
+    /// Take a freshly scanned loader and forget every cached IR.
+    Replace(IrLoader),
     /// Shut down the background thread.
     Shutdown,
 }
@@ -36,6 +38,14 @@ impl IrLoadHandle {
     pub fn preload(&self, name: &str) {
         if let Err(e) = self.request_tx.send(IrRequest::Preload(name.to_owned())) {
             error!("Failed to send IR preload request: {e}");
+        }
+    }
+
+    /// Hand the service a freshly scanned loader (a folder rescan). Requests sent before
+    /// this finish on the old loader; the cache is cleared so an edited file is read again.
+    pub fn replace_loader(&self, loader: IrLoader) {
+        if let Err(e) = self.request_tx.send(IrRequest::Replace(loader)) {
+            error!("Failed to send IR loader replacement: {e}");
         }
     }
 }
@@ -70,7 +80,7 @@ fn build_convolver(coefficients: &[f32], convolver_type: ConvolverType) -> Optio
 /// and sends it to the engine as an `EngineMessage::SwapIrConvolver`.
 ///
 pub fn spawn(
-    ir_loader: IrLoader,
+    mut ir_loader: IrLoader,
     engine_handle: EngineHandle,
     sample_rate: usize,
     convolver_type: ConvolverType,
@@ -113,6 +123,11 @@ pub fn spawn(
                         }
                         load_and_cache(&ir_loader, &name, sample_rate, &mut cache);
                         debug!("IR '{name}' preloaded into cache");
+                    }
+                    IrRequest::Replace(loader) => {
+                        ir_loader = loader;
+                        cache.clear();
+                        debug!("IR loader replaced; cache cleared");
                     }
                     IrRequest::Shutdown => {
                         debug!("IR load service shutting down");

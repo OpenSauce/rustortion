@@ -61,6 +61,25 @@ impl IrLoader {
         Ok(loader)
     }
 
+    /// [`Self::new`] over a folder that must exist: a missing one is an error naming it, and
+    /// is not created (`new` would make it and list nothing).
+    pub fn open_existing(directory: &Path, target_sample_rate: usize) -> Result<Self> {
+        if !directory.is_dir() {
+            return Err(anyhow!("IR folder '{}' not found", directory.display()));
+        }
+        Self::new(directory, target_sample_rate)
+    }
+
+    /// A fresh scan of this loader's folder at this loader's rate.
+    pub fn rescanned(&self) -> Result<Self> {
+        Self::open_existing(&self.ir_directory, self.target_sample_rate)
+    }
+
+    /// The rate IRs are resampled to.
+    pub const fn sample_rate(&self) -> usize {
+        self.target_sample_rate
+    }
+
     pub fn get_first(&self) -> Result<Vec<f32>> {
         if self.available_ir_paths.is_empty() {
             return Err(anyhow!("available_ir_paths is empty"));
@@ -794,6 +813,81 @@ mod tests {
                 .load_ir_from_bytes(&wav_bytes(&[0.0; 256], 48_000))
                 .is_err()
         );
+    }
+
+    /// A scratch folder under the build directory (never /tmp), removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../target/ir-loader-tests")
+                .join(format!("{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_rescan_lists_a_file_added_after_the_first_scan() {
+        let dir = Scratch::new("rescan-added");
+        fs::write(dir.0.join("a.wav"), "").unwrap();
+        let first = IrLoader::new(&dir.0, 48_000).unwrap();
+        assert_eq!(first.available_ir_names(), ["a.wav"]);
+
+        fs::create_dir(dir.0.join("room")).unwrap();
+        fs::write(dir.0.join("room").join("b.wav"), "").unwrap();
+        fs::remove_file(dir.0.join("a.wav")).unwrap();
+        fs::write(dir.0.join("c.wav"), "").unwrap();
+        // The first scan is a snapshot; the rescan is the folder as it is now.
+        assert_eq!(first.available_ir_names(), ["a.wav"]);
+        assert_eq!(
+            first.rescanned().unwrap().available_ir_names(),
+            ["c.wav", "room/b.wav"]
+        );
+    }
+
+    #[test]
+    fn a_missing_folder_is_an_error_that_names_it_and_does_not_create_it() {
+        let dir = Scratch::new("rescan-missing");
+        let gone = dir.0.join("not-here");
+        let Err(err) = IrLoader::open_existing(&gone, 48_000) else {
+            panic!("a missing folder opened");
+        };
+        let message = err.to_string();
+        assert!(message.contains("not-here"), "{message}");
+        assert!(message.contains("not found"), "{message}");
+        assert!(!gone.exists(), "the folder was created");
+
+        // The same through a loader whose folder went away after its scan.
+        fs::create_dir(&gone).unwrap();
+        let loader = IrLoader::new(&gone, 48_000).unwrap();
+        fs::remove_dir(&gone).unwrap();
+        assert!(loader.rescanned().is_err());
+        assert!(!gone.exists(), "the rescan created the folder");
+    }
+
+    #[test]
+    fn a_rescan_keeps_the_loaders_rate() {
+        let dir = Scratch::new("rescan-rate");
+        for rate in [44_100, 96_000] {
+            let loader = IrLoader::new(&dir.0, rate).unwrap();
+            assert_eq!(loader.sample_rate(), rate);
+            assert_eq!(loader.rescanned().unwrap().sample_rate(), rate);
+        }
+        // And it decodes at that rate: 40 ms of a 48 kHz file is 1764 samples at 44.1 kHz.
+        let at_44k = IrLoader::new(&dir.0, 44_100).unwrap().rescanned().unwrap();
+        let ir = at_44k
+            .load_ir_from_bytes(&wav_bytes(&cab_ir(48_000), 48_000))
+            .unwrap();
+        assert!((1755..=1775).contains(&ir.len()), "length {}", ir.len());
     }
 
     #[test]
