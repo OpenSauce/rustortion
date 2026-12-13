@@ -94,6 +94,15 @@ pub struct SharedApp<B: ParamBackend> {
     pub zoom: ZoomState,
 }
 
+/// `task` and the NAM list's `scroll` side by side: a preset's load must not hold a scroll up.
+fn and_scroll(task: Task<Message>, scroll: Task<Message>) -> Task<Message> {
+    match (task.units(), scroll.units()) {
+        (_, 0) => task,
+        (0, _) => scroll,
+        _ => Task::batch([task, scroll]),
+    }
+}
+
 /// What a message records, worked out before it is applied (UN-2, UN-4).
 enum StepPlan {
     /// A further change to the control the step on top is taking.
@@ -136,7 +145,9 @@ impl<B: ParamBackend> SharedApp<B> {
                 | Message::Status(StatusMessage::Tick(_))
                 | Message::Preset(PresetMessage::Poll | PresetMessage::BusyTick)
                 | Message::Tuner(TunerMessage::Update)
+                | Message::Nam(NamTabMessage::ListScrolled(..))
         );
+        let list = self.list_picture();
         let now = self.history.now();
         let step = self.begin_step(&message, now);
         let result = self.apply(message);
@@ -153,7 +164,12 @@ impl<B: ParamBackend> SharedApp<B> {
         if !self.gate_poll_wanted() {
             self.gate_meters.stopped();
         }
-        result
+        match result {
+            UpdateResult::Handled(task) => {
+                UpdateResult::Handled(and_scroll(task, self.list_scroll(list)))
+            }
+            unhandled @ UpdateResult::Unhandled(_) => unhandled,
+        }
     }
 
     fn apply(&mut self, message: Message) -> UpdateResult {

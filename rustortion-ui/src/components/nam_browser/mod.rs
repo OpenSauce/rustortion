@@ -12,7 +12,7 @@ pub mod tree;
 mod view;
 
 pub use pane::{ADD_HINT, STAGE_SCROLL_ID, WORD_HINT, add_hint, word_hint};
-pub use view::{FILTER_ID, NamViewContext};
+pub use view::{FILTER_ID, LIST_SCROLL_ID, NamViewContext};
 
 /// The status slot key of a failed models rescan, so the rescan that works takes it down.
 pub const RESCAN_STATUS_KEY: &str = "nam_rescan";
@@ -25,11 +25,33 @@ pub enum ListMode {
     Irs,
 }
 
-/// One list mode's own filter text and open folders (LS-2).
-#[derive(Debug, Default, PartialEq, Eq)]
+/// One list mode's own filter text, open folders (LS-2) and scroll (LM-1).
+#[derive(Debug, Default, PartialEq)]
 struct ListState {
     filter: String,
     open_folders: HashSet<String>,
+    /// The offset of what is drawn: the tree, or the results while a filter is typed.
+    scroll: f32,
+    /// The tree's offset, kept aside while a filter is typed (LM-3).
+    tree_scroll: Option<f32>,
+}
+
+impl ListState {
+    /// Results start at the top; clearing the filter puts the tree back where it was (LM-3).
+    fn set_filter(&mut self, filter: String) {
+        let (was, now) = (self.filtering(), !filter.trim().is_empty());
+        self.filter = filter;
+        if now && !was {
+            self.tree_scroll = Some(std::mem::take(&mut self.scroll));
+        } else if was && !now {
+            self.scroll = self.tree_scroll.take().unwrap_or(0.0);
+        }
+    }
+
+    /// A filter is typed: `visible_rows`' rule, so spaces alone are none.
+    fn filtering(&self) -> bool {
+        !self.filter.trim().is_empty()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -57,10 +79,29 @@ impl NamBrowser {
     }
 
     const fn list_mut(&mut self) -> &mut ListState {
-        match self.mode {
+        self.list_of(self.mode)
+    }
+
+    const fn list_of(&mut self, mode: ListMode) -> &mut ListState {
+        match mode {
             ListMode::Models => &mut self.models,
             ListMode::Irs => &mut self.irs,
         }
+    }
+
+    /// The player scrolled `mode`'s list to `y`; a late report keeps to its own mode (LM-1).
+    pub const fn scrolled(&mut self, mode: ListMode, y: f32) {
+        self.list_of(mode).scroll = y;
+    }
+
+    /// The open mode's stored offset.
+    pub const fn scroll(&self) -> f32 {
+        self.list().scroll
+    }
+
+    /// The open mode shows filter results, not the tree.
+    pub fn filtering(&self) -> bool {
+        self.list().filtering()
     }
 
     /// The open mode's filter text.
@@ -70,12 +111,12 @@ impl NamBrowser {
 
     /// Sets the open mode's filter.
     pub fn set_filter(&mut self, filter: String) {
-        self.list_mut().filter = filter;
+        self.list_mut().set_filter(filter);
     }
 
     /// Clears the Models filter, whichever mode is open.
     pub fn clear_models_filter(&mut self) {
-        self.models.filter.clear();
+        self.models.set_filter(String::new());
     }
 
     /// Whether the open mode's list has `path` opened by hand.
@@ -195,6 +236,9 @@ mod tests {
             ListState {
                 filter: "plexi".into(),
                 open_folders: HashSet::from(["Scene Amps".to_owned()]),
+                scroll: 0.0,
+                // The tree's offset, aside while `plexi` is typed (LM-3).
+                tree_scroll: Some(0.0),
             },
             "the IRs edits left Models alone"
         );
@@ -209,5 +253,52 @@ mod tests {
         browser.toggle_folder("Jesterdyne".into());
         assert!(browser.irs.open_folders.is_empty());
         assert!(browser.models.open_folders.contains("Scene Amps"));
+    }
+
+    #[test]
+    fn each_mode_keeps_its_own_scroll_whichever_is_open() {
+        let mut browser = NamBrowser::default();
+        browser.scrolled(ListMode::Models, 240.0);
+        // A late report from the list that is not open lands in its own slot.
+        browser.scrolled(ListMode::Irs, 66.0);
+        assert_eq!(browser.scroll(), 240.0);
+        browser.set_mode(ListMode::Irs);
+        assert_eq!(browser.scroll(), 66.0);
+        browser.scrolled(ListMode::Models, 250.0);
+        assert_eq!(browser.scroll(), 66.0);
+        browser.set_mode(ListMode::Models);
+        assert_eq!(browser.scroll(), 250.0, "back where it was left");
+    }
+
+    #[test]
+    fn a_filter_starts_at_the_top_and_clearing_it_puts_the_tree_back() {
+        let mut browser = NamBrowser::default();
+        browser.scrolled(ListMode::Irs, 88.0);
+        browser.scrolled(ListMode::Models, 240.0);
+        browser.set_filter("p".into());
+        assert_eq!(browser.scroll(), 0.0, "results from the top");
+        assert_eq!(browser.models.tree_scroll, Some(240.0));
+        browser.scrolled(ListMode::Models, 30.0);
+        browser.set_filter("pl".into());
+        assert_eq!(browser.scroll(), 30.0, "more text moves nothing");
+        browser.set_filter(String::new());
+        assert_eq!(browser.scroll(), 240.0);
+        assert_eq!(browser.models.tree_scroll, None);
+
+        // Spaces alone are no filter: the tree stays the list.
+        browser.set_filter("  ".into());
+        assert!(!browser.filtering());
+        assert_eq!(
+            (browser.scroll(), browser.models.tree_scroll),
+            (240.0, None)
+        );
+
+        // The rescan's clear follows the same rule, from the other mode.
+        browser.set_filter("p".into());
+        browser.scrolled(ListMode::Models, 30.0);
+        browser.set_mode(ListMode::Irs);
+        browser.clear_models_filter();
+        assert_eq!(browser.models.scroll, 240.0);
+        assert_eq!((browser.irs.scroll, browser.irs.tree_scroll), (88.0, None));
     }
 }

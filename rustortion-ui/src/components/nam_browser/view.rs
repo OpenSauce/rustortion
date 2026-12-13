@@ -32,6 +32,9 @@ use crate::tr;
 /// The filter field's id, so the undo keys can tell it has focus (UN-1).
 pub const FILTER_ID: &str = "nam-filter";
 
+/// The rows' scrollable, one id for both modes: the app puts its offset back (LM-1, LM-2).
+pub const LIST_SCROLL_ID: &str = "nam-list";
+
 /// The two panes share the row 9 : 11, a gutter apart, with no rule between (N-1).
 pub(super) const LIST_PORTION: u16 = 9;
 pub(super) const STAGE_PORTION: u16 = 11;
@@ -155,7 +158,7 @@ impl NamBrowser {
             ListPlace::NotScanned => list_note(tr!(nam_not_scanned)),
             ListPlace::Irs if ctx.irs.is_empty() => list_note(tr!(ir_empty_hint)),
             ListPlace::Models | ListPlace::Irs => {
-                lines_view(self.lines(&ListSource::of(ctx, pane, &models)))
+                lines_view(self.mode, self.lines(&ListSource::of(ctx, pane, &models)))
             }
         };
         let footer = place
@@ -330,7 +333,7 @@ struct Leaf {
     on_press: Option<Message>,
 }
 
-fn lines_view<'a>(lines: Vec<Line>) -> Element<'a, Message> {
+fn lines_view<'a>(mode: ListMode, lines: Vec<Line>) -> Element<'a, Message> {
     let rows = lines.into_iter().map(|line| match line {
         Line::Folder {
             depth,
@@ -341,6 +344,9 @@ fn lines_view<'a>(lines: Vec<Line>) -> Element<'a, Message> {
         Line::Leaf(leaf) => leaf_row(leaf),
     });
     scrollable(column(rows).width(Length::Fill))
+        .id(LIST_SCROLL_ID)
+        // The player's own scrolling; a report after a mode switch still names its list.
+        .on_scroll(move |v| Message::Nam(NamTabMessage::ListScrolled(mode, v.absolute_offset().y)))
         .direction(theme::scrollbar(SPACE_XS))
         .style(theme::scrollable)
         .height(Length::Fill)
