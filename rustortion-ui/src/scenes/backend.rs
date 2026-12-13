@@ -28,6 +28,13 @@ pub const SCENE_IRS: &[&str] = &[
 /// The standalone scenes' IR folder: an absolute path, as the standalone resolves its own.
 pub const SCENE_STANDALONE_IR_DIR: &str = "/home/player/rustortion/impulse_responses";
 
+/// The standalone scenes' models folder: absolute too, as the standalone shows its own.
+pub const SCENE_STANDALONE_NAM_DIR: &str = "/home/player/rustortion/nam";
+
+/// A models folder long enough to wrap in the how-to block at 800 (NE-25).
+pub const SCENE_LONG_NAM_DIR: &str =
+    "/run/media/player/Samsung T7/Guitar/Neural Amp Modeler/Captures 2026/TONE3000 downloads";
+
 /// An IR a preset names that [`SCENE_IRS`] lacks, as after a rename in the IR folder.
 pub const SCENE_MISSING_IR: &str = "Jesterdyne/AX1500g/4x12-old-name";
 
@@ -82,10 +89,14 @@ impl SceneBackend {
         )
     }
 
-    /// The standalone's capabilities, its default (CWD-relative) NAM folder, and its IR folder
-    /// as the standalone shows it: absolute.
+    /// The standalone's capabilities, and its NAM and IR folders as the standalone shows
+    /// them: absolute.
     pub const fn standalone() -> Self {
-        Self::new(Capabilities::standalone(), "./nam", SCENE_STANDALONE_IR_DIR)
+        Self::new(
+            Capabilities::standalone(),
+            SCENE_STANDALONE_NAM_DIR,
+            SCENE_STANDALONE_IR_DIR,
+        )
     }
 
     const fn new(
@@ -115,6 +126,11 @@ impl SceneBackend {
     /// goes back to the registry.
     pub const fn set_nam_catalog(&mut self, catalog: Option<NamCatalog>) {
         self.nam_catalog = catalog;
+    }
+
+    /// The models folder every `nam_models_dir` answers from now on.
+    pub const fn set_models_dir(&mut self, dir: &'static str) {
+        self.models_dir = dir;
     }
 
     /// No gate dot unless a scene sets readings (DESIGN D-4), so other scenes draw no dot.
