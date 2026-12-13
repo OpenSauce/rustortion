@@ -163,6 +163,11 @@ impl StatusSlot {
         }
     }
 
+    /// Whether the line reported under `key` is the one showing.
+    pub fn shows(&self, key: &str) -> bool {
+        self.line.as_ref().is_some_and(|l| l.key == Some(key))
+    }
+
     /// [`Self::report`] at a given time, so timers can be driven explicitly.
     pub fn report_at(
         &mut self,
@@ -632,6 +637,17 @@ mod tests {
         slot.report(StatusKind::Error, "Could not save 'Lead'", None);
         slot.withdraw("clip-in");
         assert_eq!(shown_text(&slot), Some("Could not save 'Lead'"));
+    }
+
+    #[test]
+    fn shows_is_true_only_while_that_keyed_line_is_the_one_up() {
+        let mut slot = StatusSlot::default();
+        assert!(!slot.shows("clip-in"), "an empty slot");
+        slot.report_as("clip-in", StatusKind::Warning, "Input clipped", None);
+        assert!(slot.shows("clip-in"));
+        assert!(!slot.shows("ir-missing"), "another key");
+        slot.report(StatusKind::Error, "Could not save 'Lead'", None);
+        assert!(!slot.shows("clip-in"), "replaced by a line with no key");
     }
 
     #[test]

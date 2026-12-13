@@ -28,7 +28,7 @@ use crate::components::status_slot::{self, HintKey, StatusAction, StatusKind, St
 use crate::components::widgets::common::SPACING_NORMAL;
 use crate::components::widgets::gate_dot::{self, DotState};
 use crate::handlers::hotkey::HotkeyHandler;
-use crate::handlers::preset::PresetHandler;
+use crate::handlers::preset::{IR_STILL_OFF, PresetHandler};
 use crate::history::{self, Group, HistoryHandle, Snapshot};
 use crate::i18n::{self, fill};
 use crate::messages::{
@@ -601,7 +601,9 @@ impl<B: ParamBackend> SharedApp<B> {
         if !step.posts_line {
             self.status.withdraw(history::UNDO_LINE);
         }
-        if let Some(old) = step.kept.filter(|_| moved) {
+        // The same switch's IR line stays up: it asks for an answer, this one only tells (C2).
+        let ir_line = self.status.shows(IR_STILL_OFF);
+        if let Some(old) = step.kept.filter(|_| moved && !ir_line) {
             report_undoable(&mut self.status, fill(tr!(status_edits_kept), &[&old]));
         }
         self.retext_history_hints();
