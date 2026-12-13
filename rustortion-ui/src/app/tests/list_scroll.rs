@@ -131,7 +131,8 @@ mod layout {
                 Message::TabSelected(Tab::Nam),
             ),
             (mode(ListMode::Models), mode(ListMode::Irs)),
-            (filter("IR 0"), filter("")),
+            // Every row matches, so the results overflow too: only the put-back tops them.
+            (filter("IR"), filter("")),
             (tuner(), tuner()),
             (Message::OpenSettingsSheet, Message::CloseSettingsSheet),
         ] {
