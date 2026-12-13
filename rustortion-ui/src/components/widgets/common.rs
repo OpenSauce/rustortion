@@ -246,21 +246,41 @@ pub fn sub_head(label: &str) -> Element<'_, Message> {
         .into()
 }
 
+/// GLYPH-1: px down (+) or up (−) that put a glyph's ink on the centre of its cell (`.0`), or
+/// of the capitals of the body text beside it (`.1`), which draw about 1 px above their line's
+/// centre. A font centres the line box, not the ink. ⏻ is the icon font's at `ICON_FONT_SIZE`,
+/// the rest Inter's at `GLYPH_SIZE`.
+fn glyph_nudge(glyph: &str) -> (f32, f32) {
+    match glyph {
+        "\u{23fb}" => (1.0, 0.0),
+        "\u{2304}" => (-2.0, -3.0),
+        "\u{203a}" => (0.0, -1.0),
+        "\u{2191}" | "\u{2193}" => (0.5, 0.0),
+        // ↩ ↪, on the bar words' baseline (user, RL-3d2 review).
+        "\u{21a9}" | "\u{21aa}" => (1.0, 0.0),
+        _ => (0.0, 0.0),
+    }
+}
+
+/// ⌄ or › beside a word of body text: top-aligned with the word, it sits on the word's first
+/// line with its ink on the centre of the capitals (GLYPH-1).
+pub fn caret(glyph: &str) -> text::Text<'_> {
+    // The font box stays centred in its line, so the line's height carries the nudge.
+    let line = 2.0f32.mul_add(glyph_nudge(glyph).1, TYPE_BODY * 1.3);
+    text(glyph)
+        .font(EMBEDDED_FONT)
+        .size(GLYPH_SIZE)
+        .line_height(text::LineHeight::Absolute(line.into()))
+        .style(theme::text_meta)
+}
+
 /// A glyph centred in a 22 × 22 cell, with no background at rest.
 pub fn icon_button(
     icon: &str,
     message: Option<Message>,
     style: fn(&iced::Theme, button::Status) -> button::Style,
 ) -> Element<'_, Message> {
-    icon_cell(text(icon).size(GLYPH_SIZE), message, style)
-}
-
-fn icon_cell(
-    glyph: text::Text<'_>,
-    message: Option<Message>,
-    style: fn(&iced::Theme, button::Status) -> button::Style,
-) -> Element<'_, Message> {
-    sized_cell(glyph, ICON_CELL, message, style)
+    sized_cell(icon, text(icon).size(GLYPH_SIZE), ICON_CELL, message, style)
 }
 
 /// ↑ ↓ ×: a glyph centred in a [`TARGET_CELL`] (WCAG 2.5.8).
@@ -269,17 +289,21 @@ pub fn target_button(
     message: Option<Message>,
     style: fn(&iced::Theme, button::Status) -> button::Style,
 ) -> Element<'_, Message> {
-    sized_cell(text(glyph).size(GLYPH_SIZE), TARGET_CELL, message, style)
+    let drawn = text(glyph).size(GLYPH_SIZE);
+    sized_cell(glyph, drawn, TARGET_CELL, message, style)
 }
 
-fn sized_cell(
-    glyph: text::Text<'_>,
+/// `drawn` (the glyph `mark` in its font and size) in a square cell, its ink on the centre.
+fn sized_cell<'a>(
+    mark: &str,
+    drawn: text::Text<'a>,
     size: f32,
     message: Option<Message>,
     style: fn(&iced::Theme, button::Status) -> button::Style,
-) -> Element<'_, Message> {
+) -> Element<'a, Message> {
+    let nudge = glyph_nudge(mark).0;
     button(
-        glyph
+        drawn
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::Center)
@@ -287,7 +311,12 @@ fn sized_cell(
     )
     .width(size)
     .height(size)
-    .padding(0)
+    // The centred glyph moves by half the padding; the cell keeps its size.
+    .padding(Padding {
+        top: (2.0 * nudge).max(0.0),
+        bottom: (-2.0 * nudge).max(0.0),
+        ..Padding::ZERO
+    })
     .style(style)
     .on_press_maybe(message)
     .into()
@@ -413,8 +442,9 @@ pub fn power_button(bypassed: bool, message: Message, label: &str) -> Element<'_
     } else {
         theme::bypass_on_button
     };
+    let drawn = icon(Icon::Power).size(ICON_FONT_SIZE);
     tip(
-        icon_cell(icon(Icon::Power).size(ICON_FONT_SIZE), Some(message), style),
+        sized_cell(Icon::Power.glyph(), drawn, ICON_CELL, Some(message), style),
         label,
         tooltip::Position::Bottom,
     )

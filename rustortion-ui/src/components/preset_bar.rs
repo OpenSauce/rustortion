@@ -18,7 +18,7 @@ use crate::i18n::fill;
 use crate::messages::{Message, PresetGuiMessage, PresetMessage};
 use crate::theme::{
     self, FIELD_HEIGHT, GLYPH_SIZE, Palette, RADIUS, SPACE_M, SPACE_S, SPACE_XS, SPACE_XXS,
-    TARGET_CELL, TYPE_BODY, TYPE_META,
+    TYPE_BODY, TYPE_META,
 };
 use crate::tr;
 use rustortion_core::preset::PresetRef;
@@ -38,8 +38,6 @@ const FIELD_LEAD: f32 = SPACE_M;
 const PROMPT_LEAD: f32 = 16.0;
 /// Between `Revert`'s box and `↩` (TB-2).
 const HISTORY_LEAD: f32 = SPACE_S;
-/// How far below the cell's centre `↩ ↪` sit, onto the words' baseline.
-const HISTORY_GLYPH_DROP: f32 = 1.0;
 /// The pick list's vertical padding, so a 13 px line makes a 22 px field.
 const FIELD_PAD_Y: f32 = (FIELD_HEIGHT - TYPE_BODY * 1.3) / 2.0;
 /// The chevrons the app already draws (TB-4), and the history glyphs (F-17).
@@ -516,12 +514,12 @@ impl PresetBar {
         let steps = &model.steps;
         let history = row![
             hint(
-                history_glyph(UNDO_GLYPH, model.undo_message()),
+                target_button(UNDO_GLYPH, model.undo_message(), theme::icon_button),
                 HintKey::Named(UNDO_HINT),
                 history::hint_text(true, steps.undo.as_deref()),
             ),
             hint(
-                history_glyph(REDO_GLYPH, model.redo_message()),
+                target_button(REDO_GLYPH, model.redo_message(), theme::icon_button),
                 HintKey::Named(REDO_HINT),
                 history::hint_text(false, steps.redo.as_deref()),
             ),
@@ -596,29 +594,6 @@ impl PresetBar {
             .align_y(Alignment::Center)
             .into()
     }
-}
-
-/// `↩` / `↪`: a 24 px glyph cell (`target_button`) whose glyph sits 1 px lower, on the bar
-/// text's baseline (user, RL-3d2 review).
-fn history_glyph(glyph: &'static str, message: Option<Message>) -> Element<'static, Message> {
-    button(
-        text(glyph)
-            .size(GLYPH_SIZE)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center),
-    )
-    .width(TARGET_CELL)
-    .height(TARGET_CELL)
-    // The centred glyph moves by half the top padding.
-    .padding(Padding {
-        top: 2.0 * HISTORY_GLYPH_DROP,
-        ..Padding::ZERO
-    })
-    .style(theme::icon_button)
-    .on_press_maybe(message)
-    .into()
 }
 
 /// A recording in progress: when it started and how long it has run as of the last tick.
