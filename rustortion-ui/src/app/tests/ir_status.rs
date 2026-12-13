@@ -1,11 +1,13 @@
 //! RL-3h: the IR status on CAB through `SharedApp`, and the one re-fetch of the IR list once
 //! the backend can give all of it (SG-14, C-10, LB-5). RL-4d2: the IR folder rescan (N-1).
+//! NAM-EMPTY-a: what either rescan says in the status slot (N-3).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
 use crate::components::ir_cabinet_control::IrStatus;
 use crate::components::minimap::{Block, BlockState};
+use crate::components::status_slot::Shown;
 
 const FACTORY: &str = "Factory/4x12";
 const USER: &str = "User/My Cab";
@@ -21,6 +23,8 @@ struct IrBackend {
     folder: Mutex<Result<(Vec<String>, bool), String>>,
     /// Every `set_ir`, in order.
     loads: Mutex<Vec<String>>,
+    /// What a models rescan returns.
+    models: Mutex<Result<usize, String>>,
 }
 
 impl IrBackend {
@@ -32,7 +36,12 @@ impl IrBackend {
             fetches: AtomicUsize::new(0),
             folder: Mutex::new(Err("no rescan staged".to_owned())),
             loads: Mutex::new(Vec::new()),
+            models: Mutex::new(Ok(0)),
         }
+    }
+
+    fn models_rescan_gives(&self, result: Result<usize, &str>) {
+        *self.models.lock().unwrap() = result.map_err(str::to_owned);
     }
 
     /// The IR folder as the next rescan will list it.
@@ -108,7 +117,7 @@ impl ParamBackend for IrBackend {
         None
     }
     fn rescan_nam_models(&self) -> Result<usize, String> {
-        Ok(0)
+        self.models.lock().unwrap().clone()
     }
     fn ir_dir(&self) -> Option<std::path::PathBuf> {
         None
@@ -333,4 +342,133 @@ fn a_rescan_that_finds_the_missing_ir_loads_it_once() {
     rescan(&mut app);
     assert_eq!(app.backend.loads(), [GONE]);
     assert_eq!(app.history.len(), steps, "a rescan is not an edit");
+}
+
+// -- What a rescan says in the status slot (NAM-EMPTY-a, ruling N-3) --------------
+
+/// The slot's line, if one shows.
+fn line(app: &SharedApp<IrBackend>) -> Option<(StatusKind, String)> {
+    match app.status.shown(app.bar_state())? {
+        Shown::Line { kind, text, .. } => Some((kind, text.to_owned())),
+        Shown::Hint(_) => None,
+    }
+}
+
+fn rescan_models(app: &mut SharedApp<IrBackend>) {
+    let _ = app.update(Message::Nam(NamTabMessage::Rescan));
+}
+
+fn plain_app() -> SharedApp<IrBackend> {
+    shell_app(IrBackend::new(&[FACTORY], true), Some(FACTORY))
+}
+
+#[test]
+fn a_models_rescan_says_how_many_it_found() {
+    let mut app = plain_app();
+    let steps = app.history.len();
+    app.backend.models_rescan_gives(Ok(7));
+    rescan_models(&mut app);
+    assert_eq!(
+        line(&app),
+        Some((StatusKind::Info, "Found 7 models".to_owned()))
+    );
+    assert_eq!(app.history.len(), steps, "a rescan is not an edit");
+}
+
+#[test]
+fn a_models_rescan_that_finds_nothing_says_nothing() {
+    let mut app = plain_app();
+    app.backend.models_rescan_gives(Ok(0));
+    rescan_models(&mut app);
+    assert_eq!(line(&app), None);
+}
+
+#[test]
+fn a_failed_models_rescan_says_why() {
+    let mut app = plain_app();
+    app.backend.models_rescan_gives(Err("x"));
+    rescan_models(&mut app);
+    assert_eq!(
+        line(&app),
+        Some((
+            StatusKind::Error,
+            "Could not rescan the models folder: x".to_owned()
+        ))
+    );
+}
+
+/// A failure line is sticky; the rescan that then works must not leave it standing.
+#[test]
+fn a_rescan_that_works_takes_its_failure_line_down() {
+    let mut app = plain_app();
+    app.backend.models_rescan_gives(Err("x"));
+    rescan_models(&mut app);
+    app.backend.models_rescan_gives(Ok(7));
+    rescan_models(&mut app);
+    assert_eq!(
+        line(&app),
+        Some((StatusKind::Info, "Found 7 models".to_owned()))
+    );
+
+    app.backend.models_rescan_gives(Err("x"));
+    rescan_models(&mut app);
+    app.backend.models_rescan_gives(Ok(0));
+    rescan_models(&mut app);
+    assert_eq!(line(&app), None);
+}
+
+#[test]
+fn an_ir_rescan_says_how_many_it_found() {
+    let mut app = plain_app();
+    app.backend.folder_holds(&[FACTORY, USER, GONE], true);
+    rescan(&mut app);
+    assert_eq!(
+        line(&app),
+        Some((StatusKind::Info, "Found 3 IRs".to_owned()))
+    );
+}
+
+#[test]
+fn an_ir_rescan_that_finds_nothing_says_nothing() {
+    let mut app = plain_app();
+    app.backend.folder_holds(&[], true);
+    rescan(&mut app);
+    assert!(app.ir_cabinet_control.available_irs().is_empty());
+    assert_eq!(line(&app), None);
+}
+
+#[test]
+fn a_failed_ir_rescan_says_why() {
+    let mut app = plain_app();
+    app.backend.folder_fails("x");
+    rescan(&mut app);
+    assert_eq!(
+        line(&app),
+        Some((
+            StatusKind::Error,
+            "Could not rescan the IR folder: x".to_owned()
+        ))
+    );
+}
+
+#[test]
+fn a_rescans_found_line_never_covers_a_showing_warning() {
+    // SS-3: info stays under a warning or error until that one is dismissed.
+    let warning = || Some((StatusKind::Warning, "Output is clipping".to_owned()));
+    let mut app = plain_app();
+    app.status
+        .report(StatusKind::Warning, "Output is clipping", None);
+
+    app.backend.models_rescan_gives(Ok(7));
+    rescan_models(&mut app);
+    assert_eq!(line(&app), warning());
+
+    app.backend.folder_holds(&[FACTORY, USER], true);
+    rescan(&mut app);
+    assert_eq!(line(&app), warning());
+
+    // A failure is an error, which does replace it.
+    app.backend.models_rescan_gives(Err("x"));
+    rescan_models(&mut app);
+    assert_eq!(line(&app).map(|(kind, _)| kind), Some(StatusKind::Error));
 }

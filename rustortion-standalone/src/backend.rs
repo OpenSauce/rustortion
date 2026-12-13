@@ -169,7 +169,7 @@ impl ParamBackend for StandaloneBackend {
     }
 
     fn nam_models_dir(&self) -> Option<std::path::PathBuf> {
-        Some(std::path::PathBuf::from(self.manager.nam_dir()))
+        Some(self.manager.nam_dir_shown())
     }
 
     fn rescan_nam_models(&self) -> Result<usize, String> {

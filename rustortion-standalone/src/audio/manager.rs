@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -6,7 +7,7 @@ use anyhow::{Context, Result};
 use jack::{AsyncClient, Client, ClientOptions};
 use log::{error, info, warn};
 
-use crate::audio::ir_folder::IrFolder;
+use crate::audio::ir_folder::{self, IrFolder};
 use crate::audio::jack::{NotificationHandler, ProcessHandler};
 use crate::settings::{AudioSettings, Settings};
 use rustortion_core::amp::stages::{StageMeter, clipper};
@@ -35,7 +36,24 @@ pub struct Manager {
     /// Live NAM models directory — the single source of truth the NAM tab
     /// displays and rescans. Updated whenever a rescan succeeds (from the
     /// settings dialog or the NAM tab) so the displayed path never drifts.
-    nam_dir: Mutex<String>,
+    nam_dir: Mutex<NamDir>,
+}
+
+/// The NAM models folder two ways: as stored in settings (what a rescan scans) and as the
+/// NAM tab shows and opens it, absolute (N-1).
+struct NamDir {
+    stored: String,
+    shown: PathBuf,
+}
+
+impl NamDir {
+    /// Resolve after the scan, which creates a missing folder: only an existing one canonicalises.
+    fn new(stored: &str) -> Self {
+        Self {
+            stored: stored.to_owned(),
+            shown: ir_folder::resolved(Path::new(stored)),
+        }
+    }
 }
 
 impl Manager {
@@ -110,7 +128,7 @@ impl Manager {
 
         let manager = Self {
             active_client,
-            nam_dir: Mutex::new(settings.nam_dir.clone()),
+            nam_dir: Mutex::new(NamDir::new(&settings.nam_dir)),
             current_settings: settings.clone(),
             tuner_handle,
             engine_handle,
@@ -282,15 +300,15 @@ impl Manager {
                 // truth the NAM tab displays/rescans) reflects the path
                 // that was just scanned.
                 if let Ok(mut d) = self.nam_dir.lock() {
-                    *d = dir.to_string();
+                    *d = NamDir::new(dir);
                 }
                 info!("Rescanned NAM directory '{dir}': {count} model(s) loaded");
                 Ok(count)
             }
             Err(e) => {
-                let msg = format!("Failed to rescan NAM directory '{dir}': {e}");
-                error!("{msg}");
-                Err(msg)
+                error!("Failed to rescan NAM directory '{dir}': {e:#}");
+                // The root cause alone: the status line already says what failed.
+                Err(e.root_cause().to_string())
             }
         }
     }
@@ -299,9 +317,18 @@ impl Manager {
     /// settings dialog edits and rescans against. Returns the last successfully
     /// scanned directory (or the configured default if none has been scanned).
     pub fn nam_dir(&self) -> String {
-        self.nam_dir
-            .lock()
-            .map_or_else(|_| self.current_settings.nam_dir.clone(), |d| d.clone())
+        self.nam_dir.lock().map_or_else(
+            |_| self.current_settings.nam_dir.clone(),
+            |d| d.stored.clone(),
+        )
+    }
+
+    /// [`Self::nam_dir`] as an absolute path, for the NAM tab to show and open (N-1).
+    pub fn nam_dir_shown(&self) -> PathBuf {
+        self.nam_dir.lock().map_or_else(
+            |_| ir_folder::resolved(Path::new(&self.current_settings.nam_dir)),
+            |d| d.shown.clone(),
+        )
     }
 
     pub fn sample_rate(&self) -> usize {
@@ -401,5 +428,28 @@ mod tests {
         assert_eq!(gate.level, 0.0);
         assert!(!gate.open);
         assert_eq!(out[1], None);
+    }
+
+    /// N-1: the default `./nam` is relative to the working directory; the NAM tab shows
+    /// where that is, and the rescan keeps scanning the folder as stored.
+    #[test]
+    fn a_relative_models_folder_is_shown_absolute_and_stored_as_typed() {
+        // Tests run in the crate directory; the scratch folder is under the build directory.
+        let relative = format!("../target/nam-dir-tests/shown-{}", std::process::id());
+        let on_disk = Path::new(env!("CARGO_MANIFEST_DIR")).join(&relative);
+        std::fs::create_dir_all(&on_disk).unwrap();
+        let dir = NamDir::new(&relative);
+        let canonical = on_disk.canonicalize().unwrap();
+        std::fs::remove_dir_all(&on_disk).unwrap();
+
+        assert_eq!(dir.stored, relative);
+        assert!(dir.shown.is_absolute());
+        assert_eq!(dir.shown, canonical);
+        assert!(!dir.shown.to_string_lossy().contains(".."));
+
+        // Not there (and not created by this): still absolute, under the working directory.
+        let missing = NamDir::new("./nam-dir-tests-not-here");
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(missing.shown, cwd.join("nam-dir-tests-not-here"));
     }
 }

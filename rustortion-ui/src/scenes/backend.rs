@@ -9,7 +9,7 @@ use rustortion_core::preset::InputFilterConfig;
 use rustortion_core::preset::stage_config::StageConfig;
 use rustortion_core::tuner::TunerInfo;
 
-use crate::backend::{Capabilities, ExternalEvent, ParamBackend};
+use crate::backend::{Capabilities, ExternalEvent, NamCatalog, ParamBackend};
 
 /// Device rate every scene runs at.
 pub const SCENE_SAMPLE_RATE: u32 = 48_000;
@@ -59,6 +59,8 @@ pub struct SceneBackend {
     /// The trims in dB, as `f32` bits.
     input_trim: AtomicU32,
     output_trim: AtomicU32,
+    /// The catalog state a scene shows in place of the process-wide registry's; `None` reads it.
+    nam_catalog: Option<NamCatalog>,
 }
 
 /// A meter reading at `db`.
@@ -99,6 +101,7 @@ impl SceneBackend {
             peaks_db: (SCENE_IN_PEAK_DB, SCENE_PEAK_DB),
             input_trim: AtomicU32::new(0),
             output_trim: AtomicU32::new(0),
+            nam_catalog: None,
         }
         .without_stage_meters()
     }
@@ -106,6 +109,12 @@ impl SceneBackend {
     /// Every poll from now on reads these IN and OUT peaks, in dBFS.
     pub const fn set_peaks_db(&mut self, input: f32, output: f32) {
         self.peaks_db = (input, output);
+    }
+
+    /// Every `nam_catalog` from now on answers `catalog`, whatever the registry holds; `None`
+    /// goes back to the registry.
+    pub const fn set_nam_catalog(&mut self, catalog: Option<NamCatalog>) {
+        self.nam_catalog = catalog;
     }
 
     /// No gate dot unless a scene sets readings (DESIGN D-4), so other scenes draw no dot.
@@ -193,6 +202,10 @@ impl ParamBackend for SceneBackend {
         Err("scene backend has no models folder".to_owned())
     }
 
+    fn nam_catalog(&self) -> NamCatalog {
+        self.nam_catalog.unwrap_or_else(NamCatalog::from_registry)
+    }
+
     fn ir_dir(&self) -> Option<PathBuf> {
         Some(PathBuf::from(self.ir_dir))
     }
@@ -213,5 +226,28 @@ impl ParamBackend for SceneBackend {
             *slot = *reading;
         }
         Some(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// NAM-EMPTY-a: a scene shows any catalog state without emptying the shared registry.
+    #[test]
+    fn a_set_catalog_state_wins_over_the_registry() {
+        let mut backend = SceneBackend::plugin();
+        // Unset, the registry answers as a scanned one: never `NotScanned`.
+        assert_ne!(backend.nam_catalog(), NamCatalog::NotScanned);
+        for state in [
+            NamCatalog::NotScanned,
+            NamCatalog::Empty,
+            NamCatalog::Listed,
+        ] {
+            backend.set_nam_catalog(Some(state));
+            assert_eq!(backend.nam_catalog(), state);
+        }
+        backend.set_nam_catalog(None);
+        assert_ne!(backend.nam_catalog(), NamCatalog::NotScanned);
     }
 }

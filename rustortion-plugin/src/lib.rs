@@ -12,7 +12,7 @@ use rustortion_core::preset::InputFilterConfig;
 use rustortion_core::tuner::{Tuner, TunerHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, TryLockError};
 
 mod backend;
 mod editor;
@@ -52,9 +52,24 @@ pub fn user_ir_dir() -> std::path::PathBuf {
 /// so later activations reuse it and only an explicit rescan parses again.
 static NAM_SCANNED: Mutex<bool> = Mutex::new(false);
 
+/// Whether this process has parsed the user NAM folder (the editor's catalog state, N-2).
+pub(crate) fn nam_scanned() -> bool {
+    is_scanned(&NAM_SCANNED)
+}
+
+/// `scanned`, read without waiting: a scan in progress holds the lock, and is not done yet.
+fn is_scanned(scanned: &Mutex<bool>) -> bool {
+    match scanned.try_lock() {
+        Ok(done) => *done,
+        Err(TryLockError::Poisoned(done)) => *done.into_inner(),
+        Err(TryLockError::WouldBlock) => false,
+    }
+}
+
 /// Parse every `.nam` in `dir` into the global registry; the body of an explicit rescan.
 pub(crate) fn load_nam_models(dir: &Path) -> Result<usize, String> {
-    let loader = rustortion_core::nam::NamLoader::new(dir).map_err(|e| e.to_string())?;
+    let loader =
+        rustortion_core::nam::NamLoader::new(dir).map_err(|e| e.root_cause().to_string())?;
     rustortion_core::nam::registry::init_from_loader(&loader);
     Ok(loader.available_names().len())
 }
@@ -2200,7 +2215,7 @@ mod tests {
     use rustortion_core::amp::stages::level::LevelConfig;
     use rustortion_core::preset::stage_config::StageConfig;
     use rustortion_ui::app::SharedApp;
-    use rustortion_ui::backend::ParamBackend;
+    use rustortion_ui::backend::{NamCatalog, ParamBackend};
     use rustortion_ui::messages::{Message, PresetMessage};
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::{Cell, RefCell};
@@ -4350,9 +4365,27 @@ mod tests {
         };
         let scanned = Mutex::new(false);
         let mut plugin = plugin_with_params(0, 0);
+        // NAM-EMPTY-a: no scan yet, so the catalog is not known to be empty.
+        let catalog = || backend::nam_catalog_given(is_scanned(&scanned));
+        assert_eq!(catalog(), NamCatalog::NotScanned);
+        // The editor's own read is of the process's flag, which no test sets (only the
+        // ignored bench does): read-only here, and checked only while it is still unset.
+        let editors = gui_backend(&plugin).nam_catalog();
+        if !nam_scanned() {
+            assert_eq!(editors, NamCatalog::NotScanned);
+        }
 
         activate_from(&mut plugin, SR, &ir_dir, &nam_dir, &scanned);
         assert!(has("ps2_first"));
+        assert_eq!(catalog(), NamCatalog::Listed);
+        // Models listed by a rescan before any activation: listed, whatever the flag says.
+        assert_eq!(backend::nam_catalog_given(false), NamCatalog::Listed);
+        // A scan in progress holds the flag's lock: not scanned yet, and no wait.
+        let scanning = Mutex::new(true);
+        let held = scanning.lock().unwrap();
+        assert!(!is_scanned(&scanning));
+        drop(held);
+        assert!(is_scanned(&scanning));
         plugin.deactivate();
 
         std::fs::copy(&fixture, nam_dir.join("ps2_second.nam")).unwrap();

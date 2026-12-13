@@ -112,7 +112,7 @@ impl IrFolder {
 }
 
 /// `dir` as an absolute path: canonical when it exists, else joined to the working directory.
-fn resolved(dir: &Path) -> PathBuf {
+pub(crate) fn resolved(dir: &Path) -> PathBuf {
     dir.canonicalize()
         .or_else(|_| std::path::absolute(dir))
         .unwrap_or_else(|_| dir.to_path_buf())

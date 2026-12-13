@@ -444,6 +444,9 @@ pub struct Translations {
     pub status_recorded: &'static str,
     pub status_record_failed: &'static str,
     pub status_models_found: &'static str,
+    pub status_models_rescan_failed: &'static str,
+    pub status_irs_found: &'static str,
+    pub status_irs_rescan_failed: &'static str,
     pub status_settings_discarded: &'static str,
     pub status_language_not_saved: &'static str,
 
@@ -875,6 +878,9 @@ pub static EN: Translations = Translations {
     status_recorded: "Recorded {} to {}",
     status_record_failed: "Could not start recording: {}",
     status_models_found: "Found {} models",
+    status_models_rescan_failed: "Could not rescan the models folder: {}",
+    status_irs_found: "Found {} IRs",
+    status_irs_rescan_failed: "Could not rescan the IR folder: {}",
     status_settings_discarded: "Changes were not applied",
     status_language_not_saved: "Could not save the language: {}",
 
@@ -1297,6 +1303,9 @@ pub static ZH_CN: Translations = Translations {
     status_recorded: "已录制 {}，保存到 {}",
     status_record_failed: "无法开始录音：{}",
     status_models_found: "找到 {} 个模型",
+    status_models_rescan_failed: "无法重新扫描模型文件夹：{}",
+    status_irs_found: "找到 {} 个 IR",
+    status_irs_rescan_failed: "无法重新扫描 IR 文件夹：{}",
     status_settings_discarded: "更改未应用",
     status_language_not_saved: "无法保存语言：{}",
 
@@ -1636,6 +1645,32 @@ mod tests {
             ),
             ("Could not save the language: {}", "无法保存语言：{}")
         );
+    }
+
+    /// NAM-EMPTY-a: what a rescan from the NAM tab says (N-3).
+    #[test]
+    fn rescan_status_keys_match_the_nam_empty_spec() {
+        let keys: [(Getter, &str, &str); 4] = [
+            (
+                |t| t.status_models_found,
+                "Found {} models",
+                "找到 {} 个模型",
+            ),
+            (
+                |t| t.status_models_rescan_failed,
+                "Could not rescan the models folder: {}",
+                "无法重新扫描模型文件夹：{}",
+            ),
+            (|t| t.status_irs_found, "Found {} IRs", "找到 {} 个 IR"),
+            (
+                |t| t.status_irs_rescan_failed,
+                "Could not rescan the IR folder: {}",
+                "无法重新扫描 IR 文件夹：{}",
+            ),
+        ];
+        for (get, en, zh) in keys {
+            assert_eq!((get(&EN), get(&ZH_CN)), (en, zh));
+        }
     }
 
     /// RL-4 §L: the line for a preset that leaves the IR off, and its action (PR-3).
