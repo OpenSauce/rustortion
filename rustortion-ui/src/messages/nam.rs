@@ -19,4 +19,7 @@ pub enum NamTabMessage {
     ListModeChosen(ListMode),
     Rescan,
     OpenFolder,
+    /// Re-scan the IR folder and re-fetch the IR list (N-1); the selection stays.
+    RescanIrs,
+    OpenIrFolder,
 }

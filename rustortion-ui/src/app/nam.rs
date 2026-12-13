@@ -1,5 +1,6 @@
 use super::SharedApp;
 use crate::backend::ParamBackend;
+use crate::components::ir_cabinet_control::IrStatus;
 use crate::components::nam_browser::{self, ListMode, selection::ChainEdit};
 use crate::components::status_slot::HintKey;
 use crate::messages::{Message, NamTabMessage, StatusMessage};
@@ -52,6 +53,37 @@ impl<B: ParamBackend> SharedApp<B> {
                     log::warn!("No NAM models directory to open");
                 }
             }
+            NamTabMessage::RescanIrs => self.rescan_irs(),
+            NamTabMessage::OpenIrFolder => {
+                if let Some(dir) = self.backend.ir_dir() {
+                    crate::platform::open_directory(&dir);
+                } else {
+                    log::warn!("No IR folder to open");
+                }
+            }
+        }
+    }
+
+    /// Rescan the IR folder and re-fetch the list (N-1). The selection stays as it is.
+    fn rescan_irs(&mut self) {
+        let before = self.ir_cabinet_control.ir_status();
+        match self.backend.rescan_irs() {
+            Ok(count) => {
+                log::info!("Rescanned IR folder: {count} found");
+                // The flag before the list, as every fetch reads them (C-10).
+                let complete = self.backend.ir_list_complete();
+                let irs = self.backend.get_available_irs();
+                self.ir_cabinet_control.replace_available_irs(irs, complete);
+                // Its load failed while it was missing, so the engine kept the old cab:
+                // now that the file is there, load it.
+                if before == IrStatus::Missing
+                    && self.ir_cabinet_control.ir_status() == IrStatus::Present
+                    && let Some(name) = self.ir_cabinet_control.get_selected_ir()
+                {
+                    self.backend.set_ir(&name);
+                }
+            }
+            Err(e) => log::error!("Failed to rescan IR folder: {e}"),
         }
     }
 

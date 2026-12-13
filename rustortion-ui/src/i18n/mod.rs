@@ -356,6 +356,7 @@ pub struct Translations {
     pub ir_filter_placeholder: &'static str,
     pub ir_count: &'static str,
     pub ir_empty_hint: &'static str,
+    pub ir_rescan: &'static str,
 
     // NAM tab: stage card
     pub nam_add_stage: &'static str,
@@ -383,6 +384,8 @@ pub struct Translations {
     pub nam_remove_stage_tip: &'static str,
     pub nam_open_folder_tip: &'static str,
     pub nam_rescan_tip: &'static str,
+    pub ir_open_folder_tip: &'static str,
+    pub ir_rescan_tip: &'static str,
 
     // Settings dialog: Engine and Controls
     pub engine_section: &'static str,
@@ -785,6 +788,7 @@ pub static EN: Translations = Translations {
     ir_filter_placeholder: "Filter IRs…",
     ir_count: "IRs",
     ir_empty_hint: "No IRs found.",
+    ir_rescan: "Rescan IRs",
 
     // NAM tab: stage card
     nam_add_stage: "+ NAM",
@@ -812,6 +816,8 @@ pub static EN: Translations = Translations {
     nam_remove_stage_tip: "Remove this NAM stage from the chain.",
     nam_open_folder_tip: "Open the models folder in your file manager.",
     nam_rescan_tip: "Look for new or changed .nam files in the folder and reload the models in use.",
+    ir_open_folder_tip: "Open the IR folder in your file manager.",
+    ir_rescan_tip: "Look for new or removed IR files in the folder.",
 
     // Settings dialog: Engine and Controls
     engine_section: "Engine",
@@ -1204,6 +1210,7 @@ pub static ZH_CN: Translations = Translations {
     ir_filter_placeholder: "筛选 IR…",
     ir_count: "个 IR",
     ir_empty_hint: "未找到 IR。",
+    ir_rescan: "重新扫描 IR",
 
     // NAM tab: stage card
     nam_add_stage: "+ NAM",
@@ -1231,6 +1238,8 @@ pub static ZH_CN: Translations = Translations {
     nam_remove_stage_tip: "从链路中移除这个 NAM 模块。",
     nam_open_folder_tip: "在文件管理器中打开模型文件夹。",
     nam_rescan_tip: "重新扫描文件夹中新增或修改的 .nam 文件，并重新加载正在使用的模型。",
+    ir_open_folder_tip: "在文件管理器中打开 IR 文件夹。",
+    ir_rescan_tip: "重新查找文件夹中新增或删除的 IR 文件。",
 
     // Settings dialog: Engine and Controls
     engine_section: "引擎",
@@ -1377,6 +1386,7 @@ mod tests {
         ),
         ("ir_count", |t| t.ir_count, "IRs"),
         ("ir_empty_hint", |t| t.ir_empty_hint, "No IRs found."),
+        ("ir_rescan", |t| t.ir_rescan, "Rescan IRs"),
         ("nam_add_stage", |t| t.nam_add_stage, "+ NAM"),
         ("nam_after", |t| t.nam_after, "After"),
         ("nam_before", |t| t.nam_before, "Before"),
@@ -1409,7 +1419,7 @@ mod tests {
 
     #[test]
     fn design_a_keys_match_the_spec_in_english() {
-        assert_eq!(DESIGN_A_KEYS.len(), 26);
+        assert_eq!(DESIGN_A_KEYS.len(), 27);
         for (key, get, en) in DESIGN_A_KEYS {
             assert_eq!(get(&EN), *en, "{key}");
         }
@@ -1440,11 +1450,13 @@ mod tests {
         ("nam_remove_stage_tip", |t| t.nam_remove_stage_tip),
         ("nam_open_folder_tip", |t| t.nam_open_folder_tip),
         ("nam_rescan_tip", |t| t.nam_rescan_tip),
+        ("ir_open_folder_tip", |t| t.ir_open_folder_tip),
+        ("ir_rescan_tip", |t| t.ir_rescan_tip),
     ];
 
     #[test]
     fn tip_keys_are_filled_and_translated() {
-        assert_eq!(TIP_KEYS.len(), 11);
+        assert_eq!(TIP_KEYS.len(), 13);
         for (key, get) in TIP_KEYS {
             for lang in LANGUAGES {
                 let value = get(Translations::for_language(*lang));

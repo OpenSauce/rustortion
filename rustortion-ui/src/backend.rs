@@ -117,6 +117,12 @@ pub trait ParamBackend: Send + Sync + 'static {
     /// Returns the number of models now available, or an error string.
     fn rescan_nam_models(&self) -> Result<usize, String>;
 
+    /// The folder the player adds IR files to (shown, and opened by Open Folder), if any.
+    fn ir_dir(&self) -> Option<std::path::PathBuf>;
+    /// Re-scan the IR folder, off the audio thread. Returns the number of IRs now listed,
+    /// or an error string; `get_available_irs` then gives the new list.
+    fn rescan_irs(&self) -> Result<usize, String>;
+
     /// Called by the shared GUI after any stage mutation (add, remove, reorder,
     /// param change, preset load) so the backend can persist the chain state.
     /// Default is a no-op (standalone doesn't need this).

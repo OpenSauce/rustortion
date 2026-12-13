@@ -96,6 +96,12 @@ impl ParamBackend for Engine {
     fn rescan_nam_models(&self) -> Result<usize, String> {
         Ok(0)
     }
+    fn ir_dir(&self) -> Option<PathBuf> {
+        None
+    }
+    fn rescan_irs(&self) -> Result<usize, String> {
+        Ok(0)
+    }
     fn take_stage_meters(&self, out: &mut [Option<StageMeter>]) -> Option<u32> {
         out.fill(None);
         out[0] = Some(StageMeter {

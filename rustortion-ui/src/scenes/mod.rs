@@ -2341,6 +2341,27 @@ mod tests {
         assert_eq!(app.nam_browser.marked_ir_rows(&ctx), ["sm57-right-01"]);
     }
 
+    /// N-1: each host's IR folder reaches the IRs footer; the Models footer keeps its own.
+    #[test]
+    fn the_irs_footer_shows_the_backends_ir_folder() {
+        let app = by_id("standalone-nam-irs-rail-800x600")
+            .expect("scene")
+            .app();
+        let spec = app.nam_browser.footer_spec(&app.nam_view_context(), 0);
+        // Up to the count's word, which is in whatever language another test left set.
+        let summary = format!("{} · 6 ", backend::SCENE_STANDALONE_IR_DIR);
+        assert_eq!(summary, "/home/player/rustortion/impulse_responses · 6 ");
+        assert!(spec.summary.starts_with(&summary), "{}", spec.summary);
+        assert!(matches!(spec.open, Some(NamTabMessage::OpenIrFolder)));
+        assert!(matches!(spec.rescan, NamTabMessage::RescanIrs));
+
+        let app = by_id("standalone-nam-800x600").expect("scene").app();
+        let spec = app.nam_browser.footer_spec(&app.nam_view_context(), 13);
+        assert!(spec.summary.starts_with("./nam · 13 "), "{}", spec.summary);
+        assert!(matches!(spec.open, Some(NamTabMessage::OpenFolder)));
+        assert!(matches!(spec.rescan, NamTabMessage::Rescan));
+    }
+
     #[test]
     fn the_list_mode_moves_only_by_the_switch_and_plus_nam() {
         let mut app = by_id("standalone-nam-800x600").expect("scene").app();

@@ -749,6 +749,25 @@ impl ParamBackend for PluginBackend {
         crate::load_nam_models(&crate::user_nam_dir())
     }
 
+    fn ir_dir(&self) -> Option<std::path::PathBuf> {
+        Some(crate::user_ir_dir())
+    }
+
+    /// A fresh scan of the loader's folder at the loader's rate (the last activation's),
+    /// swapped in for it. GUI thread: `process()` never reads the loader. With no loader yet
+    /// there is no rate to scan at, so the list stays incomplete.
+    fn rescan_irs(&self) -> Result<usize, String> {
+        let Some(current) = self.ir_loader() else {
+            return Err("no IR loader yet: the host has not started the plugin".to_owned());
+        };
+        let rescanned = current.rescanned().map_err(|e| format!("{e:#}"))?;
+        // Not swapped means an activation stored its own loader since: it scanned the folder
+        // after this click, so its list is the answer.
+        self.shared_state
+            .swap_ir_loader_if_current(&current, Arc::new(rescanned));
+        Ok(self.get_available_irs().len())
+    }
+
     /// A level `process()` reads every block, not an engine message a full queue could drop.
     fn set_tuner_enabled(&self, enabled: bool) {
         self.shared_state.set_tuner_enabled(enabled);
@@ -873,5 +892,123 @@ mod tests {
         let loader = IrLoader::new(dir.path(), 48_000).unwrap();
         *shared.ir_loader.lock().unwrap() = Some(Arc::new(loader));
         assert!(backend.ir_list_complete());
+    }
+
+    fn backend_over(shared: &Arc<SharedState>) -> PluginBackend {
+        PluginBackend::new(
+            Arc::new(RustortionParams::default()),
+            GuiContext::new(Arc::new(IdleHost)),
+            shared.clone(),
+        )
+    }
+
+    /// Install a loader over `dir` at `rate`, as an activation does, and return it.
+    fn install_loader(shared: &SharedState, dir: &ScratchDir, rate: usize) -> Arc<IrLoader> {
+        let loader = Arc::new(IrLoader::new(dir.path(), rate).unwrap());
+        *shared.ir_loader.lock().unwrap() = Some(loader.clone());
+        loader
+    }
+
+    #[test]
+    fn the_ir_folder_is_the_per_user_impulse_responses_folder() {
+        let shared = Arc::new(SharedState::default());
+        let dir = backend_over(&shared).ir_dir().expect("a folder");
+        assert!(dir.ends_with("rustortion/impulse_responses"), "{dir:?}");
+        assert_eq!(dir, crate::user_ir_dir());
+    }
+
+    #[test]
+    fn a_rescan_before_the_loader_exists_is_an_error_and_the_list_stays_incomplete() {
+        let shared = Arc::new(SharedState::default());
+        // The rate alone is not enough: the loader is what a rescan scans with.
+        shared
+            .sample_rate
+            .store(48_000.0_f32.to_bits(), Ordering::Relaxed);
+        let backend = backend_over(&shared);
+        assert!(backend.rescan_irs().is_err());
+        assert!(!backend.ir_list_complete());
+        assert!(shared.ir_loader().is_none());
+        assert_eq!(
+            backend.get_available_irs(),
+            crate::factory::factory_ir_names()
+        );
+    }
+
+    #[test]
+    fn a_rescan_lists_a_new_user_ir_keeps_the_factory_irs_and_the_loaders_rate() {
+        let shared = Arc::new(SharedState::default());
+        // The host rate the editor reads differs from the loader's, which is the one kept.
+        shared
+            .sample_rate
+            .store(48_000.0_f32.to_bits(), Ordering::Relaxed);
+        let backend = backend_over(&shared);
+        let dir = ScratchDir::new("rl4d2-rescan");
+        std::fs::write(dir.path().join("old.wav"), "").unwrap();
+        let first = install_loader(&shared, &dir, 44_100);
+        let factory = crate::factory::factory_ir_names();
+        assert!(!factory.is_empty());
+        let before = backend.get_available_irs();
+        assert_eq!(before.len(), factory.len() + 1);
+        assert!(!before.contains(&"new.wav".to_owned()));
+
+        std::fs::write(dir.path().join("new.wav"), "").unwrap();
+        std::fs::remove_file(dir.path().join("old.wav")).unwrap();
+        assert_eq!(backend.get_available_irs(), before, "no rescan yet");
+        assert_eq!(backend.rescan_irs(), Ok(factory.len() + 1));
+
+        let after = backend.get_available_irs();
+        assert!(after.contains(&"new.wav".to_owned()), "{after:?}");
+        assert!(!after.contains(&"old.wav".to_owned()), "{after:?}");
+        for name in &factory {
+            assert!(after.contains(name), "factory IR {name} was dropped");
+        }
+        assert!(backend.ir_list_complete());
+        let loader = shared.ir_loader().expect("a loader");
+        assert!(!Arc::ptr_eq(&loader, &first), "the loader was not replaced");
+        assert_eq!(loader.sample_rate(), 44_100);
+    }
+
+    #[test]
+    fn a_rescan_of_a_missing_folder_is_an_error_and_keeps_the_loader() {
+        let shared = Arc::new(SharedState::default());
+        let backend = backend_over(&shared);
+        let dir = ScratchDir::new("rl4d2-missing");
+        let folder = dir.path().join("impulse_responses");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("kept.wav"), "").unwrap();
+        let loader = Arc::new(IrLoader::new(&folder, 48_000).unwrap());
+        *shared.ir_loader.lock().unwrap() = Some(loader.clone());
+        let before = backend.get_available_irs();
+
+        std::fs::remove_dir_all(&folder).unwrap();
+        let err = backend.rescan_irs().unwrap_err();
+        assert!(err.contains("impulse_responses"), "{err}");
+        assert!(err.contains("not found"), "{err}");
+        assert!(!folder.exists(), "the rescan created the folder");
+        assert!(Arc::ptr_eq(&shared.ir_loader().unwrap(), &loader));
+        assert_eq!(backend.get_available_irs(), before);
+    }
+
+    #[test]
+    fn a_rescanned_loader_only_replaces_the_loader_it_was_scanned_from() {
+        let shared = SharedState::default();
+        let dir = ScratchDir::new("rl4d2-swap");
+        let fresh = || Arc::new(IrLoader::new(dir.path(), 48_000).unwrap());
+
+        // No loader: nothing to replace.
+        assert!(!shared.swap_ir_loader_if_current(&fresh(), fresh()));
+        assert!(shared.ir_loader().is_none());
+
+        let current = install_loader(&shared, &dir, 48_000);
+        let rescanned = fresh();
+        assert!(shared.swap_ir_loader_if_current(&current, rescanned.clone()));
+        assert!(Arc::ptr_eq(&shared.ir_loader().unwrap(), &rescanned));
+
+        // An activation stores its own loader between the scan and the swap: it stays.
+        let activated = install_loader(&shared, &dir, 96_000);
+        assert!(!shared.swap_ir_loader_if_current(&rescanned, fresh()));
+        let held = shared.ir_loader().unwrap();
+        assert!(Arc::ptr_eq(&held, &activated));
+        assert_eq!(held.sample_rate(), 96_000);
     }
 }
