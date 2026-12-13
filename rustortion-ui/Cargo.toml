@@ -28,4 +28,4 @@ serde_json = "1.0"
 # `render` only. png and sha2 are the versions iced_test itself pulls in.
 iced_test = { version = "0.14", optional = true }
 png = { version = "0.18", optional = true }
-sha2 = { version = "0.10", optional = true }
+sha2 = { version = "0.11", optional = true }
