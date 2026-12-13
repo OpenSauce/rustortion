@@ -2,7 +2,7 @@
 //! the constants the layout is built with.
 
 use iced::keyboard::{self, Key};
-use iced::{Color, Event, Point, Size};
+use iced::{Color, Event, Point, Rectangle, Size};
 use rustortion_core::ir::cabinet::DEFAULT_IR_GAIN;
 use rustortion_core::preset::InputFilterConfig;
 
@@ -15,6 +15,7 @@ use crate::components::input_filter_control;
 use crate::components::preset_bar::ShareLooks;
 use crate::components::status_slot::{self, BarState, HintKey, StatusKind, StatusSlot};
 use crate::messages::{Message, SettingsMessage, StatusMessage};
+use crate::tabs::Tab;
 use crate::theme::{ColorTheme, GUTTER};
 
 fn rgb(color: Color) -> [u8; 3] {
@@ -1860,4 +1861,193 @@ fn the_key_tip_scene_is_the_rest_scene_plus_a_panel_above_the_box() {
         .filter(|&(x, y)| pixel(&shown, x, y) == field && pixel(&plain, x, y) != field)
         .count();
     assert!(panel > 2000, "no tooltip panel above the box: {panel} px");
+}
+
+// GLYPH-1: an icon's ink sits on the centre of its cell, or of the cap height on its line.
+
+/// A text (`Some`) or a container such as a button (`None`), and where it shows on screen.
+type Laid = (Option<String>, Rectangle);
+
+/// Every text and container `scene` lays out wholly on screen, in drawing order.
+fn laid_out(scene: &super::Scene) -> Vec<Laid> {
+    use iced::advanced::renderer::Headless;
+    use iced::advanced::widget::Operation;
+    use iced::advanced::widget::operation::{Outcome, black_box};
+    use iced_test::runtime::UserInterface;
+    use iced_test::runtime::user_interface::Cache;
+    use iced_test::selector::{Candidate, Selector};
+
+    assert!(scene.scrolled_to_end.is_none(), "{}: scrolled", scene.id);
+    let app = scene.app();
+    let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+        scene.default_font(),
+        iced::Pixels(crate::theme::TYPE_BODY),
+        Some("tiny-skia"),
+    ))
+    .expect("headless renderer");
+    let (root, cache) = (scene.root(&app), Cache::default());
+    let mut ui = UserInterface::build(root, scene.size, cache, &mut renderer);
+    let mut find = (|candidate: Candidate<'_>| {
+        let text = match candidate {
+            Candidate::Text { content, .. } => Some(content.to_owned()),
+            Candidate::Container { .. } => None,
+            _ => return None,
+        };
+        let (at, seen) = (candidate.bounds(), candidate.visible_bounds()?);
+        let whole = (seen.width - at.width).abs() < 0.01 && (seen.height - at.height).abs() < 0.01;
+        whole.then_some((text, seen))
+    })
+    .find_all();
+    ui.operate(&renderer, &mut black_box(&mut find));
+    match find.finish() {
+        Outcome::Some(all) => all,
+        _ => Vec::new(),
+    }
+}
+
+/// The box of the ink in `area`: the pixels at least a quarter as far from the surface (the
+/// area's commonest colour) as the farthest one there.
+fn ink_box(r: &Rendered, area: Rectangle) -> Option<Rectangle> {
+    let xs = area.x.floor() as u32..((area.x + area.width).ceil() as u32).min(r.width);
+    let ys = area.y.floor() as u32..((area.y + area.height).ceil() as u32).min(r.height);
+    let points = || ys.clone().flat_map(|y| xs.clone().map(move |x| (x, y)));
+    let mut counts = std::collections::HashMap::<[u8; 3], u32>::new();
+    for (x, y) in points() {
+        *counts.entry(pixel(r, x, y)).or_default() += 1;
+    }
+    let surface = counts.into_iter().max_by_key(|&(c, n)| (n, c))?.0;
+    let far = |(x, y): (u32, u32)| colour_distance(pixel(r, x, y), surface);
+    let peak = points().map(far).max().filter(|&peak| peak > 30)?;
+    let ink = || points().filter(|&p| far(p) * 4 >= peak);
+    let (x0, y0) = (ink().map(|p| p.0).min()?, ink().map(|p| p.1).min()?);
+    let (x1, y1) = (ink().map(|p| p.0).max()?, ink().map(|p| p.1).max()?);
+    let size = Size::new((x1 + 1 - x0) as f32, (y1 + 1 - y0) as f32);
+    Some(Rectangle::new(Point::new(x0 as f32, y0 as f32), size))
+}
+
+/// How far below (+) or above (−) its reference the ink centre of each `glyph` in `scene`
+/// sits, with the place named. A `cell` side: against the centre of the glyph's square button.
+/// `cell` 0: against the centre of the capital that starts the text after the glyph.
+fn glyph_offsets(scene: &super::Scene, glyph: &str, cell: f32) -> Vec<(f32, String)> {
+    let r = render(scene).expect("render");
+    let laid = laid_out(scene);
+    let ink = |area: Rectangle| match ink_box(&r, area) {
+        Some(ink) => ink,
+        None => panic!("{}: {glyph}: no ink in {area:?}", scene.id),
+    };
+    let mut found = Vec::new();
+    for (i, (text, at)) in laid.iter().enumerate() {
+        let square = |b: &Rectangle| (b.width - b.height).abs() < 0.01 && b.width <= 24.0;
+        let mut before = laid[..i].iter().rev();
+        let button = before.find(|(t, b)| t.is_none() && square(b) && b.contains(at.center()));
+        let label = laid[i + 1..].iter().find(|l| l.0.is_some());
+        let (centre, reference, what) = match (button, label) {
+            _ if text.as_deref() != Some(glyph) => continue,
+            (Some((_, b)), _) if (b.width - cell).abs() < 0.01 => {
+                let aside = ink(*b).center_x() - b.center_x();
+                assert!(
+                    aside.abs() <= 1.0,
+                    "{}: {glyph} is {aside} px aside",
+                    scene.id
+                );
+                (ink(*b).center_y(), b.center_y(), "cell")
+            }
+            // A caret has a column of its own; `›` set in the chain's sentence has only its ink's.
+            (None, Some((_, label))) if cell == 0.0 && at.width > 10.0 => {
+                // The label's first line, then the rows of its first letter: a capital or a digit.
+                let line = Rectangle {
+                    height: 17.0,
+                    ..*label
+                };
+                let cap = ink(Rectangle {
+                    x: ink(line).x,
+                    width: 6.0,
+                    ..line
+                });
+                assert!(
+                    (9.0..=10.0).contains(&cap.height),
+                    "{}: {label:?}: {cap:?}",
+                    scene.id
+                );
+                let caret = ink(Rectangle {
+                    x: at.x,
+                    width: at.width,
+                    ..line
+                });
+                (caret.center_y(), cap.center_y(), "cap")
+            }
+            _ => continue,
+        };
+        let place = format!("{}: {glyph} at ({:.0}, {:.0})", scene.id, at.x, at.y);
+        let centres = format!("ink centre {centre}, {what} centre {reference}");
+        found.push((centre - reference, format!("{place}: {centres}")));
+    }
+    found
+}
+
+/// Stage cards on, bypassed and collapsed, Collapse All, the bar's ‹ › ⚙.
+const AMP_GLYPHS: &str = "⏻22x5 ⌄22x3 ›22x1 ↑24x5 ↓24x5 ×24x5 ⌄0x1 ‹24x1 ›24x1 ⚙22x1";
+/// Per scene: each glyph, the side of its cell (0: a caret beside a word) and how many of it
+/// the scene shows whole. Rail and Sauce Dark for each place that has both.
+#[rustfmt::skip]
+const GLYPHS: &[(&str, &str)] = &[
+    ("standalone-amp-rail-800x600", AMP_GLYPHS),
+    ("standalone-amp-sauce-dark-800x600", AMP_GLYPHS),
+    // Cards that start on another fraction of a pixel than the AMP tab's.
+    ("standalone-effects-rail-800x600", "⏻22x3 ⌄22x2 ›22x1 ↑24x3 ↓24x3 ×24x3 ⌄0x1"),
+    // The NAM unit and the Cabinet IR unit under it, each on and off; a model folder.
+    ("standalone-nam-800x600", "⏻22x2 ↑24x1 ↓24x1 ×24x1 ⌄0x1 ›0x1"),
+    ("standalone-nam-bypassed-800x600", "⏻22x2 ↑24x1 ↓24x1 ×24x1 ⌄0x1"),
+    ("standalone-nam-cab-bypassed-800x600", "⏻22x2 ↑24x1 ↓24x1 ×24x1"),
+    // IR folders open and closed, at depths 0 and 1.
+    ("standalone-nam-irs-rail-800x600", "⌄0x2 ›0x3"),
+    ("standalone-nam-irs-800x600", "⌄0x2 ›0x3"),
+    // The filter's ×; the CABINET tab's ⏻ on and off; the slot's ×; ↩ ↪.
+    ("standalone-nam-irs-filtered-800x600", "×22x1"),
+    ("plugin-nam-none-900x700", "×22x1 ⚙22x1"),
+    ("standalone-cabinet-rail-800x600", "⏻22x1"),
+    ("standalone-cabinet-bypassed-rail-800x600", "⏻22x1"),
+    ("plugin-cabinet-900x700", "⏻22x1"),
+    ("standalone-status-clip-rail-800x600", "×24x5"),
+    ("standalone-bar-undo-redo-rail-800x600", "↩24x1 ↪24x1"),
+];
+
+#[test]
+fn every_glyph_sits_on_the_centre_of_its_cell_or_of_the_capitals_on_its_line() {
+    let scene = |id| by_id(id).expect("scene");
+    // Every stage collapsed: Expand All's ›, which no committed scene shows.
+    let expand_all = super::Scene {
+        id: "standalone-amp-rail-800x600, all collapsed",
+        messages: || {
+            vec![
+                Message::TabSelected(Tab::Amp),
+                Message::ToggleAllStagesCollapse,
+            ]
+        },
+        ..scene("standalone-amp-rail-800x600")
+    };
+    // 420 px wide: `Science Amplification` wraps, and its › stays on line one.
+    let wrapped = super::Scene {
+        id: "standalone-nam-irs-rail-800x600 at 420 px",
+        size: Size::new(420.0, 600.0),
+        ..scene("standalone-nam-irs-rail-800x600")
+    };
+    let scenes = GLYPHS.iter().map(|&(id, glyphs)| (scene(id), glyphs));
+    let mut off = Vec::new();
+    for (scene, glyphs) in scenes.chain([(expand_all, "›0x1 ›22x4"), (wrapped, "⌄0x2 ›0x3")])
+    {
+        for case in glyphs.split(' ') {
+            let glyph = &case[..case.chars().next().map_or(0, char::len_utf8)];
+            let (cell, count) = case[glyph.len()..].split_once('x').expect("cell x count");
+            let found = glyph_offsets(&scene, glyph, cell.parse().expect("cell"));
+            assert_eq!(
+                Ok(found.len()),
+                count.parse(),
+                "{}: {case}: {found:#?}",
+                scene.id
+            );
+            off.extend(found.into_iter().filter(|(by, _)| by.abs() > 1.0));
+        }
+    }
+    assert!(off.is_empty(), "off centre by more than 1 px: {off:#?}");
 }

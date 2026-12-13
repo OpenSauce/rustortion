@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use iced::widget::text::{LineHeight, Span, Wrapping};
+use iced::widget::text::{Span, Wrapping};
 use iced::widget::{
     Space, button, column, container, rich_text, row, scrollable, span, text, text_input, tooltip,
 };
@@ -18,14 +18,14 @@ use super::tree::{ListRow, ir_tree, model_tree, visible_rows};
 use super::{ListMode, NamBrowser};
 use crate::backend::NamCatalog;
 use crate::components::ir_cabinet_control::IrCabinetControl;
-use crate::components::widgets::common::{TEXT_BUTTON_PADDING, icon_button, tip};
+use crate::components::widgets::common::{TEXT_BUTTON_PADDING, caret, icon_button, tip};
 use crate::font::{EMBEDDED_FONT, HEAD_FONT};
 use crate::i18n::{Translations, translations};
 use crate::messages::{Message, NamTabMessage};
 use crate::stages::StageConfig;
 use crate::theme::{
-    self, FIELD_HEIGHT, GLYPH_SIZE, GUTTER, HEADER_HEIGHT, Palette, RADIUS, RAIL_GAP, RAIL_WIDTH,
-    ROW_PITCH, SPACE_M, SPACE_S, SPACE_XS, TYPE_BODY, TYPE_HEAD, TYPE_META,
+    self, FIELD_HEIGHT, GUTTER, HEADER_HEIGHT, Palette, RADIUS, RAIL_GAP, RAIL_WIDTH, ROW_PITCH,
+    SPACE_M, SPACE_S, SPACE_XS, TYPE_BODY, TYPE_HEAD, TYPE_META,
 };
 use crate::tr;
 
@@ -693,16 +693,9 @@ const fn folder_glyph(open: bool) -> &'static str {
 }
 
 fn folder_row<'a>(depth: usize, label: String, path: String, open: bool) -> Element<'a, Message> {
-    let caret = text(folder_glyph(open))
-        .font(EMBEDDED_FONT)
-        .size(GLYPH_SIZE)
-        // The body line, so the glyph sits on the name's first line.
-        .line_height(LineHeight::Absolute((TYPE_BODY * LINE_HEIGHT).into()))
-        .style(theme::text_meta)
-        .width(INDENT_PER_LEVEL);
     list_button(
         row![
-            caret,
+            caret(folder_glyph(open)).width(INDENT_PER_LEVEL),
             text(label)
                 .wrapping(Wrapping::WordOrGlyph)
                 .width(Length::Fill),

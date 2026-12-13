@@ -9,7 +9,7 @@ use crate::components::input_filter_control;
 use crate::components::nam_browser::NamViewContext;
 use crate::components::status_slot::{self, BarState, HintKey};
 use crate::components::widgets::common::{
-    HEADER_LEAD, StageViewState, TAB_BUTTON_PADDING, TEXT_SIZE_TAB, hint, locked_pick,
+    HEADER_LEAD, StageViewState, TAB_BUTTON_PADDING, TEXT_SIZE_TAB, caret, hint, locked_pick,
     styled_pick_list,
 };
 use crate::font::HEAD_FONT;
@@ -196,7 +196,7 @@ impl<B: ParamBackend> SharedApp<B> {
                 .filter(|(_, s)| s.category() == category && !matches!(s, StageConfig::Nam(_)))
                 .all(|(i, _)| self.collapsed_stages.get(i).copied().unwrap_or(false));
 
-        let (caret, label) = if all_collapsed {
+        let (glyph, label) = if all_collapsed {
             ("\u{203a}", tr!(expand_all))
         } else {
             ("\u{2304}", tr!(collapse_all))
@@ -204,10 +204,10 @@ impl<B: ParamBackend> SharedApp<B> {
 
         // On the header grid: the caret in the collapse cell, the words on the title edge.
         let content = row![
-            text(caret)
-                .size(GLYPH_SIZE)
-                .style(theme::text_meta)
+            // 14 px at iced's 1.3: the line box the caret had, which still sets the row's height.
+            caret(glyph)
                 .width(ICON_CELL)
+                .height(GLYPH_SIZE * 1.3)
                 .align_x(Alignment::Center),
             space().width(ICON_CELL + SPACE_S),
             text(label),
